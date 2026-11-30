@@ -99,6 +99,25 @@ def test_tokenizer_round_trip_and_end_tokens(tokenizer) -> None:  # type: ignore
     assert b"".join(tokenizer.token_bytes(t) for t in ids).decode() == text
 
 
+def test_tokenizer_keeps_pieces_and_encodes_as_tinygrad(tokenizer) -> None:  # type: ignore[no-untyped-def]
+    """`encode` keeps the pieces between special tokens: a conversation that grows by a message gives
+    `SimpleTokenizer.encode`'s tokens, and the earlier messages' pieces come from what it kept."""
+    turn = "<|im_start|>{role}\n{text}<|im_end|>\n"
+    messages = [
+        ("system", "You are a coding agent. " * 8),
+        ("user", "Write a function that sorts a list in place. " * 4),
+    ]
+    for n in range(5):
+        messages.append(
+            ("assistant" if n % 2 == 0 else "user", f"Step {n}: def f(xs):\n    return sorted(xs)  # {n}\n" * 3)
+        )
+        text = "".join(turn.format(role=r, text=t) for r, t in messages) + "<|im_start|>assistant\n"
+        assert tokenizer.encode(text) == list(tokenizer._tok.encode(text))
+    kept = len(tokenizer._pieces)
+    assert kept >= len(messages) - 1  # the long pieces were kept, not encoded again
+    assert tokenizer.encode(text) == list(tokenizer._tok.encode(text)) and len(tokenizer._pieces) == kept
+
+
 def _bytes_table(pieces: list[bytes]):  # type: ignore[no-untyped-def]
     return lambda token: pieces[token]
 
