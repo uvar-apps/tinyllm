@@ -41,7 +41,7 @@ from tinygrad.llm.kernels.amd import amd_custom_kernels_supported, flash_attenti
 from tinygrad.llm.model import GatedDeltaNetBlock, PLELayer, TransformerBlock, apply_rope
 
 from tinyllm.tg.kernels import attention, decode_mma, deltafuse
-from tinyllm.tg.kernels.deltanet import gated_delta_rows, gated_delta_step
+from tinyllm.tg.kernels.deltanet import gated_delta_rows, gated_delta_step, replay_rows
 
 
 class SpecDeltaNetBlock(GatedDeltaNetBlock):  # type: ignore[misc]
@@ -58,15 +58,32 @@ class SpecDeltaNetBlock(GatedDeltaNetBlock):  # type: ignore[misc]
     # at a time with decoding's kernels: for a model whose verify is not bit for bit with decoding anyway
     rows_together = False
     snapshots: Any = None  # T - 1 buffers (B, H, V, K) float32: the recurrent state after each row but the last
+    # with `rows_together` instead (`deltafuse.verify`): the state a verify started from, each row's operands and a
+    # buffer for the outputs a replay makes, from which a rollback replays the accepted rows (`deltanet.replay_rows`)
+    base: Any = None
+    keep: Any = None
+    replay_core: Any = None
     conv_window: Any = None  # (B, kernel - 1 + T, channels): the convolution's previous inputs, then the T rows
     padding: Any = None  # a padded prefill call (`padded`): (real rows as a bound variable, the checkpoint's row)
     mid_state: Any = None  # the recurrent and convolution state at that row, as `recurrent_state` and `conv_state`
     mid_conv: Any = None
 
     def allocate(self, rows: int, device: str, batch: int = 1) -> None:
-        """Buffers for verify calls of up to `rows` tokens."""
+        """Buffers for verify calls of up to `rows` tokens: with `rows_together`, the state a verify starts from and
+        each row's operands (about 40 KB a row on Qwen3.8-Flash-Next); otherwise the state after each row but the
+        last (3.1 MB each)."""
         state = (batch, self.num_v_heads, self.head_v_dim, self.head_k_dim)
-        self.snapshots = [Tensor.zeros(*state, device=device).contiguous().realize() for _ in range(rows - 1)]
+
+        def zeros(*shape: int) -> Tensor:
+            return Tensor.zeros(*shape, device=device).contiguous().realize()
+
+        if self.rows_together:
+            kh, h, k, v = self.num_k_heads, self.num_v_heads, self.head_k_dim, self.head_v_dim
+            self.snapshots, self.base, self.replay_core = [], zeros(*state), zeros(batch, h, rows, v)
+            self.keep = (zeros(batch, kh, rows, k), zeros(batch, kh, rows, k), zeros(batch, h, rows, v),
+                         zeros(batch, h, rows), zeros(batch, h, rows), zeros(batch, kh, rows))  # fmt: skip
+        else:
+            self.snapshots = [zeros(*state) for _ in range(rows - 1)]
         shape = (batch, self.ssm_conv_kernel - 1 + rows, self.conv_channels)
         self.conv_window = Tensor.zeros(*shape, device=device).contiguous().realize()
 
@@ -186,9 +203,13 @@ class SpecDeltaNetBlock(GatedDeltaNetBlock):  # type: ignore[misc]
         return self.ssm_out(zs[0].cat(*zs[1:], dim=1).reshape(B, T, -1))
 
     def restore_from(self, n: int) -> list[Tensor]:
-        """Assignments that put back the state after verify row `n` (below rows - 1)."""
+        """Assignments that put back the state after verify row `n` (below rows - 1): its snapshot, or with
+        `rows_together` the replay of rows 0..n from the state the verify started from."""
         kernel = self.ssm_conv_kernel - 1
         window = self.conv_window[:, n + 1 : n + 1 + kernel]
+        if self.keep is not None:
+            replayed = replay_rows(self.keep, self.base, self.recurrent_state.uop, n + 1, self.replay_core)
+            return [Tensor(replayed), self.conv_state.assign(window)]
         return [self.recurrent_state.assign(self.snapshots[n]), self.conv_state.assign(window)]
 
 

@@ -32,6 +32,8 @@ import errno
 import itertools
 import mmap
 import os
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -49,6 +51,13 @@ MAPPED = True  # calls of MAPPED_SPLIT positions or more gather their rows from 
 MAPPED_SPLIT = 64  # fewer positions (decoding, a speculative verify) read each row on its own
 PREFETCH = True  # the next prefill call's rows written by a background thread while the current call runs
 WILLNEED = True  # rows not in the page cache: their reads started together by the kernel; False: a pool of threads
+# While a few positions' rows keep being read (decoding), a direct 4 KiB read of the table every KEEP_AWAKE seconds,
+# until KEEP_FOR seconds after the last, keeps the drive out of its power-saving states: with the kernel's default
+# (APST up to 100 ms of exit latency) a read after a draft-and-verify cycle's 70 to 100 ms of quiet waits for the
+# drive to wake, about 1 ms (Gufo measured 0.15 ms within 24 ms of the previous read, 0.95 from 33 ms; its
+# `NgramTable::KeepWarm`). 0: off
+KEEP_AWAKE = 0.01
+KEEP_FOR = 0.25
 
 
 def row_ids(ple: Any, tokens: list[int], start: int, n: int) -> np.ndarray:
@@ -108,6 +117,9 @@ class FileRows:
         self._address = 0
         self._nowait = True  # until the file system refuses RWF_NOWAIT
         self.cold = self.warm = 0  # rows read by the pool and by the non-blocking pass
+        self._last_write = 0.0  # when a few positions' rows were last read (`KEEP_AWAKE`)
+        self._wanted = threading.Event()
+        self._awake: threading.Thread | None = None
 
     def _slots(self, per_position: int, slots: int) -> None:
         # the host buffer tinygrad's table reads from, made as `GGUFPackedTable.write` makes it
@@ -173,6 +185,8 @@ class FileRows:
             self._slots(len(ids[0]), slots)
         if MAPPED and len(ids) >= MAPPED_SPLIT:
             return self._write_mapped(start, ids)
+        if KEEP_AWAKE:
+            self._keep_awake()
         per, rb = len(ids[0]), self.row_bytes
         iov, cold = _IOVec(), []
         dst = self._address + start * per * rb
@@ -190,6 +204,32 @@ class FileRows:
                 self._read_blocking(cold)
             else:
                 list(self.pool.map(self._read_blocking, (cold[i::THREADS] for i in range(min(THREADS, len(cold))))))
+
+    def _keep_awake(self) -> None:
+        self._last_write = time.monotonic()
+        if self._awake is None:
+            self._awake = threading.Thread(target=self._awake_loop, name="ngram-keep-awake", daemon=True)
+            self._awake.start()
+        self._wanted.set()
+
+    def _awake_loop(self) -> None:
+        """Direct reads of one page of the table (past the page cache, so they reach the drive) every KEEP_AWAKE
+        seconds while rows keep being read. Stops for good if the file system refuses direct reads."""
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_DIRECT)
+        except OSError:
+            return
+        page = mmap.mmap(-1, PAGE)  # page-aligned, as a direct read needs
+        at = (self.base + PAGE - 1) // PAGE * PAGE  # a page inside the table
+        while True:
+            self._wanted.wait()
+            while KEEP_AWAKE and time.monotonic() - self._last_write < KEEP_FOR:
+                try:
+                    os.preadv(fd, [page], at)
+                except OSError:
+                    return
+                time.sleep(KEEP_AWAKE)
+            self._wanted.clear()
 
     def zero(self, start: int, n: int) -> None:
         """Zero the host slots of positions start .. start + n - 1: the rows a padded call reads for its padding

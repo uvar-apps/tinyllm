@@ -227,9 +227,16 @@ def _spans_kernel(
     count: int,
     key_heads: int = 0,
     span: int = 4,
+    base: UOp | None = None,
+    keep: tuple[UOp, ...] | None = None,
 ) -> UOp:
     """The scan of `_rows_kernel` with each state row on `span` lanes instead of all 32: a wave holds 32 / span
     rows, each lane `key_dim` / span of its row's values.
+
+    For a speculative verify (`gated_delta_rows`' `base` and `keep`): the state it starts from is also written to
+    `base`, and each token's operands to `keep` = (q, k, v, beta, alpha, kq) buffers of the operands' layout with
+    room for more tokens, one lane writing each value. A rollback then replays the accepted tokens from `base`
+    instead of the verify keeping the state after every token (`replay_rows`).
 
     tinygrad's layout spreads a row over the whole wave, four values a lane, so a row's dot products with the key
     and the query are each summed across 32 lanes, five swizzles and five adds: 80 of the about 170 vector
@@ -270,7 +277,12 @@ def _spans_kernel(
     current = UOp.alloc((per_lane,), dtypes.float32, addrspace=AddrSpace.REG)
     initial = None if start_pos is None else start_pos.eq(0)
     loaded = [src[bh, row, col].load().cast(dtypes.float32) for col in cols]
-    current = current.after(current.store(UOp.stack(*(x if initial is None else initial.where(0, x) for x in loaded))))
+    started = [x if initial is None else initial.where(0, x) for x in loaded]
+    current = current.after(current.store(UOp.stack(*started)))
+    base_stores = []
+    if base is not None:
+        start = base.reshape(src.shape)
+        base_stores = [start[bh, row, col].store(x) for col, x in zip(cols, started, strict=True)]
     step_index = UOp.range(count, 2)
     token = step_index + first
     state = [current.after(step_index)[c].load() for c in range(per_lane)]
@@ -284,12 +296,30 @@ def _spans_kernel(
         return warp_reduce((chains[0] + chains[1]) + (chains[2] + chains[3]), masks=masks)
 
     decay = alpha[bh, token].load()
-    delta = (v[bh, token, row].load() - decay * dot(keys)) * beta[bh, token].load()
-    out = core[bh, token, row.valid((lane % span).eq(0))].store(decay * dot(queries) + delta * kq[kh, token].load())
+    value, rate, qk = v[bh, token, row].load(), beta[bh, token].load(), kq[kh, token].load()
+    delta = (value - decay * dot(keys)) * rate
+    out = core[bh, token, row.valid((lane % span).eq(0))].store(decay * dot(queries) + delta * qk)
     update = current.store(UOp.stack(*(state[c] * decay + delta * keys[c] for c in range(per_lane))))
-    step = UOp.group(out, update).end(step_index)
+    kept = []
+    if keep is not None:  # each operand once: the first value head of a key head, the first row of its tile
+        kq_, kk_, kv_, kb_, ka_, kd_ = keep
+        rows_cap = int(kv_.shape[-2])
+        kq_, kk_ = (x.reshape(key_heads or batch * heads, rows_cap, key_dim) for x in (kq_, kk_))
+        kv_ = kv_.reshape(batch * heads, rows_cap, value_dim)
+        kb_, ka_ = (x.reshape(batch * heads, rows_cap) for x in (kb_, ka_))
+        kd_ = kd_.reshape(key_heads or batch * heads, rows_cap)
+        first_row = (bh_tile % tiles).eq(0) & (lane // span).eq(0)
+        owner = first_row & (bh < key_heads) if key_heads else first_row
+        kept += [kq_[kh, token, col.valid(owner)].store(x) for col, x in zip(cols, queries, strict=True)]
+        kept += [kk_[kh, token, col.valid(owner)].store(x) for col, x in zip(cols, keys, strict=True)]
+        kept.append(kv_[bh, token, row.valid((lane % span).eq(0))].store(value))
+        lead = first_row & lane.eq(0)
+        kept += [kb_[bh, token.valid(lead)].store(rate), ka_[bh, token.valid(lead)].store(decay)]
+        kept.append(kd_[kh, token.valid(owner & lane.eq(0))].store(qk))
+    step = UOp.group(out, update, *kept).end(step_index)
     stores = [dst[bh, row, col].store(current.after(step)[c].load().cast(dst.dtype)) for c, col in enumerate(cols)]
-    name = f"gated_delta_span{span}" + ("_shared" if key_heads else "")
+    stores += base_stores
+    name = f"gated_delta_span{span}" + ("_shared" if key_heads else "") + ("_kept" if keep is not None else "")
     return UOp.group(*stores).end(lane, bh_tile).sink(arg=KernelInfo(name=name, opts_to_apply=()))
 
 
@@ -304,6 +334,8 @@ def gated_delta_rows(
     start_pos: Tensor,
     after: tuple[UOp, ...] = (),
     kq: Tensor | None = None,
+    base: UOp | None = None,
+    keep: tuple[UOp, ...] | None = None,
 ) -> Tensor:
     """`tinygrad.llm.kernels.amd.gated_delta_prefill` (operands shaped as there) with the recurrent state after
     chosen rows kept: `snapshots` lists (row, buffer) with ascending rows inside the call, and the state after
@@ -314,7 +346,10 @@ def gated_delta_rows(
     previous one wrote: a snapshot costs its 3 MB and a kernel launch.
 
     With `kq` (the per-token dot products of q and k), q and k may hold fewer heads than v: the key heads, which
-    upstream repeats for the value heads that share them (`tinyllm.tg.kernels.deltafuse`)."""
+    upstream repeats for the value heads that share them (`tinyllm.tg.kernels.deltafuse`).
+
+    With `base` and `keep` (no snapshots, one launch on the span layout): the state the scan starts from goes to
+    `base` and each token's operands to `keep`, for `replay_rows`."""
     batch, heads, tokens, value_dim = v.shape
     key_heads, key_dim = int(q.shape[1]), int(q.shape[-1])
     shared = key_heads if key_heads != heads else 0
@@ -323,11 +358,13 @@ def gated_delta_rows(
     assert key_dim % 32 == 0 and value_dim % 4 == 0 and (not shared or (kq is not None and heads % key_heads == 0))
     assert q.dtype == k.dtype == dtypes.float32, "recurrent Q/K must be float32"
     assert start_pos.uop.is_bound_var
+    assert keep is None or (not snapshots and base is not None), "base and keep: one launch, no snapshots"
     cuts = [0, *(row for row, _ in snapshots), tokens]
     assert all(a < b for a, b in itertools.pairwise(cuts)), f"snapshot rows {cuts[1:-1]} of {tokens}"
     scalar_decay = len(alpha.shape) == 3 or alpha.shape[-1] == 1
     fits = bool(ROW_LANES) and key_dim % (4 * ROW_LANES) == 0 and value_dim % (32 // ROW_LANES) == 0
     span = ROW_LANES if fits and scalar_decay else 0
+    assert keep is None or span, "base and keep need the span layout"
     core = Tensor.empty_like(v).uop
     dots = (q * k).sum(-1).contiguous().uop if kq is None else kq.uop
     # a kernel's output is used where it is; anything else is made contiguous
@@ -337,10 +374,31 @@ def gated_delta_rows(
         last = i == len(snapshots)  # the stretch that writes the state itself: in place when it also read it
         dst = None if last and not snapshots else (state if last else snapshots[i][1]).after(src)
         contig = (core, *operands, src, dots) if dst is None else (core, *operands, src, dots, dst)
-        params = tuple(UOp.placeholder_like(x, slot=j) for j, x in enumerate(contig))
+        extra = () if keep is None else (base, *keep)
+        params = tuple(UOp.placeholder_like(x, slot=j) for j, x in enumerate((*contig, *extra)))
         unbound = start_pos.uop.unbound() if i == 0 else None  # a later stretch never starts at position 0
         args = (*params[:8], None if dst is None else params[8], unbound, first, cuts[i + 1] - first, shared)
-        kernel = _spans_kernel(*args, span) if span else _rows_kernel(*args)
-        call = kernel.call(*contig)
+        if keep is not None:
+            kept = params[len(contig) :]
+            kernel = _spans_kernel(*args, span, kept[0], tuple(kept[1:]))
+        else:
+            kernel = _spans_kernel(*args, span) if span else _rows_kernel(*args)
+        call = kernel.call(*contig, *extra)
         core, src = contig[0].after(call), contig[6 if dst is None else 8].after(call)
     return Tensor(core)
+
+
+def replay_rows(keep: tuple[Tensor, ...], base: Tensor, state: UOp, count: int, core: Tensor) -> UOp:
+    """The state after the first `count` tokens of a verify, replayed from the state it started from (`base`) and
+    its kept operands (`keep`, as `gated_delta_rows` wrote them), into `state`: the rollback of a verify that kept
+    no snapshots. `core` takes the replayed tokens' outputs, which nobody reads. Returns the state after the
+    replay (a UOp of `state`'s buffer). The scan runs with a fixed token count, so its sums round as a kernel
+    compiled for that count does, which can differ from the verify's in the last place."""
+    kq_, kk_, kv_, kb_, ka_, kd_ = keep
+    key_heads, heads = int(kq_.shape[1]), int(kv_.shape[1])
+    shared = key_heads if key_heads != heads else 0
+    contig = (*(x.uop for x in (core, kq_, kk_, kv_, kb_, ka_, base, kd_)), state)
+    params = tuple(UOp.placeholder_like(x, slot=j) for j, x in enumerate(contig))
+    kernel = _spans_kernel(*params[:8], params[8], None, 0, count, shared, ROW_LANES)
+    call = kernel.call(*contig)
+    return state.after(call)

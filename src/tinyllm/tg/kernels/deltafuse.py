@@ -237,10 +237,14 @@ def serves_verify(block: Any, x: Tensor) -> bool:
 
 def verify(block: Any, x: Tensor, start_pos: Any) -> Tensor:
     """The rows of a speculative verify (`tinyllm.tg.speculative.SpecDeltaNetBlock`, recording) computed as `prefill`
-    computes a call, all rows together, with what a rollback needs: the recurrent state after each row but the last
-    in `block.snapshots` (the last in the state itself), and the convolution's inputs, the previous ones then the
-    call's, in `block.conv_window`. The rows round as a prefill call's do, not as one-token decoding's: for a model
-    whose verify is not bit for bit with decoding anyway (Qwen3.8-Flash-Next's mixers and sparse attention)."""
+    computes a call, all rows together, with what a rollback needs: the state the scan started from in `block.base`
+    and each row's operands in `block.keep`, from which a rollback replays the accepted rows
+    (`deltanet.replay_rows`), and the convolution's inputs, the previous ones then the call's, in
+    `block.conv_window`. One scan launch for all rows, the state read and written once: a launch a row, each
+    keeping the state after it as the 27B does, took 164 us a layer at 5 rows and 272 at 8 (cold, isolated), one
+    launch with the copy of the start 69 and 72. The rows round as a prefill call's do, not as one-token
+    decoding's: for a model whose verify is not bit for bit with decoding anyway (Qwen3.8-Flash-Next's mixers and
+    sparse attention)."""
     B, T, _ = x.shape
     ssm = block.config.ssm
     assert len(start_pos) == 1 and isinstance(T, int) and B == 1 and not ssm.kda
@@ -248,7 +252,7 @@ def verify(block: Any, x: Tensor, start_pos: Any) -> Tensor:
     assert isinstance(pos, UOp), "the position must be a bound variable"
     heads, v_dim, k_heads, k_dim = block.num_v_heads, block.head_v_dim, block.num_k_heads, block.head_k_dim
     hist, channels = block.ssm_conv_kernel - 1, block.conv_channels
-    assert hist <= T <= len(block.snapshots) + 1, f"a verify of {T} rows"
+    assert block.keep is not None and hist <= T <= int(block.keep[2].shape[2]), f"a verify of {T} rows"
 
     x = x.half()
     gate = block.attn_gate(x).float().contiguous().reshape(T, heads * v_dim)
@@ -279,8 +283,10 @@ def verify(block: Any, x: Tensor, start_pos: Any) -> Tensor:
         state.uop.store(window[:, T : T + hist].uop),
         block.conv_window[:, : hist + T].uop.store(window.uop),
     )
-    snapshots = [(j + 1, block.snapshots[j].uop) for j in range(T - 1)]  # the state after row j
-    core = gated_delta_rows(qn, kn, v, beta, alpha, block.recurrent_state.uop, snapshots, position, stores, kq)
+    keep = tuple(x.uop for x in block.keep)
+    core = gated_delta_rows(
+        qn, kn, v, beta, alpha, block.recurrent_state.uop, [], position, stores, kq, block.base.uop, keep
+    )
     norm = block.ssm_norm
     z = Tensor.empty(T, heads * v_dim, dtype=dtypes.half, device=x.device)
     fxn = functools.partial(_out_kernel, eps=norm.eps, silu=bool(ssm.silu_gate), tile=0)

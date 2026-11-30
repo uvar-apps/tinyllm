@@ -13,15 +13,21 @@ in prefill run grouped by expert on the matrix cores (`tinyllm.tg.kernels.moe_mm
 residual normalises its streams and computes its gates in one kernel in prefill (`tinyllm.tg.kernels.hc`); with
 "delta", the DeltaNet blocks' prefill calls run what surrounds their scan in three kernels
 (`tinyllm.tg.kernels.deltafuse`).
+
+`keep_f16` gives the small float layers that decode on tinygrad's fp16 matrix-vector kernel (Flash-Next's expert
+routers, stored in F32, its inject gates and DeltaNet alpha/beta projections) the fp16 copy of their weights that
+kernel reads, made once: tinygrad rebuilt it from the file's bytes on every call, 19 us a router, about 0.9 ms of
+every decoding pass. The values are the same, so the outputs are.
 """
 
 from __future__ import annotations
 
+import functools
 import os
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from tinygrad import Tensor
+from tinygrad import Tensor, dtypes
 from tinygrad.helpers import prod
 from tinygrad.llm import model as llm_model
 from tinygrad.llm.kernels import amd
@@ -188,6 +194,7 @@ def install(names: Iterable[str] = KERNELS) -> None:
     if "moe" in names:
         moe_select.install()
     _install_experts()
+    _install_f16()
     original = amd.Linear.__call__
     if getattr(original, "_tinyllm_hook", False):
         return
@@ -211,6 +218,80 @@ def install(names: Iterable[str] = KERNELS) -> None:
     __call__._tinyllm_hook = True  # type: ignore[attr-defined]
     __call__.__wrapped__ = original  # type: ignore[attr-defined]
     amd.Linear.__call__ = __call__
+
+
+def _f16_eligible(layer: Any) -> bool:
+    """Whether tinygrad's `Linear.__call__` (pinned commit) runs calls of a few rows of `layer` on its fp16
+    matrix-vector kernel (`amd.f16_gemv`)."""
+    w = layer.weight
+    if layer.ggml_type is not None or layer.weight_scale_inv is not None or layer.groups != 1:
+        return False
+    if not (layer.use_custom_quant and amd.amd_custom_kernels_supported(w.device)) or w.uop.axis is not None:
+        return False
+    if w.dtype not in (dtypes.half, dtypes.float, dtypes.bfloat16) or layer.out_features > 2048:
+        return False
+    if layer.in_features % (amd.WARP_SIZE * 4):
+        return False
+    from tinygrad.llm.kernels.amd_gguf import find_packed
+
+    return find_packed(w, layer.in_features) is None  # quantized weights take the quantized kernels
+
+
+def keep_f16(*roots: Any) -> int:
+    """Realize, once, the fp16 weights `amd.f16_gemv` reads for every eligible layer under `roots` (models,
+    blocks, an MTP block), before any program is built or loaded; returns how many. With `install`, the kernel then
+    reads them instead of converting the weights again on every call."""
+    seen: set[int] = set()
+    found = 0
+
+    def visit(obj: Any) -> None:
+        nonlocal found
+        if id(obj) in seen or isinstance(obj, Tensor) or obj is None:
+            return
+        seen.add(id(obj))
+        if isinstance(obj, amd.Linear):
+            if "_tinyllm_f16" not in obj.__dict__ and _f16_eligible(obj):
+                obj._tinyllm_f16 = amd._view_back(obj.weight).contiguous().realize()
+                found += 1
+            return
+        if isinstance(obj, (list, tuple)):
+            for item in obj:
+                visit(item)
+        elif isinstance(obj, dict):
+            for item in obj.values():
+                visit(item)
+        elif hasattr(obj, "__dict__") and type(obj).__module__.startswith(("tinygrad.llm", "tinyllm")):
+            for item in vars(obj).values():
+                visit(item)
+
+    for root in roots:
+        visit(root)
+    return found
+
+
+def _install_f16() -> None:
+    original = amd.f16_gemv
+    if getattr(original, "_tinyllm_hook", False):
+        return
+
+    def f16_gemv(layer: Any, x: Tensor) -> Tensor:
+        weight = layer.__dict__.get("_tinyllm_f16")
+        if weight is None:
+            return original(layer, x)
+        tokens = int(prod(x.shape[:-1]))
+        x = x.contiguous()
+        out = Tensor.empty(tokens, layer.out_features, dtype=dtypes.float32, device=x.device)
+        fxn = functools.partial(
+            amd._amd_f16_gemv_kernel, in_features=layer.in_features, out_features=layer.out_features, tokens=tokens
+        )
+        srcs: tuple[Any, ...] = (out, weight.reshape(-1), x.reshape(tokens, layer.in_features))
+        if layer.bias is not None:
+            srcs += (amd._view_back(layer.bias),)
+        return Tensor.custom_kernel(*srcs, fxn=fxn)[0].reshape(*x.shape[:-1], layer.out_features)
+
+    f16_gemv._tinyllm_hook = True  # type: ignore[attr-defined]
+    f16_gemv.__wrapped__ = original  # type: ignore[attr-defined]
+    amd.f16_gemv = f16_gemv
 
 
 def installed() -> tuple[str, ...]:

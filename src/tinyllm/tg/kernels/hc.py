@@ -1,5 +1,5 @@
-"""Qwen3.8-Flash-Next's gated residual (tinygrad.llm.model.GatedResidual) in prefill: the stream norm and the inject
-gates in one kernel.
+"""Qwen3.8-Flash-Next's gated residual (tinygrad.llm.model.GatedResidual): the stream norm and the inject gates in one
+kernel, in prefill and (`_few_rows`) in calls of a few rows.
 
 Each layer keeps four residual streams of 2,560 values per token. Before each sublayer (attention, FFN) tinygrad's
 GatedResidual normalises every stream (GroupedRMSNorm), casts the result to fp16 for the down projection, and
@@ -22,6 +22,13 @@ the streams. What a pending update is made of is remembered only while the tenso
 (`_remember`): tinygrad writes out every tensor that is still referenced when it schedules a block, and parts kept
 longer cost the pass they were meant to save.
 
+Calls of a few rows ran tinygrad's path as some 13 small kernels a gated residual; the stream norm alone 13.6 us at
+5 rows, a reduction of 160 serial steps a thread. Calls of 2 to 31 rows (the speculative verify, the MTP block's
+catch-up, a copied block) take the same kernel, with the normalised streams kept in float32 as tinygrad's path has
+them for the down projection, and the residual update of a gated residual before it in the block (`_few_rows`): the
+24k verify 64.7 -> 63.3 ms. One row (decoding) keeps tinygrad's path: a workgroup a row took 8 us a call there, no
+faster, and decoding's numerics (the golden records) stay as they were.
+
 Mirrors `GatedResidual.mix` and `GatedResidual.__call__` at the pinned commit; re-check on every tinygrad bump.
 """
 
@@ -40,11 +47,12 @@ from tinygrad.uop.ops import AxisType, KernelInfo, Ops
 from tinyllm.tg.kernels import wmma
 
 THREADS = 256
-MIN_TOKENS = 32  # fewer tokens (decoding) keep tinygrad's path
+MIN_TOKENS = 32  # fewer tokens (decoding, the verify, the MTP block): `_few_rows` with SMALL, else tinygrad's path
 ACTIVE = True  # off: tinygrad's path, for comparison
 MIX = True  # the mix in the up projection's stores (`gemm.mix_linear`)
 MIX_TILES = True  # that mix reads the norm kernel's fp16 streams by tile, not the fp32 streams again
 FUSE_UPDATE = True  # a sublayer's residual update in the next sublayer's norm kernel, where one follows the other
+SMALL = True  # calls of fewer than MIN_TOKENS rows: the norm, the gates and the update in one kernel (`_few_rows`)
 _enabled = False
 # What each pending residual update is made of, (streams, output, gates), by the id of the tensor a gated residual
 # returned for it. An entry lives as long as that tensor: a tensor alive when tinygrad schedules a block is
@@ -64,6 +72,7 @@ def _norm_inject_kernel(
     scale: float,
     tile: int = 0,
     update: bool = False,
+    half: bool = True,
 ) -> UOp:
     """rest = (xs, weight, inject). With `tile` (rows a block), xn is laid out by tile as the down projection's
     kernel reads it (`gemm.blocked_shape`): each store, a wave's 32 consecutive values, is one 32-input piece of a
@@ -118,7 +127,9 @@ def _norm_inject_kernel(
         places = [xn[token // tile, wave + waves * j, token % tile, lane] for j in range(per)]
     else:
         places = [xn[token, c] for c in cols]
-    stores = first_stores + [place.store(v.cast(dtypes.half)) for place, v in zip(places, normed, strict=True)]
+    stores = first_stores + [
+        place.store(v.cast(dtypes.half) if half else v) for place, v in zip(places, normed, strict=True)
+    ]
     dots = [
         sum(
             (v * inject[o, c].load() for v, c in zip(normed[1:], cols[1:], strict=True)),
@@ -138,13 +149,17 @@ def _norm_inject_kernel(
 
 
 def norm_inject(
-    block: Any, xs: Tensor, blocked: bool = False, before: tuple[Tensor, Tensor] | None = None
+    block: Any,
+    xs: Tensor,
+    blocked: bool = False,
+    before: tuple[Tensor, Tensor] | None = None,
+    half: bool = True,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """(xn (B, T, count * dim) fp16, gates (B, T, count) and the streams' 1 / rms (B, T, count), float32, and the
     streams) for the streams xs (B, T, count, dim). With `blocked` (one sequence, a fixed number of rows), xn is
     laid out by tile for the down projection (`gemm.blocked_shape`). With `before`, the output (B, T, dim) and the
     gates (B, T, count) of the sublayer before, xs are the streams it started from: the kernel adds its update, and
-    the streams returned are the updated ones (a fixed number of rows)."""
+    the streams returned are the updated ones (a fixed number of rows). Without `half`, xn is float32."""
     from tinyllm.tg.kernels import gemm
 
     B, T, count, dim = xs.shape
@@ -158,7 +173,9 @@ def norm_inject(
     if isinstance(T, UOp):
         flat = Tensor(flat.uop.after(T))  # the kernel's grid follows the bound token count
     tiles = gemm.blocked_shape(B * R, count * dim)
-    xn = Tensor.empty(*(tiles if blocked else (B * R, count * dim)), dtype=dtypes.half, device=xs.device)
+    xn = Tensor.empty(
+        *(tiles if blocked else (B * R, count * dim)), dtype=dtypes.half if half else dtypes.float32, device=xs.device
+    )
     gates = Tensor.empty(B * R, count, dtype=dtypes.float32, device=xs.device)
     invs = Tensor.empty(B * R, count, dtype=dtypes.float32, device=xs.device)
     weight = block.norm.weight.float().contiguous()
@@ -171,6 +188,7 @@ def norm_inject(
         scale=1 / count,
         tile=tiles[2] if blocked else 0,
         update=before is not None,
+        half=half,
     )
     streams = xs
     if before is None:
@@ -242,15 +260,42 @@ def _remember(result: Tensor, parts: tuple[Tensor, Tensor, Tensor]) -> None:
     weakref.finalize(result, _updates.pop, key, None)
 
 
-def serves(block: Any, xs: Tensor) -> bool:
-    """A gated residual with an inject projection, one sequence of prefill rows, on gfx11."""
+def serves(block: Any, xs: Tensor, small: bool = False) -> bool:
+    """A gated residual with an inject projection, one sequence of prefill rows (with `small`, 2 to MIN_TOKENS - 1
+    rows of a fixed count: the speculative verify, the MTP block's catch-up), on gfx11."""
     if not (_enabled and ACTIVE) or not hasattr(block, "inject") or len(xs.shape) != 4 or int(xs.max_shape[0]) != 1:
         return False
     dev = xs.device
     if not isinstance(dev, str) or not amd_custom_kernels_supported(dev) or _is_rdna4(dev) or _is_cdna(dev):
         return False
     count, dim = int(xs.shape[2]), int(xs.shape[3])
-    return int(xs.max_shape[1]) >= MIN_TOKENS and dim % THREADS == 0 and (count * dim // THREADS) % count == 0
+    if dim % THREADS or (count * dim // THREADS) % count:
+        return False
+    if small:  # one row (decoding) keeps tinygrad's path: a workgroup a row is no faster there (8 us a call)
+        return SMALL and isinstance(xs.shape[1], int) and 2 <= int(xs.shape[1]) < MIN_TOKENS
+    return int(xs.max_shape[1]) >= MIN_TOKENS
+
+
+def _few_rows(block: Any, xs: Tensor, sublayer: Any) -> tuple[Tensor, Tensor | None]:
+    """`GatedResidual.__call__` for a few rows: the stream norm, the normalised streams (float32, as tinygrad's
+    path has them) and the inject gates in one kernel, and the residual update of a gated residual before it in the
+    block in that kernel too (FUSE_UPDATE); the projections and the mix as tinygrad computes them."""
+    parts = _updates.pop(id(xs), None) if FUSE_UPDATE else None
+    before = None
+    if parts is not None:
+        xs, before = parts[0], parts[1:]
+    else:
+        xs = xs.contiguous()
+    xn, gates, invs, xs = norm_inject(block, xs, False, before, half=False)
+    count, dim = int(xs.shape[2]), int(xs.shape[3])
+    low = block.down(xn)
+    normed = xs * invs.unsqueeze(-1) * block.norm.weight.reshape(count, dim)
+    mixed = (block.up((low / block.count).silu()).sigmoid().reshape(xs.shape) * normed).mean(2)
+    out, aux = sublayer(mixed)
+    result = xs + out.unsqueeze(2) * gates.unsqueeze(-1)
+    if FUSE_UPDATE:
+        _remember(result, (xs, out, gates))
+    return result, aux
 
 
 def install() -> None:
@@ -263,6 +308,8 @@ def install() -> None:
     original = cls.__call__
 
     def __call__(self: Any, xs: Tensor, sublayer: Any) -> tuple[Tensor, Tensor | None]:
+        if serves(self, xs, small=True):
+            return _few_rows(self, xs, sublayer)
         if not serves(self, xs):
             return original(self, xs, sublayer)  # type: ignore[no-any-return]
         from tinyllm.tg.kernels import gemm
