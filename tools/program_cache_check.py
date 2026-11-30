@@ -9,7 +9,8 @@
 Runs itself twice as a child process on an empty program directory. The first child builds the session's programs,
 saves them and runs a fixed workload; the second must find them, build none, and produce the same numbers bit for
 bit: the logits after a prompt, plain decoding, and where the model drafts, the sampler's results of draft-and-verify
-cycles, a copied block's verify, the cycles after it (a rollback) and decoding with the sampler on the GPU; then a
+cycles (with --extend, also cycles of each verify size forced: K drafts and a continued chain), a copied block's
+verify, the cycles after it (a rollback) and decoding with the sampler on the GPU; then a
 second prompt that changes the first one's last tokens, which resumes from a state checkpoint.
 
 Both children start from the model's own state at construction, so equal outputs mean the loaded programs read
@@ -56,6 +57,7 @@ def child(args: argparse.Namespace) -> int:
         mtp_path=mtp,
         copy=args.copy if mtp else 0,
         programs=args.dir,
+        extend=args.extend if mtp else 0,
     )
     programs = runner.session.programs
     runner.warmup()
@@ -95,9 +97,9 @@ def child(args: argparse.Namespace) -> int:
         seen = []
         for _ in range(count):
             rows, accepted = runner.feed_speculative(tokens[-1], [GREEDY] * runner.speculative_rows)
-            seen.append(np.array(rows, copy=True))
+            seen.append(np.array(rows, copy=True).reshape(-1))  # 5 rows, or 8 for a continued chain
             tokens += [int(rows[j, 0]) for j in range(accepted + 1)]
-        out[name] = np.stack(seen)
+        out[name] = np.concatenate(seen)
 
     tokens = [prompt(ids[:n], "prompt")]
     plain = []
@@ -106,6 +108,14 @@ def child(args: argparse.Namespace) -> int:
         tokens.append(int(np.argmax(plain[-1])))
     out["plain decoding"] = np.stack(plain)
     cycles(tokens, 3 * args.steps, "draft-and-verify cycles")
+    counts = tuple(getattr(runner.session, "verify_counts", ()))
+    if len(counts) > 1:  # each verify size, whatever the drafts' probabilities
+        forced = []
+        for m in counts:
+            rows, accepted = runner.feed_speculative(tokens[-1], [GREEDY] * runner.speculative_rows, None, m)
+            forced.append(np.array(rows, copy=True).reshape(-1))
+            tokens += [int(rows[j, 0]) for j in range(accepted + 1)]
+        out["cycles of each verify size"] = np.concatenate(forced)
     if runner.copy:
         block = ids[n + 100 : n + 100 + runner.copy]
         rows, accepted = runner.feed_speculative(tokens[-1], [GREEDY] * runner.speculative_rows, block)
@@ -143,6 +153,7 @@ def main() -> int:
     )
     ap.add_argument("-k", type=int, default=4, help="drafts per cycle where the model has an MTP block")
     ap.add_argument("--copy", type=int, default=15, help="drafts of a copied block")
+    ap.add_argument("--extend", type=int, default=3, help="drafts a sure chain of the MTP block continues by")
     ap.add_argument("--prompt", type=int, default=1200, help="prompt tokens")
     ap.add_argument("--new", type=int, default=500, help="tokens the second prompt adds")
     ap.add_argument("--steps", type=int, default=8, help="plain decoding steps")

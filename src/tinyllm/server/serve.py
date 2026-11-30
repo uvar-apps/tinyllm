@@ -64,6 +64,13 @@ ARCH_CHUNK, ARCH_BEAM = {"qwen4exp": 2048}, {"qwen4exp": 2}
 ARCH_DRAFTS = {"qwen4exp": (4, 4)}
 # drafts of a block copied from earlier text, for models whose session verifies such blocks (0 elsewhere)
 ARCH_COPY = {"qwen4exp": 15}
+# drafts a chain of the MTP block continues by when its K drafts are all sure (tinyllm.tg.upstream.EXTEND_GATE), for
+# models whose session continues chains (0 elsewhere). Qwen3.8-Flash-Next: 4 + 3 (docs/04-qwen3.8-flash-next.md)
+ARCH_EXTEND = {"qwen4exp": 3}
+# sampled requests' MTP drafts are drawn at this multiple of the request's temperature and accepted by speculative
+# sampling (`tinyllm.tg.upstream.DRAFT_TEMPERATURE`): on the user's pi session +7 and +16% per request (two seeds)
+# against drafting the most likely tokens, 2026-11-30. --draft-temperature off gives seeded outputs plain decoding's
+DRAFT_TEMPERATURE = "1"
 DEFAULT_CHUNK = 128
 # architectures served at the context they were trained for (the file's `<arch>.context_length`) unless --ctx says
 # otherwise. Qwen3.8-Flash-Next: 262,144; its sparse attention reads at most 2,051 positions a token whatever the
@@ -124,6 +131,7 @@ def main(args: argparse.Namespace) -> int:
     default = (dflash_drafts if drafter else mtp_drafts) if drafter or mtp or has_mtp(path) else 0
     k = args.speculative if args.speculative is not None else default
     copy = args.copy if args.copy is not None else ARCH_COPY.get(arch, 0)
+    extend = args.extend if args.extend is not None else ARCH_EXTEND.get(arch, 0)
     runner = UpstreamRunner(
         path,
         args.ctx or default_context(path),
@@ -134,13 +142,29 @@ def main(args: argparse.Namespace) -> int:
         mtp_path=mtp if k else None,
         copy=copy if k and mtp else 0,
         programs=None if args.program_cache == "0" else args.program_cache or tl_programs.directory(),
+        extend=extend if k and mtp else 0,
     )
+    if args.extend_gate is not None and hasattr(runner.session, "extend_gate"):
+        runner.session.extend_gate = None if args.extend_gate == "off" else float(args.extend_gate)
+    if args.spec_trace and hasattr(runner, "spec_trace"):
+        runner.spec_trace = str(Path(args.spec_trace).expanduser())
+    if hasattr(runner.session, "draft_temperature"):
+        scale = args.draft_temperature if args.draft_temperature is not None else DRAFT_TEMPERATURE
+        runner.session.draft_temperature = None if scale == "off" else float(scale)
     tokenizer = GGUFTokenizer(runner.kv)
     template = None
     if tokenizer.chat_template and not args.no_chat_template:
         template = ChatTemplate(tokenizer.chat_template, tokenizer.bos_token, tokenizer.eos_token)
     kind = "DFlash2" if drafter else f"MTP ({mtp.name})" if mtp else "MTP"
     drafting = f", {runner.speculative} {kind} drafts per step" if runner.speculative else ""
+    rows = getattr(runner.session, "draft_head_rows", None) if runner.speculative and not drafter else None
+    drafting += f" from the head's first {rows:,} tokens" if rows else ""
+    more = int(getattr(runner.session, "extend", 0)) if runner.speculative else 0
+    if more and getattr(runner.session, "extend_gate", None) is not None:
+        drafting += f", {more} more when each has p >= {runner.session.extend_gate:g}"
+    if runner.speculative and getattr(runner, "takes_draws", False):
+        scale = runner.session.draft_temperature
+        drafting += f", sampled requests' drafts drawn at {scale:g}x their temperature (speculative sampling)"
     drafting += f", copied blocks of {runner.copy}" if runner.copy else ""
     tuned = f", BEAM {os.environ['JITBEAM']} for tinygrad's kernels" if os.environ.get("JITBEAM") else ""
     saved = runner.session.programs
@@ -165,6 +189,12 @@ def main(args: argparse.Namespace) -> int:
         again = [name for name, jit in saved.jits.items() if jit.again]
         if early or again:
             log.info("  %d programs captured by their first call%s", len(early), f"; twice: {again}" if again else "")
+        # a program the warm-up never ran is built in the first request that needs it, and is not saved
+        idle = [name for name, jit in saved.jits.items() if jit.captured is None]
+        if getattr(runner.session, "_ple", None) is not None and "cycle" in idle:
+            idle.remove("cycle")  # with an n-gram embedding a cycle is two programs, never the one-program cycle
+        if idle:
+            log.info("  not run while warming up (built when first needed, not saved): %s", ", ".join(idle))
     if not saved.restored and saved.path is not None:
         if saved.note:
             log.warning("programs %s: the next start compiles them again", saved.note)
@@ -257,6 +287,36 @@ def add_parser(sub: Any) -> None:
         help="also draft blocks of N tokens copied from earlier text of the conversation, when the last tokens "
         "occurred before and the MTP block drafts what followed (Qwen3.8-Flash-Next with its MTP block; N + 1 a "
         "multiple of 16; 0: off)",
+    )
+    sp.add_argument(
+        "--extend",
+        type=int,
+        default=None,
+        metavar="N",
+        help="continue a cycle's chain of MTP drafts by N more when its drafts are all sure (Qwen3.8-Flash-Next with "
+        "its MTP block, default 3; 0: off)",
+    )
+    sp.add_argument(
+        "--extend-gate",
+        default=None,
+        metavar="P",
+        help="the draft-head probability each of the K drafts needs for the chain to continue (default 0.9; off: "
+        "never continue). A host setting: the programs stay the same",
+    )
+    sp.add_argument(
+        "--spec-trace",
+        default=None,
+        metavar="FILE",
+        help="append one JSON line per draft-and-verify cycle to FILE (drafts verified and accepted, copied or "
+        "sampled, the draft head's confidence at each draft), for tuning the draft policy on real sessions",
+    )
+    sp.add_argument(
+        "--draft-temperature",
+        default=None,
+        metavar="F",
+        help="draw a sampled request's MTP drafts from the draft head at F times its temperature (with its top-k, "
+        "top-p and min-p) and accept them by speculative sampling (default 1); off: the head's most likely tokens, "
+        "accepted when the model's own sample equals them, so a seed gives plain decoding's tokens. A host setting",
     )
     sp.add_argument(
         "--draft-model",

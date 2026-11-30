@@ -216,6 +216,78 @@ def prefill(block: Any, x: Tensor, start_pos: Any, real: Any = None, mid: int = 
     return gemm.blocked_linear(block.ssm_out, ggml_type, z, T).reshape(B, T, -1)
 
 
+def serves_verify(block: Any, x: Tensor) -> bool:
+    """Whether `verify` takes this call: as `serves`, for any fixed row count from the convolution's reach up."""
+    B, T, _ = x.shape
+    ssm = block.config.ssm
+    return bool(
+        ACTIVE
+        and _enabled
+        and isinstance(T, int)
+        and B == 1
+        and ssm is not None
+        and not ssm.kda
+        and block.ssm_conv_kernel - 1 <= T
+        and block.head_k_dim % WARP_SIZE == 0
+        and block.head_v_dim % WARP_SIZE == 0
+        and isinstance(x.device, str)
+        and amd_custom_kernels_supported(x.device)
+    )
+
+
+def verify(block: Any, x: Tensor, start_pos: Any) -> Tensor:
+    """The rows of a speculative verify (`tinyllm.tg.speculative.SpecDeltaNetBlock`, recording) computed as `prefill`
+    computes a call, all rows together, with what a rollback needs: the recurrent state after each row but the last
+    in `block.snapshots` (the last in the state itself), and the convolution's inputs, the previous ones then the
+    call's, in `block.conv_window`. The rows round as a prefill call's do, not as one-token decoding's: for a model
+    whose verify is not bit for bit with decoding anyway (Qwen3.8-Flash-Next's mixers and sparse attention)."""
+    B, T, _ = x.shape
+    ssm = block.config.ssm
+    assert len(start_pos) == 1 and isinstance(T, int) and B == 1 and not ssm.kda
+    pos = start_pos[0]
+    assert isinstance(pos, UOp), "the position must be a bound variable"
+    heads, v_dim, k_heads, k_dim = block.num_v_heads, block.head_v_dim, block.num_k_heads, block.head_k_dim
+    hist, channels = block.ssm_conv_kernel - 1, block.conv_channels
+    assert hist <= T <= len(block.snapshots) + 1, f"a verify of {T} rows"
+
+    x = x.half()
+    gate = block.attn_gate(x).float().contiguous().reshape(T, heads * v_dim)
+    beta = block.ssm_beta(x).sigmoid().reshape(B, T, heads)
+    g = (block.ssm_alpha(x).float() + block.ssm_dt["bias"]).reshape(B, T, heads, -1)
+    a, lb = block.ssm_a.reshape(heads, -1), ssm.gate_lower_bound
+    log_alpha = g.softplus() * a if lb is None else (g * a.abs()).sigmoid() * lb
+    beta, alpha = beta.transpose(1, 2).float(), log_alpha.transpose(1, 2).exp()
+
+    state = block.conv_state
+    qkv = block.attn_qkv(x).float().contiguous().reshape(T, channels)
+    weight = block.ssm_conv1d["weight"].flatten(1).contiguous()
+    position, old = Tensor(pos), state.reshape(hist, channels)
+    qn = Tensor.empty(B, k_heads, T, k_dim, dtype=dtypes.float32, device=x.device)
+    kn, kq = Tensor.empty_like(qn), Tensor.empty(B, k_heads, T, dtype=dtypes.float32, device=x.device)
+    fxn = functools.partial(_qk_kernel, heads=k_heads, dim=k_dim, hist=hist)
+    qn, kn, kq = Tensor.custom_kernel(qn, kn, kq, qkv, old, weight, position, fxn=fxn)[:3]
+    v = Tensor.empty(B, heads, T, v_dim, dtype=dtypes.float32, device=x.device)
+    fxn = functools.partial(_v_kernel, first=2 * k_heads * k_dim, hist=hist)
+    v = Tensor.custom_kernel(v, qkv, old, weight, position, fxn=fxn)[0]
+
+    # the window (previous inputs, then the call's) is built from the projection as a later state of its buffer, one
+    # that follows the first kernel, as `prefill` orders its store; both stores read the window, which reads the
+    # state as it was before them
+    after = Tensor(qkv.uop.after(kq.uop)).reshape(B, T, channels).cast(state.dtype)
+    window = Tensor(pos).eq(0).where(0, state).cat(after, dim=1).contiguous()  # (B, hist + T, channels)
+    stores = (
+        state.uop.store(window[:, T : T + hist].uop),
+        block.conv_window[:, : hist + T].uop.store(window.uop),
+    )
+    snapshots = [(j + 1, block.snapshots[j].uop) for j in range(T - 1)]  # the state after row j
+    core = gated_delta_rows(qn, kn, v, beta, alpha, block.recurrent_state.uop, snapshots, position, stores, kq)
+    norm = block.ssm_norm
+    z = Tensor.empty(T, heads * v_dim, dtype=dtypes.half, device=x.device)
+    fxn = functools.partial(_out_kernel, eps=norm.eps, silu=bool(ssm.silu_gate), tile=0)
+    z = Tensor.custom_kernel(z, core, gate, norm.weight.contiguous(), fxn=fxn)[0]
+    return block.ssm_out(z.cast(x.dtype).reshape(B, T, -1))
+
+
 def install() -> None:
     """Route the prefill calls of tinygrad.llm's DeltaNet blocks here (once per process)."""
     global _enabled

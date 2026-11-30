@@ -25,6 +25,7 @@ GGUF reader and decoder before a file is parsed.
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable
 from typing import Any
 
 from tinygrad import Tensor, UOp, dtypes
@@ -120,21 +121,31 @@ def _codes(raw: UOp, base: UOp, group: UOp, ggml_type: int) -> list[UOp]:
     return [((qs[(j % 16) // 4] >> (8 * (j % 4) + 4 * (j // 16))) & 15) | (((qh >> j) & 1) << 4) for j in range(32)]
 
 
-@functools.cache
-def _moe_small_kernel(
-    out: UOp, raw: UOp, x: UOp, sel: UOp, out_features: int, in_features: int, ggml_type: int, x_share: int
-) -> UOp:
-    # out rows are (token, slot): the slot's expert reads its weight rows, x_share slots share an activation row
+def expert_words(ggml_type: int, out_features: int, in_features: int) -> int:
+    """Raw words of one expert's weights."""
+    elems, nbytes = BLOCK[ggml_type]
+    return out_features * in_features // elems * (nbytes // int(WORD[ggml_type].itemsize))
+
+
+def group_dot(
+    raw: UOp,
+    x: UOp,
+    ggml_type: int,
+    out_features: int,
+    in_features: int,
+    expert_of: Callable[[UOp], UOp],
+    token_of: Callable[[UOp], UOp],
+) -> Callable[[UOp, UOp, UOp], UOp]:
+    """(row, output, group) -> group `group`'s share (32 inputs) of row `row`'s dot product for `output`: the weights
+    of expert `expert_of(row)` times the activations of `token_of(row)`."""
     elems, nbytes = BLOCK[ggml_type]
     words_per_block = nbytes // raw.dtype.itemsize
-    expert_words = out_features * in_features // elems * words_per_block
-    experts = raw.shape[0] // expert_words
+    words = expert_words(ggml_type, out_features, in_features)
 
-    def group_dot(row: UOp, output: UOp, group: UOp) -> UOp:
-        expert = sel[row].cast(dtypes.weakint).maximum(0).minimum(experts - 1)
-        token = row // x_share
+    def share(row: UOp, output: UOp, group: UOp) -> UOp:
+        expert, token = expert_of(row), token_of(row)
         block = group // 2 if ggml_type == Q2_0 else group
-        base = expert * expert_words + (output * in_features // elems + block) * words_per_block
+        base = expert * words + (output * in_features // elems + block) * words_per_block
         xv = [_amd_load(x[token, group, 4 * k], 4) for k in range(8)]
         xs = [xv[j // 4][j % 4] for j in range(32)]
         # four partial sums of code * activation, so the multiply-adds do not wait on each other
@@ -147,7 +158,25 @@ def _moe_small_kernel(
             return _half(dm & 0xFFFF) * dot + _half(dm >> 16) * xsum
         return _half(raw[base]) * (dot - (16 if ggml_type == Q5_0 else 1) * xsum)
 
-    return _decode_linear(out, out_features, in_features // 32, group_dot, "moe_" + NAMES[ggml_type])
+    return share
+
+
+@functools.cache
+def _moe_small_kernel(
+    out: UOp, raw: UOp, x: UOp, sel: UOp, out_features: int, in_features: int, ggml_type: int, x_share: int
+) -> UOp:
+    # out rows are (token, slot): the slot's expert reads its weight rows, x_share slots share an activation row
+    experts = raw.shape[0] // expert_words(ggml_type, out_features, in_features)
+    dot = group_dot(
+        raw,
+        x,
+        ggml_type,
+        out_features,
+        in_features,
+        lambda row: sel[row].cast(dtypes.weakint).maximum(0).minimum(experts - 1),
+        lambda row: row // x_share,
+    )
+    return _decode_linear(out, out_features, in_features // 32, dot, "moe_" + NAMES[ggml_type])
 
 
 def moe_small_linear(layer: Any, found: tuple[int, Tensor], sel: Tensor, x: Tensor) -> Tensor:

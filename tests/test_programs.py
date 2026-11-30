@@ -224,8 +224,9 @@ def test_flash_next_program_captured_by_its_first_call_is_the_one_two_calls_buil
 @pytest.mark.gpu
 def test_flash_next_loads_its_programs_and_computes_the_same() -> None:
     """Qwen3.8-Flash-Next `UD-Q4_K_XL` with its MTP block and 256-token chunks (few programs): the process that loads
-    the programs builds none and reproduces prompts, plain and sampled decoding, draft-and-verify cycles, a copied
-    block and a resumed prompt bit for bit (`tools/program_cache_check.py`)."""
+    the programs builds none and reproduces prompts, plain and sampled decoding, draft-and-verify cycles of both
+    verify sizes (4 drafts, and a chain continued to 7), a copied block and a resumed prompt bit for bit
+    (`tools/program_cache_check.py`)."""
     from tinyllm.server.serve import find_mtp
     from tinyllm.weights.resolve import find_model
 

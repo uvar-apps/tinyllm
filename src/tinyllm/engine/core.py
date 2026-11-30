@@ -75,7 +75,10 @@ class _Active:
     prefill_seconds: float = 0.0
     last: int | None = None  # the last sampled token, still to be fed
     device: bool = False  # decode samples on the device (runner.feed_sampled)
-    copied: int = 0  # tokens that came from blocks copied from earlier text (runner.last_drafted)
+    copied: int = 0  # tokens that came from blocks copied from earlier text (runner.last_copied)
+    cycles: int = 0  # draft-and-verify cycles, the drafts they verified, and the drafts accepted
+    drafted: int = 0
+    accepted: int = 0
 
 
 class Engine:
@@ -216,11 +219,17 @@ class Engine:
                 if a.device and k and a.fed + self.speculative_rows < self.runner.max_context:
                     # one draft-and-verify cycle: the last token and the drafts the main model agreed with go in,
                     # and the main model's own tokens at those rows come out (n accepted drafts and one more)
-                    rows, n = self.runner.feed_speculative(a.last, a.sampler.device_rows(self.speculative_rows))
+                    if getattr(self.runner, "takes_draws", False) and not a.sampler.params.greedy:
+                        # sampled drafts, accepted by speculative sampling: two more uniform numbers a position
+                        settings, draws = a.sampler.speculative_rows(self.speculative_rows)
+                        rows, n = self.runner.feed_speculative(a.last, settings, draws=draws)
+                    else:
+                        rows, n = self.runner.feed_speculative(a.last, a.sampler.device_rows(self.speculative_rows))
                     a.fed += n + 1
-                    drafted = int(getattr(self.runner, "last_drafted", k))  # K, or a copied block's drafts
+                    drafted = int(getattr(self.runner, "last_drafted", k))  # the drafts verified
                     self.metrics.record_cycle(drafted, n)
-                    if drafted != k:
+                    a.cycles, a.drafted, a.accepted = a.cycles + 1, a.drafted + drafted, a.accepted + n
+                    if getattr(self.runner, "last_copied", drafted != k):  # a block copied from earlier text
                         a.copied += n
                     for j in range(n + 1):
                         self._emit(a, a.sampler.from_device(rows[j]))
@@ -298,14 +307,19 @@ class Engine:
             prefill=a.prefill_seconds if prompt_fed > 0 else None,
             decode=decode_seconds if a.first_token_at is not None else None,
         )
+        cycles = ""
+        if a.cycles:  # what a cycle cost and gave: decode time per cycle, drafts verified and accepted
+            ms = 1e3 * decode_seconds / a.cycles
+            cycles = f"  cycles {a.cycles} of {ms:.1f} ms, accepted {a.accepted} of {a.drafted}"
         log.info(
-            "%s %s prompt %d (cached %d) out %d%s  queue %.2fs  ttft %s  prefill %s tok/s  decode %s tok/s",
+            "%s %s prompt %d (cached %d) out %d%s%s  queue %.2fs  ttft %s  prefill %s tok/s  decode %s tok/s",
             r.id,
             reason,
             len(r.prompt),
             a.cached,
             a.generated,
             f" (copied {a.copied})" if a.copied else "",
+            cycles,
             event.queue_seconds,
             f"{event.first_token_seconds:.2f}s" if event.first_token_seconds is not None else "-",
             f"{event.prefill_tokens_per_second:.0f}" if event.prefill_tokens_per_second else "-",

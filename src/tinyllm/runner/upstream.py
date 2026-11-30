@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -40,8 +41,11 @@ class UpstreamRunner:
         mtp_path: str | Path | None = None,
         copy: int = 0,
         programs: str | Path | None = None,
+        extend: int = 0,
     ) -> None:
-        # `programs`: a directory the compiled programs are kept in between starts (tinyllm.tg.programs)
+        # `programs`: a directory the compiled programs are kept in between starts (tinyllm.tg.programs); `extend`:
+        # drafts a chain of the MTP block continues by when its drafts are sure (tinyllm.tg.upstream.EXTEND_GATE)
+        self.spec_trace: str | None = None  # a file each draft-and-verify cycle appends a JSON line to
         self.session = UpstreamSession(
             model_path,
             max_context,
@@ -54,6 +58,7 @@ class UpstreamRunner:
             mtp_path=mtp_path,
             copy=copy,
             programs=programs,
+            extend=extend,
         )
         # where a new prompt that departs from the held tokens can resume (0 slots: only exact extensions)
         self.checkpoints = Checkpoints(self.session.checkpoints)
@@ -253,21 +258,52 @@ class UpstreamRunner:
 
     @property
     def last_drafted(self) -> int:
-        """Drafts of the last cycle: K, or those of a block copied from earlier text."""
+        """Drafts the last cycle verified: K, fewer (the session's `draft_gate`), or a copied block's."""
         return int(self.session.last_drafted)
 
+    @property
+    def last_copied(self) -> bool:
+        """Whether the last cycle verified a block copied from earlier text."""
+        return bool(getattr(self.session, "last_copied", False))
+
+    @property
+    def takes_draws(self) -> bool:
+        """Whether `feed_speculative` samples a sampled request's drafts, given `draws` (speculative sampling)."""
+        return bool(getattr(self.session, "takes_draws", False)) and self.session.draft_temperature is not None
+
     def feed_speculative(
-        self, token: int, params: Sequence[Sequence[float]], copy: Sequence[int] | None = None
+        self,
+        token: int,
+        params: Sequence[Sequence[float]],
+        copy: Sequence[int] | None = None,
+        verify: int | None = None,
+        draws: Sequence[Sequence[float]] | None = None,
     ) -> tuple[np.ndarray, int]:
         """One draft-and-verify cycle after `token` (tinyllm.tg.speculative): device-sampler results per verify
         row and n; rows 0..n are the n + 1 tokens produced. `params`: `speculative_rows` rows of settings. `copy`
-        forces a copied block of those tokens (warming up). The array is reused by the next call."""
+        forces a copied block of those tokens, `verify` the count of drafts verified (warming up). `draws`: two
+        more uniform numbers per row, with which a sampled request's drafts are drawn and accepted (`takes_draws`).
+        The array is reused by the next call."""
         first = len(self.tokens)
-        rows, n = self.session.speculate(int(token), params, copy)
+        rows, n = self.session.speculate(int(token), params, copy, verify, draws)
+        if self.spec_trace is not None:
+            self._trace_cycle(self.spec_trace, n)
         self._written_end = max(self._written_end, first + self.session.last_drafted + 1)  # the verify's rows
         self._extend([int(token), *(int(t) for t in rows[:n, 0])])
         self._after_decode()
         return rows, n
+
+    def _trace_cycle(self, path: str, n: int) -> None:
+        """One JSON line a cycle, for tuning the draft policy on real sessions: the drafts verified and accepted,
+        whether they were a copied block or sampled, and how sure the draft head was at each MTP draft."""
+        s = self.session
+        record: dict[str, Any] = {"pos": int(s.pos), "verified": int(s.last_drafted), "accepted": int(n)}
+        record["copied"], record["sampled"] = bool(s.last_copied), bool(getattr(s, "last_sampled", False))
+        rows = getattr(s, "_draft_rows_io", None)
+        if rows is not None and not s.last_copied:  # each MTP draft's head confidence (`draft_row`'s second value)
+            record["sure"] = [round(float(v), 4) for v in rows[1].reshape(s.speculative, -1)[:, 1]]
+        with open(path, "a") as f:
+            f.write(json.dumps(record) + "\n")
 
     def warmup(self) -> None:
         """Compile the prefill programs (the full chunk's, those of the shorter fixed lengths and those for partial
@@ -287,9 +323,13 @@ class UpstreamRunner:
         sampler = [1.0, 20, 0.95, 0.0, 0.5]
         rows, block = [sampler] * self.speculative_rows, [0] * self.copy
 
-        def cycles(*copy: list[int]) -> None:
+        def cycles(copy: list[int] | None = None, verify: int | None = None) -> None:
             for _ in range(3):
-                self.feed_speculative(0, rows, *copy)
+                self.feed_speculative(0, rows, copy, verify)
+
+        # with chains continued past K drafts every size is forced: the warm-up's drafts may all look sure (then
+        # the K-draft verify would first run, and be built, in a request) or none
+        counts = tuple(getattr(self.session, "verify_counts", ()))
 
         def first() -> None:
             """The programs that are the first of their function."""
@@ -299,7 +339,9 @@ class UpstreamRunner:
             if self.device_sampling:
                 stage("decode", lambda: (self.feed_sampled(0, sampler), self.feed_sampled(0, sampler)))
             if self.speculative:  # draft-and-verify cycles, and the restore program for each rejected row
-                stage("draft and verify", cycles)
+                stage("draft and verify", cycles, None, min(counts) if len(counts) > 1 else None)
+                if len(counts) > 1:  # the continuation and its verify
+                    stage("longer chains", cycles, None, max(counts))
                 if self.copy:  # the verify of a copied block
                     stage("copied block", cycles, block)
                 for n in range(self.speculative_rows - 1):

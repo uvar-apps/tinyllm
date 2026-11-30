@@ -213,6 +213,26 @@ def test_speculative_seeded_sampling_matches_plain_decoding() -> None:
     assert len(set(_tokens(plain))) > 5 and 0 in runner.cycles  # draws differ from the drafts and get rejected
 
 
+def test_sampled_requests_hand_the_runner_draws_when_it_takes_them() -> None:
+    class Drawing(SpecCountingRunner):
+        takes_draws = True
+
+        def __init__(self) -> None:
+            super().__init__(speculative=3)
+            self.draws: list[object] = []
+
+        def feed_speculative(self, token, params, draws=None):  # type: ignore[no-untyped-def]
+            self.draws.append(draws)
+            return super().feed_speculative(token, params)
+
+    runner = Drawing()
+    _run_one(Engine(runner), EngineRequest("a", [1, 2], GREEDY, max_tokens=8))
+    assert runner.draws and all(d is None for d in runner.draws)
+    runner = Drawing()
+    _run_one(Engine(runner), EngineRequest("b", [1, 2], SamplingParams(temperature=1.0, top_k=6, seed=2), max_tokens=8))
+    assert runner.draws and all(getattr(d, "shape", None) == (runner.speculative + 1, 2) for d in runner.draws)
+
+
 def test_speculative_off_near_the_context_limit_and_when_disabled() -> None:
     runner = SpecCountingRunner(speculative=3, max_context=10)
     events, done = _run_one(Engine(runner), EngineRequest("a", [1, 2], GREEDY, max_tokens=20))

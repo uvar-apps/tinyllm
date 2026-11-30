@@ -93,9 +93,18 @@ print(reply.choices[0].message.content)
   per step from one pass of a 1.1 GB drafter: on the 27B about 50 tok/s on code and reasoning, 31 on average over
   mixed prompts, against 35 and 28 with the MTP block (research findings, sections 5.7 and 5.8). Output is the same as without speculation, token for token, greedy or seeded: the verify
   computes bit for bit what one-token decoding computes (`tools/rollback_check.py`). Drafts use a Q4_0 copy of the
-  output head made at load (`TINYLLM_DRAFT_HEAD=output` uses the model's own; `q4:98304` keeps only the first
-  98,304 tokens, faster for English and code, poor for other languages). Requests that sample on the host decode
-  one token at a time. `/metrics` counts drafts and accepted drafts.
+  output head made at load; Qwen3.8-Flash-Next's copy keeps only its first 98,304 tokens, faster for English and
+  code but poor for Chinese, Japanese and Russian, whose tokens mostly lie above (`TINYLLM_DRAFT_HEAD=q4` copies the
+  whole head, `output` uses the model's own, `q4:<rows>` keeps the first rows). Qwen3.8-Flash-Next drafts 4 and
+  continues the chain by 3 more when all 4 have a draft-head probability of 0.9 or more (`--extend N`, 0 turns it
+  off): +14% on sampled long-context code, +4 to 5% greedy, prose level (docs/04-qwen3.8-flash-next.md, "Longer
+  chains when the drafts are sure"). Sampled requests on Qwen3.8-Flash-Next draw their drafts from the draft head at
+  their own temperature, top-k and top-p, and accept them by speculative sampling (with probability min(1, p / q),
+  a rejected one replaced from what is left of p): the output is distributed as plain decoding's, but a seed no
+  longer gives plain decoding's tokens. On the user's pi coding session +7 and +16% per request against drafting the
+  most likely tokens; `--draft-temperature off` brings back seed-identical outputs (docs/04-qwen3.8-flash-next.md,
+  "Speculative sampling for sampled requests"). Greedy requests are unchanged. Requests that sample on the host
+  decode one token at a time. `/metrics` counts drafts and accepted drafts.
 - Qwen3.8-Flash-Next (`UD-Q4_K_XL` and `UD-IQ4_XS`, pass the first of the four shards) serves with its chat template
   and tool calls, at its own 262,144-token context unless `--ctx` gives another (the full cache takes about 7 GiB
   more than 32,768). Its sparse attention runs on tinyllm's kernels (`qsa`): each token reads at most 2,051 positions,
@@ -180,7 +189,7 @@ tinyllm adds its own GPU kernels where tinygrad has no fast path (`src/tinyllm/t
 | `q6k` | Q6_K, prefill only | Q6_K file prefill: 123 → 162 tok/s (decode was already at the limit) |
 | `q8` | Q8_0, prefill only | Q8_0 file prefill: 131 → 210 tok/s (with fixed-length chunks, below) |
 | `attention` | one-token attention and the speculative verify, gfx11 | DFlash2 cycle at 32k: 309 → 154 ms; at 128k: 404 → 283 ms |
-| `moe` | expert layers in Q5_0, Q5_1, Q2_0 | Qwen3.8-Flash-Next (not the 27B): one token's expert down projection 0.85 → 0.11 ms; `UD-Q4_K_XL` decode 6.9 → 26.6 tok/s with the rest of F1 |
+| `moe` | expert layers in Q5_0, Q5_1, Q2_0; expert calls of 2 to 15 rows (the speculative verify) with their grid ordered by output, so that rows sharing an expert read it together | Qwen3.8-Flash-Next (not the 27B): one token's expert down projection 0.85 → 0.11 ms; `UD-Q4_K_XL` decode 6.9 → 26.6 tok/s with the rest of F1; MTP decoding 44.5 → 48.9 tok/s on six prompts, bit for bit then (51.4 with the 98,304-token draft head, now the default); since each row's chunks are summed in one wave (`CHUNKS_IN_WAVE`, one more ms off a cycle) the rows round differently from decoding's |
 | `moe_mm` | expert layers in prefill (Q4_K, Q5_K, Q5_1, Q8_0), grouped by expert, gate and up fused; the choice of experts and the routing tables for large calls | Flash-Next `UD-Q4_K_XL`: one 2,048-token Q4_K gate call 83.5 → 5.0 ms; choosing 10 of 512 experts for 2,048 tokens 0.61 → 0.07 ms, the routing tables 0.62 → 0.06 |
 | `hc` | Flash-Next's gated residual in prefill: stream norm and inject gates in one kernel, which in large calls also takes the residual update of the sublayer before; the mix read from that kernel's fp16 tiles | 2,048-token pass 2,674 → 2,520 ms; later, 16,384 tokens of code 1,222–1,231 → 1,263 tok/s |
 | `delta` | the DeltaNet block in prefill (fixed-length calls of 32 rows or more): convolution, norms and output gate in three kernels, its scan with a state row on four lanes | 128-token calls, UD-Q4_K_XL: 355–359 → 372–373 tok/s; Q8_0: 364–365 → 373–374. Flash-Next 2,048-token pass: the block 295 → 155 ms; 16,384 tokens of code 1,010 → 1,089 tok/s |
@@ -188,7 +197,7 @@ tinyllm adds its own GPU kernels where tinygrad has no fast path (`src/tinyllm/t
 
 They are on by default. `TINYLLM_KERNELS=none` (or a subset, such as `dense`) selects tinygrad's own paths for
 comparison. `tools/dense_kernel_check.py`, `tools/q4_kernel_check.py`, `tools/prefill_kernel_check.py` and
-`tools/moe_kernel_check.py`, `tools/moe_mm_check.py`, `tools/moe_route_check.py`, `tools/qsa_check.py`,
+`tools/moe_kernel_check.py`, `tools/moe_mm_check.py`, `tools/moe_route_check.py`, `tools/moe_rows_check.py`, `tools/qsa_check.py`,
 `tools/delta_scan_check.py`, `tools/deltanet_check.py` and `tools/tile_layout_check.py` check them on the GPU; `tools/profile_step.py --set` compares kernel settings inside the model.
 
 Large prefill calls of Q8_0 and Q6_K layers run on a tiled kernel (`gemm.py`). For layers with many inputs and few

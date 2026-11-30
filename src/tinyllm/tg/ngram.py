@@ -10,9 +10,12 @@ tinygrad copies the rows out of its own mapping of the file. That mapping asks f
 block of the file (btrfs, kernel 7.2). One token's 16 rows took 63 ms that way, twice a whole decode step
 (docs/04-qwen3.8-flash-next.md). `FileRows` reads them from its own descriptor with readahead off
 (POSIX_FADV_RANDOM). It first tries a non-blocking read of every row (RWF_NOWAIT), which copies a row that is in
-the page cache in under a microsecond and refuses one that is not. The rows refused are then read from a pool of
-threads, so the NVMe serves them in parallel: 0.4 ms for a token's 16 rows when none are cached. On a file system
-without non-blocking reads (tmpfs) every row goes to the pool.
+the page cache in under a microsecond and refuses one that is not. The kernel is then asked for all the refused
+rows at once (POSIX_FADV_WILLNEED, which starts their reads and returns), and they are read here as they arrive,
+so the NVMe serves them in parallel without threads (`WILLNEED`). A pool of threads did the same, 0.4 ms for a
+token's 16 rows when none are cached; but in a speculative cycle, with the CPU clocked down under the GPU's load,
+its rows took 4.7 ms (median of the cycles that read any) while the GPU waited. On a file system without
+non-blocking reads (tmpfs) every row is read on its own.
 
 Calls of many positions (prefill) gather their rows with numpy from a mapping of the table instead, split over the
 pool (`MAPPED`): 5 ms for the 32,768 rows of a 2,048-token call when they are cached. Calls of a few positions
@@ -45,6 +48,7 @@ PAGE = 4096
 MAPPED = True  # calls of MAPPED_SPLIT positions or more gather their rows from a mapping of the file with numpy
 MAPPED_SPLIT = 64  # fewer positions (decoding, a speculative verify) read each row on its own
 PREFETCH = True  # the next prefill call's rows written by a background thread while the current call runs
+WILLNEED = True  # rows not in the page cache: their reads started together by the kernel; False: a pool of threads
 
 
 def row_ids(ple: Any, tokens: list[int], start: int, n: int) -> np.ndarray:
@@ -180,7 +184,12 @@ class FileRows:
         self.warm += len(ids) * per - len(cold)
         if cold:
             self.cold += len(cold)
-            list(self.pool.map(self._read_blocking, (cold[i::THREADS] for i in range(min(THREADS, len(cold))))))
+            if WILLNEED:
+                for _, src in cold:
+                    os.posix_fadvise(self.fd, src, rb, os.POSIX_FADV_WILLNEED)
+                self._read_blocking(cold)
+            else:
+                list(self.pool.map(self._read_blocking, (cold[i::THREADS] for i in range(min(THREADS, len(cold))))))
 
     def zero(self, start: int, n: int) -> None:
         """Zero the host slots of positions start .. start + n - 1: the rows a padded call reads for its padding

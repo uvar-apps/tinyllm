@@ -5,7 +5,9 @@ layer's first call the wrapper checks whether the layer's weights are something 
 or if that kernel is not enabled, the layer keeps tinygrad's own path. The decision is stored on the layer.
 With "attention" enabled it also wraps the model's `flash_attention`, so one-token calls (decoding) run on
 `tinyllm.tg.kernels.decode_mma`, which the speculative verify then uses too. With "moe", expert layers stored
-as Q5_0, Q5_1 or Q2_0 (which tinygrad's MoE kernels do not cover) run on `tinyllm.tg.kernels.moe_small`. With
+as Q5_0, Q5_1 or Q2_0 (which tinygrad's MoE kernels do not cover) run on `tinyllm.tg.kernels.moe_small`, and
+expert calls of 2 to 15 rows (the speculative verify) on `tinyllm.tg.kernels.moe_rows`, which reads each expert
+once for all of them. With
 "qsa", Qwen3.8-Flash-Next's sparse attention layers run on `tinyllm.tg.kernels.qsa`; with "moe_mm", expert layers
 in prefill run grouped by expert on the matrix cores (`tinyllm.tg.kernels.moe_mm`); with "hc", Flash-Next's gated
 residual normalises its streams and computes its gates in one kernel in prefill (`tinyllm.tg.kernels.hc`); with
@@ -33,6 +35,8 @@ from tinyllm.tg.kernels import (
     hc,
     iq4xs,
     moe_mm,
+    moe_rows,
+    moe_select,
     moe_small,
     q4,
     q6k,
@@ -156,6 +160,8 @@ def _install_experts() -> None:
         found = self.__dict__.get("_tinyllm_moe", _UNSET)
         if found is _UNSET:
             found = self._tinyllm_moe = _choose_experts(self)
+        if "moe" in _enabled and moe_rows.serves(self, sel, found):  # a few rows: each expert read once
+            return moe_rows.rows_linear(self, found, sel, x)
         return original(self, sel, x) if found is None else moe_small.moe_small_linear(self, found, sel, x)
 
     __call__._tinyllm_hook = True  # type: ignore[attr-defined]
@@ -179,6 +185,8 @@ def install(names: Iterable[str] = KERNELS) -> None:
         hc.install()
     if "delta" in names:
         deltafuse.install()
+    if "moe" in names:
+        moe_select.install()
     _install_experts()
     original = amd.Linear.__call__
     if getattr(original, "_tinyllm_hook", False):

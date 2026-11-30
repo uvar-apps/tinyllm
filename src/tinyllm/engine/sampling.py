@@ -130,6 +130,19 @@ class Sampler:
         head = [p.temperature, float(p.top_k), p.top_p, p.min_p]
         return [[*head, float(np.random.default_rng([self.stream, self.count + j]).random())] for j in range(count)]
 
+    def speculative_rows(self, count: int) -> tuple[list[list[float]], np.ndarray]:
+        """`device_rows(count)` and, for each of those positions, two more uniform numbers from the same
+        generator: the draft's own draw and its acceptance test, for speculative sampling (independent of each
+        other and of the row's number, which draws the token that replaces a rejected draft)."""
+        p = self.params
+        head = [p.temperature, float(p.top_k), p.top_p, p.min_p]
+        rows, draws = [], np.zeros((count, 2), dtype=np.float32)
+        for j in range(count):
+            u = np.random.default_rng([self.stream, self.count + j]).random(3)  # u[0]: `device_rows`' number
+            rows.append([0.0, 1.0, 1.0, 0.0, 0.0] if p.greedy else [*head, float(u[0])])
+            draws[j] = u[1:]
+        return rows, draws
+
     def from_device(self, out: np.ndarray) -> Sample:
         """The Sample a device sampler chose; records it. `out`: token, log-sum-exp, candidate logits, their ids."""
         k = DEVICE_CANDIDATES

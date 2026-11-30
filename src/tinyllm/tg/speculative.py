@@ -54,6 +54,9 @@ class SpecDeltaNetBlock(GatedDeltaNetBlock):  # type: ignore[misc]
     """
 
     recording = False
+    # a verify computes its rows together, as a prefill call does (`tinyllm.tg.kernels.deltafuse.verify`), not one
+    # at a time with decoding's kernels: for a model whose verify is not bit for bit with decoding anyway
+    rows_together = False
     snapshots: Any = None  # T - 1 buffers (B, H, V, K) float32: the recurrent state after each row but the last
     conv_window: Any = None  # (B, kernel - 1 + T, channels): the convolution's previous inputs, then the T rows
     padding: Any = None  # a padded prefill call (`padded`): (real rows as a bound variable, the checkpoint's row)
@@ -133,6 +136,8 @@ class SpecDeltaNetBlock(GatedDeltaNetBlock):  # type: ignore[misc]
             return self._padded(x, start_pos)
         if not self.recording:
             return super()._attention(x, start_pos, idx_mask)
+        if self.rows_together and deltafuse.serves_verify(self, x):
+            return deltafuse.verify(self, x, start_pos)
         B, T, _ = x.shape
         ssm = self.config.ssm
         assert len(start_pos) == 1 and isinstance(T, int) and not ssm.kda, "recording: one fixed-length row"

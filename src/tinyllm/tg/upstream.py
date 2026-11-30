@@ -49,7 +49,7 @@ from tinyllm.tg import speculative as spec
 from tinyllm.tg.dflash import DFlash
 from tinyllm.tg.kernels.moe_small import install_decoders
 from tinyllm.tg.kernels.topk import topk
-from tinyllm.tg.sampler import OUTPUT, PARAMS, sample_row
+from tinyllm.tg.sampler import OUTPUT, PARAMS, candidates, draft_row, sample_row, speculative_accept
 
 install_decoders()  # Q2_0, which tinygrad at the pinned commit cannot read (Qwen3.8-Flash-Next UD-IQ4_XS)
 
@@ -75,6 +75,19 @@ STATIC_SIZES, STATIC_SIZES_ENV = (512, 768, 1024, 1280, 1536, 1792), "TINYLLM_ST
 # the head the MTP drafts with: "q4" (a Q4_0 copy, the default), "output" (the model's own) or "q4:<rows>" (a Q4_0
 # copy of the first rows only, for English and code); see tinyllm.tg.mtp.draft_head
 DRAFT_HEAD_ENV = "TINYLLM_DRAFT_HEAD"
+# the draft head by architecture where it is not "q4". Qwen3.8-Flash-Next drafts with the first 98,304 of its
+# 248,320 rows, as Gufo does: 51.4 tok/s against 48.9 on six prompts of English and code, but only 44 to 48% of the
+# tokens of Chinese, Japanese and Russian text fall below that id, so drafts there mostly miss ("q4" for those)
+# (docs/04-qwen3.8-flash-next.md, "The verify's experts in output order")
+ARCH_DRAFT_HEAD = {"qwen4exp": "q4:98304"}
+# A chain of K drafts continues by `extend` more (a session setting) when each of the K drafts has at least this
+# probability under the draft head, at the request's temperature (1 when greedy): the verify then takes K + extend.
+# Qwen3.8-Flash-Next, K = 4 and 3 more (docs/04-qwen3.8-flash-next.md, "Longer chains when the drafts are sure")
+EXTEND_GATE = 0.9
+# sampled requests' drafts: drawn from the draft head at this multiple of the request's temperature, with its top-k,
+# top-p and min-p, and accepted by speculative sampling (`speculative_accept`); None: the draft head's most likely
+# tokens, accepted when the main model's own sample equals them, so a seed gives the tokens of plain decoding
+DRAFT_TEMPERATURE: float | None = None
 # Copied blocks (`UpstreamSession.speculate`): the tokens before the block that must also precede its source, how far
 # back a longer match is looked for to choose between sources, and the cycles without copies after a block of which
 # fewer than half the drafts were accepted
@@ -110,6 +123,12 @@ class _LogitsTransformer(Transformer):  # type: ignore[misc]
         if self.taps is not None:
             Tensor.realize(logits, self.taps[1](features[0].cat(*features[1:], dim=-1), start_pos[0]))
         return logits
+
+
+def _last_row(tokens: Any) -> int | None:
+    """The last row of a call of fixed length, None for a symbolic one (whose MTP pass then runs every row)."""
+    length = tokens.shape[1]
+    return length - 1 if isinstance(length, int) else None
 
 
 def _mapped(n: int) -> tuple[Any, Any]:
@@ -181,6 +200,7 @@ class UpstreamSession:
         mtp_path: str | Path | None = None,
         copy: int = 0,
         programs: str | Path | None = None,
+        extend: int = 0,
     ) -> None:
         self.rows, self.chunk, self.logits = rows, chunk, logits
         # the compiled programs, kept in the directory `programs` between starts (tinyllm.tg.programs); None
@@ -197,6 +217,7 @@ class UpstreamSession:
         if copy and (copy + 1) % 16:
             raise ValueError(f"a copied block's verify needs a multiple of 16 rows, not {copy + 1}")
         self._copy_request = copy
+        self._extend_request = extend  # drafts a confident chain continues by (MTP block, two programs a cycle)
         set_polling_wait(polling_wait)
         # tinyllm's own kernels (tinyllm.tg.kernels); TINYLLM_KERNELS selects them, "none" keeps tinygrad's paths
         if kernels is None or kernels:
@@ -334,6 +355,7 @@ class UpstreamSession:
             "partial": list(self.partial_sizes),
             "speculative": self.speculative,
             "copy": self.copy if self.speculative else 0,
+            "extend": self.extend if self.speculative else 0,
             "mtp": self.mtp is not None,
             "dflash": self.dflash is not None,
             "checkpoints": self.checkpoints,
@@ -466,15 +488,26 @@ class UpstreamSession:
         streams = cfg.hc is not None  # Qwen3.8-Flash-Next: residual streams, which its MTP block reads and writes
         if cfg.attn_res_block_size or (streams and not cfg.hc.low_rank):
             raise ValueError("speculative decoding supports plain residual models and Qwen3.8-Flash-Next's streams")
-        setting = os.environ.get(DRAFT_HEAD_ENV, "q4").strip().lower()
+        default = ARCH_DRAFT_HEAD.get(str(self.kv.get("general.architecture", "")), "q4")
+        setting = os.environ.get(DRAFT_HEAD_ENV, default).strip().lower()
+        self.draft_head_rows: int | None = None  # the head's first rows the drafts come from; None: all of them
+        self._draft_ids: tuple[int, Any] | None = None  # (rows, the special tokens' ids after them): `_special_rows`
         if setting == "output":
             self._draft_head = self.model.output
         elif setting == "q4" or setting.startswith("q4:"):
-            rows = int(setting[3:]) if setting.startswith("q4:") else None
-            self._draft_head = tl_mtp.draft_head(self.model.output, rows)
+            self.draft_head_rows = rows = int(setting[3:]) if setting.startswith("q4:") else None
+            extra = self._special_rows(rows) if self.dflash is None else ()  # DFlash2 reads the head's positions
+            self._draft_head = tl_mtp.draft_head(self.model.output, rows, extra)
+            if extra and rows is not None:  # the head's row rows + i is token extra[i]
+                self._draft_ids = (rows, Tensor(list(extra), dtype=dtypes.int32).realize())
         else:
             raise ValueError(f"{DRAFT_HEAD_ENV}: expected output, q4 or q4:<rows>, got {setting!r}")
         self._recurrent = spec.recurrent_blocks(self.model)
+        # Qwen3.8-Flash-Next's verify is not bit for bit with decoding (its mixers and sparse attention round
+        # differently for several rows), so its DeltaNet blocks take all rows of a verify together, in the fused
+        # kernels of a prefill call: about 10 kernels a block instead of about 45 (docs/04-qwen3.8-flash-next.md)
+        for b in self._recurrent:
+            b.rows_together = streams
         # what a partly rejected verify puts back: the DeltaNet blocks' states and the n-gram layer's convolution
         self._rollback: list[Any] = [*self._recurrent]
         if self._ple is not None:
@@ -482,12 +515,17 @@ class UpstreamSession:
         # sparse attention layers (Flash-Next) attend each verify row with decoding's kernel as they are
         full_attention = [] if cfg.indexer is not None else spec.attention_blocks(self.model)
         self._verify_blocks = [*self._rollback, *full_attention]
-        # blocks copied from earlier text: with the MTP block and the two-program cycle (the host step between them)
-        self.copy = self._copy_request if self.mtp is not None and self._ple is not None else 0
-        most = max(k, self.copy)  # the most drafts a verify takes
+        # blocks copied from earlier text, and chains continued past K drafts: with the MTP block and the two-program
+        # cycle (the host step between them)
+        two_programs = self.mtp is not None and self._ple is not None
+        self.copy = self._copy_request if two_programs else 0
+        self.extend = self._extend_request if two_programs else 0
+        r = self._chain_rows = k + self.extend  # the most drafts of the MTP block a verify takes
+        most = max(r, self.copy)  # the most drafts a verify takes
         self.speculative_rows = most + 1  # rows of sampler settings `speculate` wants
         self.copied = [0, 0, 0]  # copied blocks, their drafts, the drafts accepted
-        self.last_drafted = k  # drafts of the last cycle: K, or a copied block's
+        self.last_drafted = k  # drafts of the last cycle's verify: K, K + extend, or a copied block's
+        self.last_copied = False  # whether they were a copied block
         self._copy_pause = 0  # cycles left without copied blocks
         for b in self._rollback:
             b.allocate(most + 1, default_device())
@@ -500,15 +538,30 @@ class UpstreamSession:
         else:
             # what the MTP block reads of the main model at each row of the last verify (after a prefill: its last
             # row): the output-normed hidden, or with residual streams the streams before the final mixer
-            shape = (1, k + 1, cfg.hc.count, cfg.dim) if streams else (1, k + 1, cfg.dim)
+            # (the rows of the longest verify, K + extend + 1)
+            shape = (1, r + 1, cfg.hc.count, cfg.dim) if streams else (1, r + 1, cfg.dim)
             self._vh = Tensor.zeros(*shape).contiguous().realize()
-            self._spec_io = (_mapped(k + 2 + (k + 1) * PARAMS), _mapped((k + 1) * OUTPUT + 1))
-            self._mtp_tokens = np.zeros(k + 1, dtype=np.float32)  # the tokens the main model chose at those rows
+            # in: the MTP's tokens, the last token, the verify rows' sampler settings, the K drafts' own settings
+            self._spec_io = (_mapped(r + 2 + (r + 1 + k) * PARAMS), _mapped((k + 1) * OUTPUT + 1))
+            self._mtp_tokens = np.zeros(r + 1, dtype=np.float32)  # the tokens the main model chose at those rows
             self._cycle_jit = jit("cycle", self._cycle)
             self._draft_jit, self._verify_jit = jit("draft", self._draft), jit("verify", self._verify)
+            if self.extend:  # the continuation of a sure chain, from the MTP block's hidden at its last draft
+                self._g_more = Tensor.zeros(1, 1, *shape[2:]).contiguous().realize()
+                self._more_io, self._more_out = _mapped(self.extend), _mapped((r + 1) * OUTPUT + 1)
+                self._more_jit = jit("more drafts", self._draft_more)
+                self._verify_more_jit = jit("verify more", self._verify_more)
         # with an n-gram embedding the drafts come back to the host, which copies their rows of the table before
-        # the verify reads them: two programs a cycle (`_draft_jit`, `_verify_jit`) instead of one (`_cycle_jit`)
-        self._drafts_io = _mapped(k)
+        # the verify reads them: two programs a cycle (`_draft_jit`, `_verify_jit`) instead of one (`_cycle_jit`).
+        # The host also sees each draft's row (`draft_row`: its candidates under the draft head and how sure the
+        # head was), continues a chain whose K drafts are all sure (`extend_gate`) by `extend` more (`_more_jit`)
+        # before a longer verify (`_verify_more_jit`), and with sampled drafts decides which are accepted
+        self._drafts_io, self._draft_rows_io = _mapped(k), _mapped(k * OUTPUT)
+        self.verify_counts = (k, r) if self.extend else (k,)  # the drafts a cycle of the MTP block may verify
+        self.extend_gate: float | None = EXTEND_GATE  # a host setting, it changes no program; None: never continue
+        self.draft_temperature = DRAFT_TEMPERATURE  # a host setting too (the drafts' settings are program inputs)
+        self.takes_draws = two_programs and self.dflash is None  # `speculate` can sample its drafts (`draws`)
+        self.last_sampled = False  # whether the last cycle's drafts were sampled and accepted by speculative sampling
         self._restore_jits: list[Any] = []
         for n in range(most):
             first = self._restore_jits[0] if n else None
@@ -519,7 +572,7 @@ class UpstreamSession:
             self._copy_jit = jit("copied block", self._verify_copy)
             self._text = np.zeros(self.max_context + c + 1, dtype=np.int32)  # the ids at positions 0..pos - 1
         self._v_prev = UOp.variable("spec_prev", 0, self.max_context - 1)
-        self._v_row = UOp.variable("spec_row", 0, k)
+        self._v_row = UOp.variable("spec_row", 0, r)
         self._v_verify = UOp.variable("spec_pos", 1, self.max_context - 1)
         self._restore_row, self._spec_prev = None, None
 
@@ -527,7 +580,7 @@ class UpstreamSession:
         """The main model's layers over `tokens` (1, T): the output-normed hidden of every row, or with residual
         streams the streams (1, T, count, D) before the final mixer (`_head` mixes them). With `features`, the
         inputs of the DFlash2 drafter's target layers are appended to it (of streams, their mean)."""
-        x = self.model.token_embd(tokens).float()
+        x = tl_mtp.embed(self.model, tokens).float()
         if (hc := self.model.config.hc) is not None:
             x = x.unsqueeze(2).expand(*x.shape[:2], hc.count, x.shape[-1]).contiguous()
         taps = self.dflash.target_layers if features is not None else ()
@@ -601,8 +654,10 @@ class UpstreamSession:
         token after it, `following`) and keeps the last row's hidden for the first draft."""
         h = self._blocks(tokens, start_pos)
         logits = self.model.output(self._head(h[:, -1:]))[:, -1, :].float()
-        g = self.mtp.hidden(self.model, following, h, start_pos)
-        last = h[:, -1:].float().pad(tuple((0, self.speculative) if i == 1 else None for i in range(h.ndim)))
+        # the MTP block's cache for these rows; its output is not read (the first draft program starts from `_vh`),
+        # so the feed-forward runs for one row (`hidden`'s `row`)
+        g = self.mtp.hidden(self.model, following, h, start_pos, _last_row(tokens))
+        last = h[:, -1:].float().pad(tuple((0, self._chain_rows) if i == 1 else None for i in range(h.ndim)))
         Tensor.realize(logits, g, self._vh.assign(last))
         return logits
 
@@ -617,8 +672,8 @@ class UpstreamSession:
             h = self._blocks(tokens, start_pos)
         last = h[:, real - 1 : real]
         logits = self.model.output(self._head(last))[:, -1, :].float()
-        g = self.mtp.hidden(self.model, following, h, start_pos)
-        kept = last.float().pad(tuple((0, self.speculative) if i == 1 else None for i in range(h.ndim)))
+        g = self.mtp.hidden(self.model, following, h, start_pos, _last_row(tokens))  # the cache, as above
+        kept = last.float().pad(tuple((0, self._chain_rows) if i == 1 else None for i in range(h.ndim)))
         Tensor.realize(logits, g, self._vh.assign(kept))
         return logits
 
@@ -627,62 +682,135 @@ class UpstreamSession:
         Tensor.realize(*writes)
         return writes[0]
 
-    def _chain(self, toks: Any, prev: Any, row: Any, pos: Any) -> list[Any]:
-        """The K drafts, each (1, 1) int32: the MTP over the previous verify's rows (KV for the accepted ones, the
-        first draft from the last of them, `row`), then K - 1 steps on its own output."""
-        k, model = self.speculative, self.model
-        g = self.mtp.hidden(model, toks, self._vh, (prev,))
-        g = g.shrink(tuple((row, row + 1) if i == 1 else None for i in range(g.ndim)))
+    def _special_rows(self, rows: int | None) -> tuple[int, ...]:
+        """The special tokens past a draft head cut at `rows`: chat, thinking and tool-call markers sit at the end
+        of the vocabulary, and a pi reply holds about four (`</think>`, `<tool_call>`, `</tool_call>`, `<|im_end|>`),
+        each a draft the head could not make, as Gufo's draft table holds them (`draft_vocab.hpp`). Padded with
+        the last one to a multiple of 4 rows, which the Q4_0 kernel groups a workgroup's outputs by."""
+        if rows is None:
+            return ()
+        special = sorted(t for t in self.tokenizer()._special_tokens.values() if t >= rows)
+        return tuple(special + special[-1:] * (-len(special) % 4)) if special else ()
 
-        def draft(g: Any) -> Any:  # the most likely token, by the top-k kernel (tinygrad's argmax is generic code)
-            return topk(self._draft_head(self.mtp.head(g)).reshape(-1).float(), 1)[1].reshape(1, 1)
+    def _token_ids(self, ids: Any) -> Any:
+        """Token ids for the draft head's row indices `ids` (int32)."""
+        if self._draft_ids is None:
+            return ids
+        prefix, extra = self._draft_ids
+        extra_at = extra.gather(0, (ids - prefix).maximum(0).minimum(int(extra.shape[0]) - 1).reshape(-1))
+        return (ids < prefix).where(ids, extra_at.reshape(ids.shape))
 
-        drafts = [draft(g)]
+    def _draft_token(self, g: Any, rows: list[Any] | None = None, params: Any = None, inv_t: Any = None) -> Any:
+        """The draft from the MTP block's hidden `g`, (1, 1) int32: the draft head's most likely token, by the top-k
+        kernel (tinygrad's argmax is generic code), or with `rows` one drawn with the sampler settings `params`,
+        whose `draft_row` (sure at 1 / `inv_t`) is appended there."""
+        logits = self._draft_head(self.mtp.head(g)).reshape(-1).float()
+        if rows is None:
+            return self._token_ids(topk(logits, 1)[1]).reshape(1, 1)
+        rows.append(draft_row(logits, params, inv_t, self._token_ids))
+        return rows[-1][0:1].cast(dtypes.int32).reshape(1, 1)
+
+    def _chain(
+        self,
+        toks: Any,
+        prev: Any,
+        row: Any,
+        pos: Any,
+        inv_t: Any = None,
+        count: int | None = None,
+        settings: Any = None,
+    ) -> tuple[list[Any], list[Any], Any]:
+        """The K drafts (`count`), each (1, 1) int32: the MTP over the previous verify's rows (KV for the accepted
+        ones, the first draft from the last of them, `row`), then K - 1 steps on its own output. Each the draft
+        head's most likely token, or with `settings` (K, PARAMS) drawn with its row of them, and then also each
+        draft's `draft_row` (how sure the head was at 1 / `inv_t`, a (1,) tensor). And the MTP block's hidden at
+        the last draft, from which `_draft_more` continues."""
+        k, model = count or self.speculative, self.model
+        g = self.mtp.hidden(model, toks, self._vh, (prev,), row)  # every row's cache, the feed-forward for `row`
+        rows: list[Any] = []
+        kept = rows if settings is not None else None
+        drafts = [self._draft_token(g, kept, None if settings is None else settings[0], inv_t)]
         for j in range(1, k):
             g = self.mtp.hidden(model, drafts[-1], g, (pos if j == 1 else pos + (j - 1),))
-            drafts.append(draft(g))
-        return drafts
+            drafts.append(self._draft_token(g, kept, None if settings is None else settings[j], inv_t))
+        return drafts, rows, g
 
     def _checked(self, verify: Any, params: Any, io_out: Any, pos: Any) -> Any:
-        """The main model over `verify` (1, K + 1), the last token and the drafts: each row sampled, the count of
-        leading drafts that match, and the rows' hiddens kept for the next cycle's MTP."""
-        k = self.speculative
+        """The main model over `verify` (1, m + 1), the last token and m drafts (K, or K + extend): each row sampled,
+        the count of leading drafts that match, and the rows' hiddens kept for the next cycle's MTP (in the first
+        m + 1 of its K + extend + 1 rows; the MTP block reads the others past the last accepted row, as a rejected
+        draft's)."""
+        r, m = self._chain_rows, int(verify.shape[1]) - 1
         with spec.recording(self._verify_blocks):
             h = self._blocks(verify, (pos,))
         logits = self.model.output(self._head(h)).float()[0]
-        rows = Tensor.stack(*(sample_row(logits[j], params[j]) for j in range(k + 1)))
+        rows = Tensor.stack(*(sample_row(logits[j], params[j]) for j in range(m + 1)))
         n = spec.leading_matches(rows[:, 0], verify[0, 1:].float())
         out = io_out.assign(rows.flatten().cat(n.float().reshape(1)))
-        Tensor.realize(out, self._vh.assign(h.float()))
+        kept = h.float().pad(tuple((0, r - m) if i == 1 else None for i in range(h.ndim))) if m < r else h.float()
+        Tensor.realize(out, self._vh.assign(kept))
         return out
 
     def _cycle(self, io_in: Any, io_out: Any, prev: Any, row: Any, pos: Any) -> Any:
-        k = self.speculative
-        toks = io_in[: k + 1].cast(dtypes.int32).reshape(1, k + 1)
-        last = io_in[k + 1 : k + 2].cast(dtypes.int32).reshape(1, 1)
-        drafts = self._chain(toks, prev, row, pos)
+        k, r = self.speculative, self._chain_rows
+        toks = io_in[: r + 1].cast(dtypes.int32).reshape(1, r + 1)
+        last = io_in[r + 1 : r + 2].cast(dtypes.int32).reshape(1, 1)
+        drafts, _, _ = self._chain(toks, prev, row, pos)
         Tensor.realize(*drafts)  # reads `_vh` before the verify overwrites it
-        return self._checked(last.cat(*drafts, dim=1), io_in[k + 2 :].reshape(k + 1, PARAMS), io_out, pos)
+        settings = io_in[r + 2 : r + 2 + (k + 1) * PARAMS].reshape(k + 1, PARAMS)
+        return self._checked(last.cat(*drafts, dim=1), settings, io_out, pos)
 
-    def _draft(self, io_in: Any, io_drafts: Any, prev: Any, row: Any, pos: Any) -> Any:
-        """The first program of a cycle whose drafts the host needs before the verify: the drafts as floats."""
-        k = self.speculative
-        drafts = self._chain(io_in[: k + 1].cast(dtypes.int32).reshape(1, k + 1), prev, row, pos)
-        return io_drafts.assign(drafts[0].cat(*drafts[1:], dim=1).reshape(k).float()).realize()
+    def _draft(self, io_in: Any, io_drafts: Any, io_rows: Any, prev: Any, row: Any, pos: Any) -> Any:
+        """The first program of a cycle whose drafts the host needs before the verify: the drafts as floats, each
+        drawn with its own sampler settings (after the verify rows' in `io_in`), and their `draft_row`s, how sure
+        the draft head was at the first verify row's temperature (1 when greedy); with `extend`, the MTP block's
+        hidden at the last draft for `_draft_more`."""
+        k, r = self.speculative, self._chain_rows
+        t = io_in[r + 2 : r + 3]  # the first verify row's temperature
+        inv_t = (t > 0).where(t, 1.0).reciprocal()
+        toks = io_in[: r + 1].cast(dtypes.int32).reshape(1, r + 1)
+        start = r + 2 + (r + 1) * PARAMS
+        settings = io_in[start : start + k * PARAMS].reshape(k, PARAMS)
+        drafts, rows, g = self._chain(toks, prev, row, pos, inv_t, settings=settings)
+        out = io_drafts.assign(drafts[0].cat(*drafts[1:], dim=1).reshape(k).float())
+        writes = [io_rows.assign(rows[0].cat(*rows[1:]))]
+        if self.extend:
+            writes.append(self._g_more.assign(g.float()))
+        Tensor.realize(out, *writes)
+        return out
+
+    def _draft_more(self, io_drafts: Any, io_more: Any, pos: Any) -> Any:
+        """The continuation of a sure chain: `extend` more drafts, from the hidden `_draft` kept and its last draft,
+        at the positions a chain of K + extend drafts gives them."""
+        k, e, model = self.speculative, self.extend, self.model
+        g, last = self._g_more, io_drafts[k - 1 : k].cast(dtypes.int32).reshape(1, 1)
+        drafts: list[Any] = []
+        for i in range(e):
+            g = self.mtp.hidden(model, drafts[-1] if drafts else last, g, (pos + (k - 1 + i),))
+            drafts.append(self._draft_token(g))
+        return io_more.assign(drafts[0].cat(*drafts[1:], dim=1).reshape(e).float()).realize()
 
     def _verify(self, io_in: Any, io_drafts: Any, io_out: Any, pos: Any) -> Any:
-        """The second: `_checked` over the last token (in `io_in` after the MTP's tokens) and those drafts."""
-        k = self.speculative
-        last = io_in[k + 1 : k + 2].cast(dtypes.int32).reshape(1, 1)
+        """The second: `_checked` over the last token (in `io_in` after the MTP's tokens) and the K drafts."""
+        k, r = self.speculative, self._chain_rows
+        last = io_in[r + 1 : r + 2].cast(dtypes.int32).reshape(1, 1)
         verify = last.cat(io_drafts.cast(dtypes.int32).reshape(1, k), dim=1)
-        return self._checked(verify, io_in[k + 2 :].reshape(k + 1, PARAMS), io_out, pos)
+        return self._checked(verify, io_in[r + 2 : r + 2 + (k + 1) * PARAMS].reshape(k + 1, PARAMS), io_out, pos)
+
+    def _verify_more(self, io_in: Any, io_drafts: Any, io_more: Any, io_out: Any, pos: Any) -> Any:
+        """The verify of a continued chain: the last token, the K drafts and the `extend` more."""
+        k, e, r = self.speculative, self.extend, self._chain_rows
+        last = io_in[r + 1 : r + 2].cast(dtypes.int32).reshape(1, 1)
+        chain = io_drafts.cast(dtypes.int32).reshape(1, k), io_more.cast(dtypes.int32).reshape(1, e)
+        verify = last.cat(*chain, dim=1)
+        return self._checked(verify, io_in[r + 2 : r + 2 + (r + 1) * PARAMS].reshape(r + 1, PARAMS), io_out, pos)
 
     def _verify_copy(self, io_in: Any, io_out: Any, pos: Any) -> Any:
         """The verify of a copied block: the last token and `copy` drafts, all in `io_in` before the settings. As
         `_checked`, and then what the next cycle needs, which a draft program would not find: the MTP block's cache
         for these rows (each row's streams with the token the main model chose there), and in `_vh` the streams of
         the last accepted row, as after a prefill."""
-        c, k = self.copy, self.speculative
+        c, r = self.copy, self._chain_rows
         verify = io_in[: c + 1].cast(dtypes.int32).reshape(1, c + 1)
         params = io_in[c + 1 :].reshape(c + 1, PARAMS)
         with spec.recording(self._verify_blocks):
@@ -690,10 +818,10 @@ class UpstreamSession:
         logits = self.model.output(self._head(h)).float()[0]
         rows = Tensor.stack(*(sample_row(logits[j], params[j]) for j in range(c + 1)))
         n = spec.leading_matches(rows[:, 0], verify[0, 1:].float())
-        g = self.mtp.hidden(self.model, rows[:, 0].cast(dtypes.int32).reshape(1, c + 1), h, (pos,))
+        g = self.mtp.hidden(self.model, rows[:, 0].cast(dtypes.int32).reshape(1, c + 1), h, (pos,), c)  # the cache
         accepted = (Tensor.arange(c + 1) == n).reshape(1, c + 1, *(1 for _ in h.shape[2:]))
         last = accepted.where(h.float(), 0).sum(1, keepdim=True)
-        last = last.pad(tuple((0, k) if i == 1 else None for i in range(h.ndim)))
+        last = last.pad(tuple((0, r) if i == 1 else None for i in range(h.ndim)))
         out = io_out.assign(rows.flatten().cat(n.float().reshape(1)))
         Tensor.realize(out, g, self._vh.assign(last))
         return out
@@ -734,7 +862,34 @@ class UpstreamSession:
         if self.speculative:
             self._spec_prev, self._copy_prev = (self.pos, 0), (False, False)
 
-    def speculate(self, token: int, params: Any, copy: Any = None) -> tuple[Any, int]:
+    def _continues(self) -> bool:
+        """Whether this cycle continues its chain: with `extend`, when the draft head was sure at each of the K
+        drafts, its most likely token at least `extend_gate` probable at the request's temperature (`draft_row`).
+        With sampled drafts that is the head's confidence at the position, not the drawn token's probability: a
+        drawn token is accepted as often as the head's distribution agrees with the model's, whichever it is."""
+        if not self.extend or self.extend_gate is None:
+            return False
+        rows = self._draft_rows_io[1].reshape(self.speculative, OUTPUT)
+        return bool(np.min(rows[:, 1]) >= self.extend_gate)
+
+    def _accept_sampled(self, chain: list[int], rows: Any, settings: Any, drafts: Any, draws: Any) -> int:
+        """Speculative sampling over a verified chain of sampled drafts (the K drawn with `drafts`' settings, the
+        rest point masses): the drafts accepted, n, and in `rows[:n + 1, 0]` the tokens produced."""
+        k, m = self.speculative, len(chain)
+        draft_rows = self._draft_rows_io[1].reshape(k, OUTPUT)
+        q_ids, q = candidates(draft_rows, drafts)
+        p_ids, p = candidates(rows[:m], settings[:m])
+        proposals = [(q_ids[j], q[j]) if j < k else None for j in range(m)]
+        targets = list(zip(p_ids, p, strict=True))
+        n, token = speculative_accept(chain, proposals, targets, draws[:m, 1], settings[:m, 4])
+        rows[:n, 0] = chain[:n]
+        if token is not None:
+            rows[n, 0] = token
+        return n
+
+    def speculate(
+        self, token: int, params: Any, copy: Any = None, verify: int | None = None, draws: Any = None
+    ) -> tuple[Any, int]:
         """One draft-and-verify cycle after `token` (sampled, not yet fed): one row of sampler results per verify
         row, and n, how many drafts were accepted. Rows 0..n hold the n + 1 tokens produced; the state then holds
         `token` and the n accepted drafts. `params`: `speculative_rows` rows of the device sampler's settings (a
@@ -745,7 +900,16 @@ class UpstreamSession:
         occurred before and the MTP block's own drafts are the tokens that followed there: the block then reads the
         dense weights once for 16 rows. After a copied block whose drafts were all accepted, the next block of the
         run is verified without that confirming draft. `last_drafted` says which kind the cycle was. `copy` (a list
-        of that many tokens) forces a copied block, for warming up and tests."""
+        of that many tokens) forces a copied block, for warming up and tests.
+
+        With the MTP block, two programs a cycle and `extend`, a chain whose K drafts are all sure continues by
+        `extend` more before the verify (`_continues`); `verify` (one of `verify_counts`) forces the count, for
+        warming up and tests. `last_drafted` is the count verified, `last_copied` whether it was a copied block.
+
+        With `draws` (`speculative_rows` rows of two uniform numbers per position, independent of the settings'),
+        `draft_temperature` set and a sampled request, the MTP block's drafts are drawn from the draft head (with
+        the first number) and accepted by speculative sampling (with the second; `last_sampled`), except while a
+        copied block waits for its confirming drafts, which are then the most likely tokens."""
         k = self.speculative
         if not k:
             raise ValueError("this session was not built for speculative decoding")
@@ -766,7 +930,10 @@ class UpstreamSession:
         if block is None and self.copy and not self._copy_pause:
             block = self._copy_source(token)
         self._copy_pause = max(0, self._copy_pause - 1)
-        most = k
+        most, copied = k, False  # the drafts verified, and whether they were a copied block
+        sampled = draws is not None and self.takes_draws and self.draft_temperature is not None
+        sampled = sampled and settings[0] > 0 and block is None  # a sampled request, no copied block waiting
+        self.last_sampled = False
         if self.dflash is not None:
             in_view[0] = float(token)
             in_view[1:] = settings[: (k + 1) * PARAMS]
@@ -779,10 +946,19 @@ class UpstreamSession:
                 self._feed_ple([token, *(int(d) for d in drafts)])
                 self._verify_jit(io_in, drafts_io, io_out, at)
         else:
+            r = self._chain_rows
             self._mtp_tokens[row] = token
-            in_view[: k + 1] = self._mtp_tokens
-            in_view[k + 1] = float(token)
-            in_view[k + 2 :] = settings[: (k + 1) * PARAMS]
+            in_view[: r + 1] = self._mtp_tokens
+            in_view[r + 1] = float(token)
+            start = r + 2 + (r + 1) * PARAMS
+            in_view[r + 2 : start] = settings[: (r + 1) * PARAMS]
+            own = in_view[start:].reshape(k, PARAMS)  # the drafts' sampler settings
+            if sampled:
+                own[:] = settings[: k * PARAMS].reshape(k, PARAMS)
+                own[:, 0] *= self.draft_temperature
+                own[:, 4] = np.asarray(draws, dtype=np.float32).reshape(-1, 2)[:k, 0]
+            else:  # the most likely tokens
+                own[:] = (0.0, 1.0, 1.0, 0.0, 0.0)
             b = self._v_prev.bind(prev), self._v_row.bind(row), self._v_verify.bind(self.pos)
             was_copy, whole = self._copy_prev
             if self._ple is None:
@@ -791,16 +967,29 @@ class UpstreamSession:
                 # after a copied block the MTP block's cache is complete without the draft program; a block is
                 # then taken unconfirmed when the one before it was accepted whole (or when the caller forces it)
                 if block is None or not was_copy or not (whole or copy is not None):
-                    self._draft_jit(io_in, drafts_io, *b)
+                    self._draft_jit(io_in, drafts_io, self._draft_rows_io[0], *b)
+                    self._feed_ple([token])  # its rows while the GPU drafts (the verify's first row)
                     synchronize()
                     # a copied block only when the MTP block, from the model's own state, drafts its first tokens
                     if block is not None and copy is None and not np.array_equal(drafts, block[:k]):
                         block = None
                 if block is None:
-                    self._feed_ple([token, *(int(d) for d in drafts)])
-                    self._verify_jit(io_in, drafts_io, io_out, b[2])
+                    if verify is not None and verify not in self.verify_counts:
+                        raise ValueError(f"no verify program for {verify} drafts: {self.verify_counts}")
+                    if self._continues() if verify is None else verify != k:
+                        more_io, more = self._more_io
+                        self._more_jit(drafts_io, more_io, b[2])
+                        self._feed_ple([int(d) for d in drafts], 1)  # while the GPU drafts the rest
+                        synchronize()
+                        most = r
+                        (io_out, out_view) = self._more_out
+                        self._feed_ple([int(d) for d in more], k + 1)
+                        self._verify_more_jit(io_in, drafts_io, more_io, io_out, b[2])
+                    else:
+                        self._feed_ple([int(d) for d in drafts], 1)
+                        self._verify_jit(io_in, drafts_io, io_out, b[2])
                 else:
-                    most = self.copy
+                    most, copied, sampled = self.copy, True, False
                     (io_in, in_view), (io_out, out_view) = self._copy_io
                     in_view[0] = float(token)
                     in_view[1 : most + 1] = block
@@ -810,16 +999,23 @@ class UpstreamSession:
         synchronize()
         n = int(out_view[-1])
         rows = out_view[:-1].reshape(most + 1, OUTPUT)
-        if most != k:  # a copied block: `_vh` holds its last accepted row alone, as after a prefill
+        if sampled:  # the host decides which drafts are accepted, and the token after them
+            chain = [int(d) for d in drafts]
+            if most > k:
+                chain += [int(d) for d in self._more_io[1]]
+            table = settings[: (most + 1) * PARAMS].reshape(most + 1, PARAMS)
+            n = self._accept_sampled(chain, rows, table, own, np.asarray(draws, dtype=np.float32).reshape(-1, 2))
+            self.last_sampled = True
+        if copied:  # `_vh` holds the block's last accepted row alone, as after a prefill
             self._spec_prev, self._copy_prev = (self.pos + n, 0), (True, n == most)
             self.copied = [self.copied[0] + 1, self.copied[1] + most, self.copied[2] + n]
             if copy is None and n < most // 2:
                 self._copy_pause = COPY_PAUSE
         else:
             if self.dflash is None:
-                self._mtp_tokens[:] = rows[:, 0]
+                self._mtp_tokens[: most + 1] = rows[:, 0]
             self._spec_prev, self._copy_prev = (self.pos, n), (False, False)
-        self.last_drafted = most
+        self.last_drafted, self.last_copied = most, copied
         self._restore_row = n if n < most else None
         self.pos += n + 1
         del self._history[self.pos :]  # with an n-gram embedding: the rejected drafts
@@ -842,29 +1038,32 @@ class UpstreamSession:
         job = self._prefetcher.submit(lambda: table.write(start, tl_ngram.row_ids(ple, history, start, n), slots))
         self._ple_ahead = (start, history, job)
 
-    def _feed_ple(self, ids: Any) -> None:
-        """Copy the n-gram embedding's rows for `ids`, the tokens at positions pos.., into its host table, which
-        the next call reads (as `Transformer.generate` does before each call), unless `_prefetch_ple` wrote them
-        for these same ids. No-op for other models."""
+    def _feed_ple(self, ids: Any, offset: int = 0) -> None:
+        """Copy the n-gram embedding's rows for `ids`, the tokens at positions pos + offset.., into its host table,
+        which the next call reads (as `Transformer.generate` does before each call), unless `_prefetch_ple` wrote
+        them for these same ids. A speculative cycle writes its rows in parts (`offset`), each while the GPU still
+        has work queued: its first token's while the drafts are made, the rest once they are known. No-op for other
+        models."""
         if self._ple is None:
             return
-        if len(self._history) < self.pos:
-            raise RuntimeError(f"n-gram history holds {len(self._history)} ids, the session is at {self.pos}")
-        del self._history[self.pos :]
+        at = self.pos + offset
+        if len(self._history) < at:
+            raise RuntimeError(f"n-gram history holds {len(self._history)} ids, rows from position {at} asked")
+        del self._history[at:]
         self._history.extend(int(t) for t in ids)
         if self.speculative and self.copy:
-            self._text[self.pos : self.pos + len(ids)] = ids
+            self._text[at : at + len(ids)] = ids
         ahead, self._ple_ahead = self._ple_ahead, None
         if ahead is not None:
             start, history, job = ahead
             job.result()  # the job's rows are in the table (or its error is raised here)
-            if start == self.pos and history == self._history:
+            if start == at and history == self._history:
                 return
         if isinstance(self._ple.table, tl_ngram.FileRows):  # numpy hashing (`tl_ngram.row_ids`)
-            rows = tl_ngram.row_ids(self._ple.ple, self._history, self.pos, len(ids))
-            self._ple.table.write(self.pos, rows, self._ple.max_context + self.chunk)
+            rows = tl_ngram.row_ids(self._ple.ple, self._history, at, len(ids))
+            self._ple.table.write(at, rows, self._ple.max_context + self.chunk)
         else:
-            self._ple.write_rows(self._history, self.pos, len(ids), self.chunk)
+            self._ple.write_rows(self._history, at, len(ids), self.chunk)
 
     def _partial_for(self, n_tokens: int) -> tuple[Any, Any] | None:
         """The program and the token-count variable of a call of `n_tokens` short of a chunk: the smallest partial

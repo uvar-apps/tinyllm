@@ -854,7 +854,7 @@ With the MTP block drafting 4 tokens a cycle, `UD-Q4_K_XL` decodes code at 52–
 
 - **The block.** Flash-Next's MTP block ships in a GGUF of its own (`MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`, 2.8 GB, 32 tensors `blk.48.*`). `tinyllm.tg.mtp.load_streams` loads it next to the main model. It is one sparse-attention layer of the main architecture with its own experts, caches and mixers (llama.cpp b12675, `src/models/qwen4exp.cpp`, `graph_mtp`), fed per residual stream by `eh_proj(concat(enorm(embed(token)), hnorm(h)))`, where `h` holds the main model's four streams before its final mixer. Its streams are the next draft's `h`, and its own mixer (`hc_head`) feeds the main model's output head.
 - **The cycle** (`UpstreamSession.speculate`), two programs with a host step between them:
-  1. Draft. The MTP block runs over the previous verify's K + 1 rows, which writes its attention cache for the accepted ones, and the last accepted row gives the first draft. K − 1 more one-row steps chain the others. Each draft is the largest logit of a Q4_0 copy of the output head.
+  1. Draft. The MTP block runs over the previous verify's K + 1 rows, which writes its attention cache for the accepted ones, and the last accepted row gives the first draft. K − 1 more one-row steps chain the others. Each draft is the largest logit of a Q4_0 copy of the output head (of its first 98,304 rows since 2026-11-29: "The verify's experts in output order", section 15).
   2. The host copies the n-gram rows of the last token and the drafts: a position's rows hash the tokens before it, so they are not known until the drafts are.
   3. Verify. The main model runs the K + 1 rows on decoding's kernels and samples each. The drafts are accepted while they equal the sampled tokens.
 - **Rolling back.** The DeltaNet blocks keep the state after each row (`SpecDeltaNetBlock`, as on the 27B), and the n-gram layer keeps its convolution's inputs (`SpecPLELayer`). When a draft is rejected, a restore program puts back the state after the last accepted row. The sparse attention and its indexer are indexed by position and need nothing.
@@ -1014,8 +1014,8 @@ On the file-repeating reply the output is identical to plain decoding's over 600
 ### What is next
 
 - **Longer copied blocks.** Gufo checks up to 64 copied tokens in one pass. Here 32 rows would spread the dense layers' 34 ms over twice the tokens; a second program would run them once a run is going.
-- **One read of an expert per verify.** Rows of one verify often pick the same experts (in a 2,048-token prefill call about 40 of a layer's 512 experts take over a third of the rows, section 14), and each row reads its own copy today.
-- **Draft count by request.** Code would take 5 drafts and prose 2 or 3. That needs a pair of programs per count.
+- **One read of an expert per verify.** Rows of one verify often pick the same experts (in a 2,048-token prefill call about 40 of a layer's 512 experts take over a third of the rows, section 14), and each row reads its own copy today. Done 2026-11-29: "The verify's experts in output order", below.
+- **Draft count by request.** Code would take 5 drafts and prose 2 or 3. That needs a pair of programs per count. Done another way 2026-11-29: a chain continues from 4 to 7 drafts when all 4 are sure, and verifying fewer than 4 was measured not to pay ("Longer chains when the drafts are sure", below).
 - **Identical output.** See "Correctness".
 
 ### Partial prefill calls
@@ -1107,6 +1107,219 @@ The benchmark's conversation differs from run to run, so steps are matched by si
 - Checkpoints taken while decoding, and a request that returns after another one ran in between, stay bit for bit.
 
 While checking this the runner's record of overwritten positions became exact: it assumed a verify's rejected rows after every stretch, also where nothing had been decoded, which made a request that returned after a short one run four positions again through other calls.
+
+### The verify's experts in output order (2026-11-29)
+
+**Why.** In the user's agent sessions (the pi coding agent, 2026-11-28 and 29) Gufo decoded 49.0 tok/s over its 14 replies, tinyllm 39.6 over its 43. Both figures weigh each reply by its tokens (all tokens over all decode time, from each request's own decode rate), so one long reply dominates: Gufo's 5,302-token reply, half its tokens, ran 43.1 tok/s. Per request Gufo's median was 55.2 tok/s (four of 14 below 52). One-token decoding is level: Gufo publishes 28.3 tok/s (35.3 ms a step), and tinyllm's step takes 36 to 38 ms. Gufo's notes put its sampled MTP round at about 47 ms: verify 43 ms for 3.2 rows, drafting 3.7 ms. Its dense Q8_0 layers take about 18 ms a pass at any width, and each further row adds about 4 ms of experts.
+
+**The cycle, measured.** One 4-draft cycle at position 16,000 of real code (`tools/profile_step.py --kind speculate4 --context 16000 --text`, DEBUG=2, kernel times summed) takes 78.9 ms: drafting 14.1 ms (6.5 of it the Q4_0 draft head over 248,320 rows) and the verify 64.8 ms. Of the verify, the dense Q8_0 layers take 24.3 ms and the experts 24.4 (`moe_q4_k` 13.8, `moe_q5_1` 9.2, `moe_q8_0` 1.1, `moe_q5_k` 0.3).
+
+**How often a verify's rows share an expert.** Every layer's choices were captured over 4,096 tokens of code and 4,096 of prose. In windows of 5 consecutive tokens, the shape of a 4-draft verify, a layer's 50 choices name 64% distinct experts, on code and prose alike; 36% repeat one. At 2 rows 17% repeat, at 8 rows 44%, at 16 rows 57%.
+
+**A first design, not kept.** The first pair of each expert computed the dot products of every row that chose it, so its weights were loaded once and multiplied by up to five activation rows; the other pairs' waves did nothing. It was slower: Q4_K gate/up at 5 rows 0.192 → 0.336 ms, Q5_1 down 0.267 → 0.711. Each such wave formed all five rows' dot products whether they chose its expert or not, about three times the arithmetic, while the per-pair kernel already read at about 240 GB/s. The float types (Q5_1, Q5_0, Q2_0, IQ4_XS) also lost the per-pair kernels' bits: HIP compiles with `-ffp-contract=fast`, and the compiler fused the multiplies and adds of a kernel holding several rows' sums differently.
+
+**What was built** (`tinyllm.tg.kernels.moe_rows`). Calls of 2 to 15 rows with a fixed count, the verify and the MTP block's rows, run the per-pair kernels themselves (tinygrad's `_moe_decode_kernel` and `moe_small`'s arithmetic) with their grid in another order: output block first, then pair. All the pairs' workgroups for the same output rows run together, so the pairs that chose the same expert read the same weight rows at about the same time and the cache serves the later reads. Every wave computes what it computes in the per-pair kernel with the same code: the outputs were the same bit for bit, for every type (`tools/moe_rows_check.py`: ten types, both layer shapes, 2 to 15 rows), until a wave also summed its row's chunks itself (2026-11-30, `CHUNKS_IN_WAVE`, "Against Gufo on the same requests"), which rounds differently. One row (decoding) keeps the per-pair order, 16 rows or more `moe_mm`. `moe_rows.ENABLED = False` turns it off without changing the program key.
+
+**Why the gain is smaller than the shared share** (inferred from the bandwidth below, not measured with counters). The per-pair order already found most repeats in the 32 MB cache: a repeated expert comes back one token's ten experts (about 9 MB) later. On 512 experts with the cache cold (six copies of a layer run in turn), the per-pair Q4_K gate/up reads at an effective 259 GB/s, above what memory delivers. Output order then takes Q4_K gate/up 0.178 → 0.172 ms, Q5_1 down 0.253 → 0.216 and Q8_0 about 10% off. In the model, where other layers' reads compete for the cache, it does better.
+
+**Result.**
+- Profile of the same cycle: the verify's experts 24.4 → 20.0 ms (`moe_rows_q4_k` 11.6, `moe_rows_q5_1` 7.3), the cycle 78.9 → 74.9 ms.
+- Decode through the runner (`tools/spec_check.py -k 4 --spec-only --chunk 2048 --ctx 16384`, greedy, `JITBEAM=2`, six prompts of 256 tokens, one run per setting): **44.5 → 48.9 tok/s**, the same tokens per cycle. The wall clock gains more (9.9%) than the profile's kernel sum (5%); why is not established. Python 57.4 → 62.2, Rust 53.2 → 59.0, the refrigerator explanation 34.4 → 37.9, the story 34.2 → 37.8.
+
+**The draft head's first 98,304 rows** (`TINYLLM_DRAFT_HEAD=q4:98304`, as Gufo drafts): 48.9 → **51.4 tok/s** on the same six prompts, tokens per cycle unchanged but for the refrigerator prompt (2.74 → 2.68). The user chose it as Flash-Next's default (2026-11-29; `ARCH_DRAFT_HEAD` in `tinyllm.tg.upstream`, the server's start line says "from the head's first 98,304 tokens"). The cost: research findings section 5.7 found only 44 to 48% of the tokens of Chinese, Japanese and Russian text below that id (82% of French), whose drafts then mostly miss; `TINYLLM_DRAFT_HEAD=q4` drafts from the whole head for such text. The 27B keeps the whole head.
+
+- Drafts per cycle after it: K = 3 47.5 tok/s, K = 4 48.9, K = 5 43.9; 4 stays the default.
+- The server at its default 262,144 context, two sampled coding requests of about 320 tokens: cycles of 73.6 and 76.4 ms, 82% and 79% of the drafts accepted (Gufo's log in the user's session: rounds of 63 to 70 ms).
+
+**The server's request line** now gives a request's draft-and-verify cycles, the decode time per cycle and the drafts accepted (`cycles 95 of 76.1 ms, accepted 232 of 380`), as Gufo's log does, so that an agent session separates a cycle's cost from what it yields.
+
+### Longer chains when the drafts are sure (2026-11-29)
+
+**Why.** In the user's second pi session (2026-11-29, the same 8,088-token first prompt on both servers) tinyllm decoded 49.1 tok/s and Gufo 55.1 (tokens over decode time; Gufo's per-request median 57.9). Tokens per round were nearly level (3.77 against 3.89) and the rounds cost 76.8 against 70.6 ms; Gufo drafted 3.66 a round on average, adaptively up to 7, tinyllm always 4. Gufo's notes (EXPERIMENTS.md, "Confidence-gated MTP chains", October 29) end a chain after its first draft below a draft-head probability of 0.85 (0.95 sampled), +11% at one user. pi sets no temperature, so its requests sample at the model file's defaults: temperature 1, top-k 20, top-p 0.95.
+
+**The draft program now returns each draft's probability** under the draft head, at the request's temperature (1 when greedy): the largest logit against the log-sum-exp of the head's rows. On Qwen3.8-Flash-Next's default head that is over the first 98,304 rows only, so for text whose tokens lie above them it overstates the confidence. A chain's drafts by probability, all 4 verified (14 runs of 384 tokens, code and prose, greedy and sampled):
+
+| Draft probability | Accepted, greedy | Accepted, sampled |
+|---|---|---|
+| below 0.2 | 4% | 5% |
+| 0.4–0.6 | 42% | 38% |
+| 0.7–0.8 | 58% | 61% |
+| 0.9–0.95 | 77% | 77% |
+| 0.99 and above (half of all drafts) | 99% | 99% |
+
+**Verifying fewer drafts does not pay here (built, measured, removed).** Verify programs for 1, 2 and 3 drafts beside the 4-draft one, and a host gate that verified the drafts up to the first below a threshold:
+- A cycle costs 50.0, 55.1, 61.1 and 67.1 ms verifying 1 to 4 drafts (4 always drafted, short context; 53.8 to 72.0 at 16k): about 5 to 6.6 ms a verify row. An accepted token is worth about 18 to 20 ms, so dropping a draft only pays where it is accepted less than about 30% of the time, which is the bins below 0.4: about 5% of the drafts.
+- End to end, alternated in one process at the server's context: no gate 51.8 tok/s greedy and 49.9 sampled, a 0.6/0.7 gate 49.9 and 48.8, Gufo's 0.85/0.95 48.2 and 48.1; `spec_check` 49.1 against 47.2. A simulation from the calibration had predicted +2 to 3%: its cycle costs, measured with a forced count in an earlier and cooler run, sat 3 to 5 ms under the real 4-draft cycles, which flatters any policy that adds cycles.
+- The difference from Gufo: by a fit of its 11 requests in the session above (inferred), a further draft costs it about 12 ms a round, and its gate also stops drafting. tinyllm's verify row costs about 6 ms and the drafts are already computed when the gate decides. The three shorter verifies also added 265 s to a cold start.
+
+**Drafting more when the drafts are sure does.** On code, 30 to 40% of the cycles have all 4 drafts at 0.95 or more, and 95 to 98% of those accept all 4.
+- A session drafting 7 (verify sizes rotating cycle by cycle within each generation, 7 always drafted) costs 56.2, 61.3, 68.0, 74.7, 81.7, 85.2 and 91.9 ms verifying 1 to 7 drafts: about 6 ms a row past 4 as well. The 13 ms a K = 5 session added over K = 4 in the sweep above does not come from the sixth verify row.
+- Always 7 is slower: greedy code 55.4 tok/s against 57.6 with 4 (short code level, the 16k prompt 42.4 against 48.0), prose further behind.
+- Verifying 7 when the first 4 are all at 0.9 or more, else 4, on the same 7-draft programs and alternated, gave +3.7% on sampled code and +6% greedy once the 3 drafts a 4-verified cycle does not need were taken off its time (at 2 ms; at 8 ms, 0 and +2%). That decided the build.
+
+**What was built** (`UpstreamSession.extend`, `--extend`, `ARCH_EXTEND`: 3 for Qwen3.8-Flash-Next). The draft program still drafts K = 4 and keeps the MTP block's hidden at the last draft. When the host sees all 4 at `EXTEND_GATE` (0.9) or more, a continuation program (`_draft_more`) drafts 3 more from that hidden at the positions one chain of 7 gives them, and an 8-row verify (`_verify_more`) takes all 7; otherwise the 4-draft verify runs as before. The MTP block reads the previous verify's rows over 8 rows now, the rows past a 4-draft verify standing as a rejected draft's. `tools/verify_rows_check.py` checks that the continued chain's drafts are one chain of 7's from the same state, that the 8-row verify gives its first 5 rows the 4-draft verify's tokens, with logits within the rounding a verify already has against one-token steps (0.41 against up to 1.1 on `UD-IQ4_XS`: decoding's 8-bit activations turn a flipped rounding into tenths of a logit), and the rollback after both sizes. A cold start pays about 60 s more (the "longer chains" stage). The warm-up forces both verify sizes: from its dummy tokens every draft looks sure, so unforced cycles all continued, the 4-draft verify was never captured and not saved, and it was built in the first request instead (18 tok/s, 278 ms a cycle) and again at every start from the saved programs (48 s). The start log now names any program the warm-up did not run, and `tools/program_cache_check.py` forces both sizes in the process that loads the programs.
+
+**Result** (`UD-Q4_K_XL` at 262,144, `JITBEAM=2`, 384 tokens a run, three rounds a policy alternated in one process, the 4-draft runs on the same programs with the continuation off):
+
+| | 4 drafts | Continued when sure | |
+|---|---|---|---|
+| Sampled, long code (16k of Python, 16k of Rust) | 44.4 tok/s | 50.8 | +14% |
+| Sampled, short code (Python, Rust) | 63.1 | 59.3 | −6% |
+| Sampled, prose | 40.0 | 39.9 | 0% |
+| Greedy, code | 58.6 | 61.2 | +4% |
+| Greedy, prose | 44.2 | 46.5 | +5% |
+
+- A continued cycle costs about 23 ms more (3 drafts, the host check, 3 verify rows) and accepts 6.1 of its 7 drafts on code; 27 to 51% of the code cycles continue, 2 to 33% of the prose ones.
+- The two policies' texts differ: the 8-row verify rounds differently from the 5-row one, so a sampled run leaves the other at some point (none of the 24 sampled pairs is the same). Per prompt the swings are partly the texts': the short-code loss is one prompt whose continued run made 4.21 tokens a cycle against 4.45. One 4-draft run, the process's first sampled one (14 tok/s), is left out of its mean.
+- Every greedy output leaves plain decoding, with or without the continuation, where the plain top-2 margin is 0.000 to 0.13, as K = 4 alone does at this context; at 16,384 the six `spec_check` prompts were identical before this change.
+
+**Drafts that cannot be accepted.** The draft head's rows stop at 98,304, so a token above, Chinese, Japanese or Russian text's often and the chat template's special tokens always (`<|im_end|>`, `<|im_start|>`, `<think>`, `<tool_call>`), is never drafted (the special tokens are, since 2026-11-30: "Cheaper rounds"). A 4-draft cycle that accepts nothing yields one token in about 70 ms, 14 tok/s, half of plain decoding's 28 (not "about plain speed", as said when the head became the default). `spec_check`'s thinking prompt shows the extreme: run past its reply's end it loops on special tokens, 202 of 236 cycles accepted nothing and it decoded 17.1 tok/s. Not handled yet: pausing the drafts after repeated near-zero first drafts, as copied blocks pause, or adding the special tokens' rows to the head.
+
+### Against Gufo on the same requests (2026-11-30)
+
+**The replay** (`tools/pi_replay.py`, `tools/pi_requests.mjs`). Live sessions differ in their texts, so the user's pi session of 2026-11-29 is now a benchmark: pi's own request builder (pi-ai's `streamSimple`, with the tinyllm provider's settings) rebuilds its 30 requests against a recorder, and `run` sends them in order to a server, each with its reply's original length as `max_tokens` and pi's sampling (none: the GGUF's temperature 1, top-k 20, top-p 0.95). Prompts grow from 4.6k to 30.4k tokens. It prints each request's first-token time and decode rate, then the per-request median, mean and range beside the token-weighted rate. With `--seed S` request i samples with seed S + i, so a run repeats its texts exactly (two seeded runs gave the same 14,936 tokens); timing noise is then about 5% on a rate.
+
+| 30 requests | Median tok/s | Range | Token-weighted | Cycle (round) | Tokens a cycle | Drafts verified | Accepted |
+|---|---|---|---|---|---|---|---|
+| Gufo | 53.7 | 38.9–65.0 | 53.1 | 65.0 ms | 3.44 | 3.11 | 77% |
+| tinyllm, unseeded (two runs) | 42.9, 41.3 | 27.8–63.8 | 41.8, 45.2 | 85.4 ms | 3.98 | 5.17 | 58% |
+| tinyllm, seed 1000 (two runs) | 42.5, 43.6 | 26.7–66.8 | 44.0, 46.5 | | | | |
+
+Per token Gufo spends 18.9 ms and tinyllm 21.5. tinyllm gets more tokens a cycle from more drafts, but its cycle costs 20 ms more, and it accepts 58% of its drafts against Gufo's 77%.
+
+**One cycle on the GPU's own clock.** A 4-draft cycle of the server's shape at position 24,000 of the session's text, traced with tinygrad's profiler (`PROFILE=1`: each kernel of a graph writes its start and end; no syncs between kernels): drafting 9.0 ms, the host step between the programs 2.6 ms, the verify 65.5 ms of kernels. Of the verify, the experts take 28.1 ms (about 170 GB/s on the distinct experts' bytes), the dense Q8_0 layers 24.4 (about 187 GB/s) and the rest 13.0. Memory delivers about 240 GB/s. The verify's graph is idle for about 1.2 ms in all, and small kernels cost about what they cost alone.
+- The DEBUG=2 profiles above (`tools/profile_step.py`) understated the experts by about 40%: the warm-up calls repeated one token, so the timed call found its experts in the 32 MB cache. The tool now varies the tokens; the expert figures in "The verify's experts in output order" are such cache-warm ones.
+- Removing kernels does not buy much: taking 1,825 of the verify's kernels off (below) saved about 1 ms.
+
+**Two changes to the verify.**
+- Its DeltaNet blocks take all rows together in prefill's fused kernels (`deltafuse.verify`, `SpecDeltaNetBlock.rows_together` for Flash-Next; the 27B keeps its per-row path, which is bit for bit): about 10 kernels a block instead of about 45. A 4-draft cycle 76.8 → 75.8 ms.
+- The expert kernels for a few rows sum each row's chunks of 1,024 inputs in one wave (`moe_rows.CHUNKS_IN_WAVE`) instead of writing a partial sum per chunk and adding them after: 75.8 → 74.9 ms, and the 7-draft cycle 101.5 → 98.1. The rows now round differently from decoding's (within 2e-6 of a row's largest output, `tools/moe_rows_check.py`), so `moe_rows` is no longer bit for bit with the per-pair kernels; `tools/verify_rows_check.py` holds the expert layers and the feed-forward to 1e-5.
+
+**A draft-count policy, not built.** A chain-rule model of cycle cost and acceptance predicted +5 to 6.6% for verifying fewer drafts when the first ones are unsure. Checked first against the gates measured on 2026-11-29, it was too optimistic on every one, by 2 to 8 points:
+
+| Gate (verify up to the first draft below) | Model | Measured end to end |
+|---|---|---|
+| greedy 0.6 | +2.4% | −3.7% |
+| greedy 0.85 | +0.9% | −7.0% |
+| sampled 0.7 | +3.2% | −2.2% |
+| sampled 0.95 | −1.8% | −3.6% |
+
+### Speculative sampling for sampled requests (2026-11-30)
+
+**Why.** pi samples (temperature 1, top-k 20, top-p 0.95), and tinyllm drafted the draft head's most likely token and accepted it when the main model's own sample at that row was that token: a draft then holds with probability p(draft), low wherever the model hesitates between several tokens. That rule was chosen so that a seed gives plain decoding's tokens. Gufo draws its drafts from the draft head at the request's settings and accepts each with probability min(1, p / q), replacing a rejected one from max(0, p − q) (Leviathan et al. 2023, Chen et al. 2023; its notes, EXPERIMENTS.md "Sampled MTP decode", and its code, `mtp_sampling.hpp`). Both are exact: every token is distributed as plain decoding samples it. Speculative sampling accepts Σ min(p, q) on average. A seed still reproduces a run, but no longer gives plain decoding's tokens, and other draft settings give other tokens. The user chose it (2026-11-30).
+
+**What was built.**
+- The draft program draws each draft with sampler settings of its own, read from its input (`draft_row` in `tinyllm.tg.sampler`, `sample_row`'s filters): temperature 0 gives the most likely token, as before. One set of programs serves both rules, and `UpstreamSession.draft_temperature` (a host setting) chooses: None the old rule, F drafts at F times the request's temperature. It returns each draft's 32 candidates and how sure the head was of its most likely token.
+- The host recomputes both distributions from the candidates as the device computes them (`candidates`), tests each draft and draws the replacement (`speculative_accept`), and writes the tokens produced into the verify's rows. Two more uniform numbers per position come from the request's generator (`Sampler.speculative_rows`).
+- Unchanged: greedy requests, copied blocks and the 3 continued drafts. A point mass checked by sample-match is already speculative sampling. While a copied block waits for its confirming drafts, they are the most likely tokens, so that copies are found as before. A chain continues when the head is sure at each of its 4 positions, whichever token was drawn there.
+- `tinyllm serve` samples the drafts by default (`DRAFT_TEMPERATURE` in `tinyllm.server.serve`); `--draft-temperature off` gives seed-identical outputs again.
+
+**Correctness.**
+- `tests/test_speculative.py` computes the exact distribution of the token a draft leaves at its row: accepted with probability min(1, p / q), else replaced from the residual. It equals the target distribution, within 1e-6, for six pairs of distributions: same tokens ranked otherwise, no token in common, equal, a flatter and a sharper draft head, part overlap. It also checks the thresholds, the replacement draw and the host's copy of the device sampler.
+- On the GPU (`tools/draft_rule_check.py`, `spec_check`'s six prompts, 512 tokens, two seeds), every sampled draft was the token the host's copy of its distribution gives for its number (0 of 4,143 differ), and every verify row's own sample the host's draw (0 of 7,976). At each draft position the share accepted matched the mean of Σ min(p, q) within its noise.
+
+**Acceptance on the same rows** (from the runs drafting the most likely tokens: each draft whose prefix the model kept, its first draft, sampled as pi):
+
+| Text | p(draft), sample-match | Σ min(p, q), speculative sampling |
+|---|---|---|
+| Code | 0.894 | 0.918 |
+| Prose | 0.683 | 0.754 |
+| Thinking | 0.888 | 0.917 |
+
+Drawing the drafts at 0.7 times the temperature was no better (0.915, 0.745, 0.917).
+
+**Result on the user's pi session** (`tools/pi_replay.py`, 30 requests, server at 262,144, the two rules alternated, two seeds; Gufo from its replay of the same requests):
+
+| | Median tok/s | Range | Token-weighted | Accepted | Tokens a cycle | Cycle | Per token |
+|---|---|---|---|---|---|---|---|
+| Most likely drafts, seed 1000 | 46.7 | 32.9–67.9 | 48.2 | 58% | 4.08 | 84.4 ms | 20.7 ms |
+| Speculative sampling, seed 1000 | 50.0 | 34.1–67.8 | 51.5 | 64% | 4.42 | 85.8 ms | 19.4 ms |
+| Most likely drafts, seed 2000 | 42.9 | 30.7–67.8 | 46.5 | 57% | 3.88 | 83.2 ms | 21.4 ms |
+| Speculative sampling, seed 2000 | 49.7 | 34.2–62.3 | 50.8 | 63% | 4.35 | 85.4 ms | 19.6 ms |
+| Gufo | 53.7 | 38.9–65.0 | 53.1 | 77% | 3.44 | 65.0 ms | 18.9 ms |
+
++7% and +16% per request (median), +7% and +9% token-weighted. The first run with the most likely drafts reads higher than the seeded runs above (42.5, 43.6), which predate the two verify changes; the texts differ too, so how much of that the changes explain is not established.
+
+**What is left against Gufo** (from its code, branch `gufo-org` of the user's `~/projects/gufo`):
+- Its round costs less: by its own table (`mtp_costs.hpp`, the 98,304-row head, sampled) 35 ms with no draft, 43 with 1, 61 with 4 and 81 with 7, nearly the same at 4k and 32k context. tinyllm's does not grow with the context either: one 4-draft cycle with the server's kernels (no `JITBEAM`), traced on the GPU clock, drafts in 8.3 ms at 4k and 9.1 at 24k and verifies in 69.6 and 67.1 ms of kernels, with 6.1 and 3.0 ms of host step between the programs. That is about 80 ms against Gufo's 61: about 20 ms of fixed cost a round.
+- The 24k verify's kernels: experts 27.3 ms, dense Q8_0 and the output head 24.5, about 2,070 generic tinygrad kernels (mixers, norms, adds) 8.2, DeltaNet 2.6, sparse attention 1.9, F16 projections 1.4, activation quantizing 0.9, sampling 0.3. Its draft program: the draft head 2.6 ms (4 drafts), the MTP block's dense layers 1.9, its experts 2.0 (1.3 of them for the 8 rows it runs again before the first draft), generic kernels 1.5, sparse attention 0.6. Gufo writes the MTP cache for those rows and computes the rest of the block for the last one only ("final-tile catch-up").
+- Its draft vocabulary: the first 98,304 rows and a per-request table of up to 1,024 more, the special tokens (`<tool_call>`, `</think>`, `<|im_end|>` ...) and every token above 98,304 the request has used; the full head when new rare tokens keep coming (`draft_vocab.hpp`). tinyllm drafted none of them; the special tokens since, below ("Cheaper rounds").
+- Its draft count: learned per request from the acceptance at each depth and the cost table (`mtp_policy.hpp`), and a sampled chain ends after its first draft whose q is below 0.95.
+
+### Cheaper rounds (2026-11-30)
+
+**Where a verify row goes.** A one-token decode step at 24k, traced the same way, takes 38.6 ms of kernels (Gufo's plain step: 35.3 ms); the 5-row verify 67.1. Each row past the first adds 7.1 ms, Gufo's about 4:
+
+| Kernels | 1 row | 5 rows | Each further row |
+|---|---|---|---|
+| Experts | 7.57 ms | 27.30 | 4.93 |
+| Dense Q8_0 and the output head | 21.52 | 24.50 | 0.74 |
+| Generic tinygrad kernels | 5.02 | 8.17 | 0.79 |
+| DeltaNet | 1.10 | 2.62 | 0.38 |
+| The rest | 3.38 | 4.49 | 0.28 |
+
+**Changes.**
+- **Expert selection for small calls** (`moe_select.install`, `SMALL`). Calls under 128 rows chose their experts with tinygrad's `pairwise_topk`, every router logit against every other: in the verify 47 us a block, about 2.4 ms. They now take the selection from tinyllm's selection kernel (a wave a row), which prefill already used, and keep tinygrad's gather and softmax: the same experts in the same order and the same weights bit for bit at 1, 5, 8, 16 and 40 rows (`tools/moe_route_check.py`). The verify's generic kernels 8.2 → 5.0 ms.
+- **Embedding a few tokens** (`tl_mtp.embed`). tinygrad's embedding is a masked sum over the vocabulary that its scheduler makes a gather for one token but not for a few: 8 tokens 540 us, eight one-token lookups 97 us, the same values. Calls of 2 to 16 tokens (the MTP block's 8-row catch-up, a verify of 8 or 16 rows) look their tokens up one by one: the draft program's 1 ms embedding is gone.
+- **One row of the MTP block where one is read** (`StreamMTPBlock.hidden(..., row)`). The draft program's catch-up over the previous verify's 8 rows, the MTP pass of a prefill call and that of a copied block write the attention cache for every row, but only one row's output is read (none, in the last two). The streams are now cut to that row between the attention and the feed-forward, as Gufo's "final-tile catch-up" does: the catch-up's experts for 8 rows (1.3 ms) become one row's.
+- **The special tokens in the draft head** (`_special_rows`). The 33 special tokens, at the end of the vocabulary, follow the head's first 98,304 rows (padded to a multiple of 4 rows with the last one, which the host's q sums over), so `</think>`, `<tool_call>`, `</tool_call>` and `<|im_end|>` can be drafted. In the user's pi replies they are 0.6% of the tokens, about four a reply; the other tokens above 98,304, 0.02%.
+- **n-gram rows not in the page cache** (`ngram.WILLNEED`): the kernel is asked for all of them at once (POSIX_FADV_WILLNEED) and they are read in the calling thread, instead of through a pool of 16 threads. Alternated cycle by cycle over 220 cycles at 24k, the cycles that read the NVMe (47%) spent a median 1.88 ms on their rows against 2.33 (all cached: 0.26 ms). A disk-only test at full CPU clock put both near 0.6 ms for 32 rows, so the threads cost most under the GPU's load.
+
+**The cycle at 24k** (GPU clock): drafting 9.05 → 8.01 ms, the verify 67.1 → 64.7. Without the profiler, through `speculate`, a 4-draft cycle takes 70.6 ms (median of 62) and a continued one 94.1.
+
+**The host's share.** Each program launch and wait timed through the runner, 171 generated cycles at 24k: while the GPU had nothing queued, a 4-draft cycle spent 0.71 ms before its draft program, 2.97 ms between drafting and the verify, 0.32 ms after the verify, and 1.03 ms inside the two launches; a continued cycle 8.77 ms between, which also holds the continuation program's own run and a second wait. Between them the host read the n-gram rows of every position of the verify, though the first position's are known before drafting and, in a continued cycle, the first five before the continuation. `_feed_ple` now writes a cycle's rows in parts, each while the GPU has work queued (`offset`): the first position's while the drafts are made, the drafts' once they are known, and in a continued cycle the last three alone after the continuation. Measured again with the parts in order, a 4-draft cycle took 69.7 ms (the host's idle share 0.7 ms, about Gufo's "under 1 ms"), a continued one 95.4. That overstates the change: the two runs were apart, and what it does not touch moved too (the time inside the launches 1.03 → 0.52 ms, before the draft 0.71 → 0.27), so the CPU's clock differed between them. Through the server on the pi replay the cycle went 83.3 → 82.7 and 83.6 → 83.0 ms (seeds 1000 and 2000): about 0.6 ms. `tools/verify_rows_check.py` (the verify's rows against one-token steps) and the saved-programs test pass on it.
+
+**The experts of a verify row, and the GPU's clock.** The 5-row expert kernels took 155 to 200 us a layer in the traced verify but 133 us alone, on the model's own weights, with the synthetic sharing of `tools/moe_rows_check.py` (about 32 distinct experts of 50). Ruled out, one test each: the kernel's place (the first and the second of a pair alike), the weights' placement (fresh copies alike), the address translation (cycling over every layer's gate and up weights, 45 GB, alike), dependencies between the calls, and the clock. Sampled every 2 ms from another process, the GPU runs at a median 2,630 MHz while it decodes, never under 2 GHz at 96% busy, against 2,780 alone (sampled inside the process, a thread ran mostly while the GPU was idle and read 600 MHz half the time: wrong). With each layer's router and the selection kernel choosing the experts of 5 random rows, as the model chooses them (about 48 distinct), gate and up took 198 us. So the kernels read at about 220 GB/s of distinct experts' bytes either way, near the 240 the memory delivers and within Gufo's 165 to 220: a verify row costs the experts it adds. What is left there is how many rows a verify takes (Gufo's about 3.2 a round, tinyllm's about 6.4).
+
+**The cycles of the user's pi session** (`tinyllm serve --spec-trace FILE`: one JSON line a cycle; the replay on both seeds, 7,186 cycles):
+
+| Cycle | Share | Accepted (mean) | Tokens a cycle | Accepted at each position, given the ones before | Cycle (24k) | A token |
+|---|---|---|---|---|---|---|
+| 4 drafts (the head unsure at one of them) | 57% | 1.85 of 4 | 2.85 | 0.74, 0.70, 0.68, 0.65 | 69.7 ms | 24.4 ms |
+| Continued to 7 (all 4 sure) | 42% | 5.66 of 7 | 6.66 | 0.97, 0.96, 0.96, 0.95, 0.90, 0.89, 0.88 | 95.4 ms | 14.3 ms |
+| A copied block of 15 | 1.5% | 8.19 of 15 | 9.19 | 0.90 at the first, then 0.84 to 0.97 | | |
+
+A quarter of the 4-draft cycles accept nothing. The first draft's acceptance follows the head's confidence: 0.46 below 0.3, 0.54 at 0.3 to 0.6, 0.70 at 0.8 to 0.9, 0.98 at 0.99 and above (4,083 of the 7,081 cycles of the MTP block). For tinyllm's costs the draft count is near its best: the 4th draft of a 4-draft cycle is reached and accepted 23% of the time, worth about 4 ms of tokens against about 6 ms for its verify row (1 to 2% overall, by an estimate of the kind that has been optimistic before); verifying one draft instead of four in the least sure cycles comes out level (about 35 ms a token either way), since the four drafts are made anyway; and continuing past 7 in sure text is about break-even.
+
+**On the user's pi session, after both** (the same replay, Gufo on the same seeds above): per-request median 53.5 and 51.3 tok/s, token-weighted 54.4 and 54.6, 18.3 and 18.2 ms a token. Request by request, tinyllm's rate over Gufo's has a median of 1.00 and 1.01 (tinyllm faster on 15 and 16 of the 30); token-weighted tinyllm is 4 to 5% ahead.
+
+**Result on the user's pi session** (`tools/pi_replay.py`, 30 requests, speculative sampling, the server at 262,144):
+
+| | Median tok/s | Mean | Range | Token-weighted | Accepted | Tokens a cycle | Cycle | Per token |
+|---|---|---|---|---|---|---|---|---|
+| Before, seed 1000 | 50.0 | 49.7 | 34.1–67.8 | 51.5 | 64% | 4.42 | 85.8 ms | 19.4 ms |
+| After, seed 1000 | 53.6 | 54.0 | 35.9–75.3 | 54.0 | 65% | 4.52 | 83.3 ms | 18.4 ms |
+| Before, seed 2000 | 49.7 | 48.7 | 34.2–62.3 | 50.8 | 63% | 4.35 | 85.4 ms | 19.6 ms |
+| After, seed 2000 | 50.7 | 51.5 | 39.3–70.8 | 54.2 | 66% | 4.56 | 83.6 ms | 18.4 ms |
+| Gufo (one unseeded run) | 53.7 | 54.1 | 38.9–65.0 | 53.1 | 77% | 3.44 | 65.0 ms | 18.9 ms |
+
+Per token tinyllm now spends less than Gufo, and its token-weighted rate is above Gufo's. Gufo replayed on the same seeds (its own random numbers, so other texts):
+
+| | Median tok/s | Mean | Range | Token-weighted | Proposed a round | Accepted | Tokens a round |
+|---|---|---|---|---|---|---|---|
+| Gufo, seed 1000 | 52.5 | 53.0 | 40.4–66.0 | 51.7 | 2.79 | 74% | 3.07 |
+| tinyllm, seed 1000 | 53.6 | 54.0 | 35.9–75.3 | 54.0 | 5.40 | 65% | 4.52 |
+| Gufo, seed 2000 | 52.4 | 53.2 | 40.3–76.3 | 52.3 | 2.98 | 75% | 3.25 |
+| tinyllm, seed 2000 | 50.7 | 51.5 | 39.3–70.8 | 54.2 | 5.41 | 66% | 4.56 |
+
+Request by request, tinyllm's rate over Gufo's has a median of 1.00 on both seeds (tinyllm faster on 15 and 14 of the 30): level per request, 3 to 5% ahead token-weighted. A request's rate follows its acceptance (correlation 0.97 over both tinyllm runs): the seed decides how predictable each reply's text turns out (request 8, 218 tokens both times: 75.3 tok/s at 93% accepted with seed 1000, 49.6 at 60% with 2000), and with 30 requests the median moves with it (resampled, 90% of medians within 52.3–55.4 and 49.0–54.9 for the two seeds). Gufo's higher share accepted comes from proposing fewer drafts: per round it accepts fewer (2.1 to 2.3 against 3.5). By the reply's length, against Gufo's rate for the same request (median of the ratios, seeds 1000 and 2000): under 200 tokens 1.00 and 1.01, 200 to 600 tokens 0.94 and 0.84, 600 and more 1.03 and 0.99; the replies' texts and lengths differ from run to run. The first start after the change loaded the model in 152 s instead of 43 (the special rows' head, built once), then rebuilt the programs (841 s); the next start loaded in 46 s and was ready 17 s later.
+
+### Against Gufo 0.38.1 (2026-11-30)
+
+The comparisons above ran against the Gufo image the user's llama-swap had, `gufo-runtime:latest` built 2026-11-17: version 0.35.0. Gufo 0.38.1 (2026-11-29) brought decode work (its EXPERIMENTS.md, November 27 to 29): one launch for a DeltaNet decode pass, the router and its top-k in one launch, the indexer in one launch, the expert epilogue inside the next mixer, weight prefetch into the 32 MB cache on a second stream, non-temporal stores of the DeltaNet state, and, for greedy requests only, a 0.75 confidence gate and a two-bit sketch of the draft head. Its plain decode went 30.5 → 31.5 tok/s in its own bench, MTP 70.2 → 75.7 (greedy). The llama-swap entry now names `gufo-runtime:0.38.1`.
+
+On the user's pi replay (same seeds):
+
+| | Median tok/s | Mean | Token-weighted | Proposed a round | Accepted | Tokens a round | Round | A token |
+|---|---|---|---|---|---|---|---|---|
+| Gufo 0.38.1, seed 1000 | 60.4 | 59.6 | 56.6 | 2.79 | 74% | 3.07 | 54.8 ms | 17.7 ms |
+| Gufo 0.38.1, seed 2000 | 59.7 | 59.9 | 59.0 | 2.98 | 75% | 3.25 | 55.9 ms | 16.9 ms |
+| tinyllm, seed 1000 | 53.5 | 54.1 | 54.4 | 5.40 | 65% | 4.52 | 82.7 ms | 18.3 ms |
+| tinyllm, seed 2000 | 51.3 | 51.7 | 54.6 | 5.41 | 66% | 4.56 | 83.0 ms | 18.2 ms |
+
+Request by request tinyllm's rate over Gufo's has a median of 0.91 and 0.90 (tinyllm faster on 9 and 5 of the 30): Gufo is about 10% ahead per request, 4 to 8% token-weighted. Its drafting is what it was in 0.35.0; its rounds are cheaper (about 59 → 55 ms).
+
+Where: tinyllm's one-token step takes about 38 ms of kernels at 24k against Gufo's 31.7 ms (31.5 tok/s). The dense layers and output head (21.3 against about 20.9 ms) and the experts (about 8 against 7.4) are level; the rest, the norms, mixers, activation quantizing, routing, attention preparation and DeltaNet glue, takes about 8.7 ms in 3,300 to 3,500 kernels against Gufo's about 3 ms in 718 launches. A verify row adds about 6.2 ms against Gufo's 4.3, and the draft program takes 7.8 ms for 4 drafts.
 
 ## 16. Start-up: programs kept between starts (2026-11-27)
 

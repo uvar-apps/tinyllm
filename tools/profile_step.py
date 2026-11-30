@@ -25,6 +25,7 @@ import re
 import subprocess
 import sys
 from collections import defaultdict
+from pathlib import Path
 
 MARK_START, MARK_END = "=== TINYLLM PROFILE START", "=== TINYLLM PROFILE END"
 _LINE = re.compile(r"^\*\*\* \S+\s+\d+ (?P<name>.+?)\s+arg\s+\d+ mem\s+[\d.]+ GB tm\s+(?P<t>[\d.]+)(?P<unit>us|ms|s)/")
@@ -46,7 +47,17 @@ import os
 k = int(kind[len("speculate"):] or 3) if kind.startswith("speculate") else 0
 drafter = os.environ.get("TINYLLM_PROFILE_DRAFTER") or None  # a DFlash2 GGUF; the MTP block otherwise
 logits = bool(k) or kind in ("logits", "sampled")
-s = UpstreamSession(path, max_context, rows=rows, chunk=chunk, logits=logits, speculative=k, drafter=drafter)
+mtp = None  # the MTP block's own GGUF, found as `tinyllm serve` finds it, for a model that does not carry it
+if k and not drafter:
+    from pathlib import Path
+    from tinyllm.server.serve import find_mtp, has_mtp
+    mtp = None if has_mtp(Path(path)) else find_mtp(Path(path))
+extend = int(os.environ.get("TINYLLM_PROFILE_EXTEND") or 0)  # drafts a sure chain continues by, as the server
+verify = int(os.environ.get("TINYLLM_PROFILE_VERIFY") or 0) or None  # the cycle's verified drafts, forced
+s = UpstreamSession(
+    path, max_context, rows=rows, chunk=chunk, logits=logits, speculative=k, drafter=drafter, mtp_path=mtp,
+    extend=extend,
+)
 greedy = [0.0, 32, 1.0, 0.0, 0.0]  # the GPU sampler's settings: temperature, top_k, top_p, min_p, u
 def one():
     if kind == "logits": return s.step([1000] * rows)
@@ -67,12 +78,15 @@ if context > s.pos:  # fill the context first, without printing a timing line fo
     s.prefill(fill[s.pos:context], wait_each=False)
     sys.stdout = shown
 if k:
-    rows_ = [[0.0, 1.0, 1.0, 0.0, 0.0]] * (k + 1)
-    for _ in range(4): s.speculate(1000, rows_)
+    rows_ = [[0.0, 1.0, 1.0, 0.0, 0.0]] * s.speculative_rows
+    # each cycle after another token, so that the timed one routes to experts the cache does not hold from the
+    # warm-up (the same token every cycle made the profile's expert times 40% short of a verify's in a session)
+    nexts = iter(ids[context + call :] if text else range(1001, 1100))
+    for _ in range(4): s.speculate(next(nexts), rows_, None, verify)
 else:
     for _ in range(4): one()
 print("MARK_START", flush=True)
-s.prefill(prompt) if kind == "prefill" else s.speculate(1000, rows_) if k else one()
+s.prefill(prompt) if kind == "prefill" else s.speculate(next(nexts), rows_, None, verify) if k else one()
 print("MARK_END", flush=True)
 """.replace("MARK_START", MARK_START).replace("MARK_END", MARK_END)
 
@@ -112,6 +126,10 @@ def main() -> None:
         "indexer runs only above 2,048, and its cost follows this size, not the position",
     )
     ap.add_argument("--drafter", default=None, help="with --kind speculate: a DFlash2 GGUF instead of the MTP block")
+    ap.add_argument("--extend", type=int, default=0, help="with --kind speculate: drafts a sure chain continues by")
+    ap.add_argument(
+        "--verify", type=int, default=0, help="with --kind speculate: force the drafts verified (K, or K + extend)"
+    )
     ap.add_argument("--top", type=int, default=20)
     ap.add_argument(
         "--set",
@@ -121,6 +139,7 @@ def main() -> None:
         help="override a kernel module setting, e.g. q45k.GROUPS_PER_STEP=4 (repeatable)",
     )
     ap.add_argument("--source", metavar="PATH", help="write the child's output with every kernel's source here")
+    ap.add_argument("--order", metavar="PATH", help="write the timed call's kernels in order (name, ms, memory) here")
     ap.add_argument(
         "--text",
         metavar="PATH",
@@ -148,6 +167,7 @@ def main() -> None:
         env["TINYLLM_PROFILE_TEXT"] = os.path.abspath(os.path.expanduser(args.text))
     if args.call:
         env["TINYLLM_PROFILE_CALL"] = str(args.call)
+    env["TINYLLM_PROFILE_EXTEND"], env["TINYLLM_PROFILE_VERIFY"] = str(args.extend), str(args.verify)
     cmd = [sys.executable, "-c", CHILD, model, str(args.rows), args.kind, str(args.chunk), str(args.context)]
     cmd += [str(args.max_context), *args.set]
     proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=1800)
@@ -155,6 +175,14 @@ def main() -> None:
         with open(args.source, "w") as f:
             f.write(proc.stdout + proc.stderr)
     kernels = parse(proc.stdout + proc.stderr)
+    if args.order:  # every kernel of the timed call, in launch order: which part of a layer each belongs to
+        lines, inside = [], False
+        for raw in (proc.stdout + proc.stderr).splitlines():
+            line = _ANSI.sub("", raw).rstrip()
+            inside = (inside or line == MARK_START) and line != MARK_END
+            if inside and (m := _LINE.match(line)):
+                lines.append(f"{m['name'].strip()}\t{float(m['t']) * _SCALE[m['unit']] * 1e3:.4f}\t{line}")
+        Path(args.order).write_text("\n".join(lines) + "\n")
     if not kernels:
         sys.exit(f"no kernel timings found (exit {proc.returncode}):\n" + "\n".join(proc.stderr.splitlines()[-15:]))
 

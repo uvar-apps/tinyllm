@@ -360,6 +360,7 @@ def test_unknown_kernel_names_are_rejected() -> None:
         ["tools/delta_scan_check.py"],
         ["tools/tile_layout_check.py"],
         ["tools/moe_route_check.py"],
+        ["tools/moe_rows_check.py"],
     ],
     ids=[
         "bf16",
@@ -403,6 +404,7 @@ def test_unknown_kernel_names_are_rejected() -> None:
         "delta-scan",
         "tile-layout",
         "moe-route",
+        "moe-rows",
     ],
 )
 def test_kernel_on_the_gpu(check: list[str]) -> None:
@@ -445,9 +447,10 @@ def test_flash_next_resumes_from_checkpoints_past_the_sparse_attention_bound() -
 @pytest.mark.gpu
 def test_flash_next_verify_computes_rows_independently_and_rolls_back() -> None:
     """Qwen3.8-Flash-Next `UD-IQ4_XS` with its MTP block: a speculative verify's rows do not depend on the other rows
-    (linear, expert and feed-forward layers bit for bit, mixers and attention to rounding), and a rollback puts back
-    the state after the accepted row, the n-gram layer's included, after a verify of 4 drafts and after a copied
-    block's of 15 (`tools/verify_rows_check.py`)."""
+    (linear, expert and feed-forward layers bit for bit, mixers and attention to rounding) at the verify sizes of 4
+    drafts and of a chain continued to 7, a rollback puts back the state after the accepted row, the n-gram layer's
+    included, after both and after a copied block's of 15, and a continued chain's drafts are those of one chain of
+    7, its verify's first rows those of the 4-draft verify (`tools/verify_rows_check.py`)."""
     from tinyllm.server.serve import find_mtp
     from tinyllm.weights.resolve import find_model
 

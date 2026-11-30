@@ -5,7 +5,8 @@
     DEV=KFD+AMD uv run python tools/moe_route_check.py [--rows 2048] [--time]
 
 No model. Selection: random router logits at Qwen3.8-Flash-Next's sizes (512 experts, 10 a token) and at others,
-with equal values, signed zeros and a wide range mixed in. For every row:
+with equal values, signed zeros and a wide range mixed in, for prefill calls and for the 1 to 40 rows of decoding,
+the speculative verify and the MTP block (which take only the selection, `moe_select.install`). For every row:
 
 - the selected experts must be exactly `pairwise_topk`'s (tinygrad.llm.model): the k largest logits, ascending,
   equal values by lower index first, computed here in NumPy and by tinygrad on the device;
@@ -68,16 +69,20 @@ def main() -> int:
         failures += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}: {detail}")
 
-    for rows, n, k, scale in ((args.rows, 512, 10, 2.5), (256, 512, 8, 1.0), (128, 256, 4, 1.0), (384, 1024, 16, 1.0)):
+    pairwise = getattr(pairwise_topk, "__wrapped__", pairwise_topk)  # tinygrad's own, not `moe_select.install`'s
+    cases = [(args.rows, 512, 10, 2.5), (256, 512, 8, 1.0), (128, 256, 4, 1.0), (384, 1024, 16, 1.0)]
+    cases += [(rows, 512, 10, 2.5) for rows in (1, 5, 8, 16, 40)]  # decoding, the verify, the MTP block's calls
+    for rows, n, k, scale in cases:
         x = (rng.standard_normal((rows, n)) * 3).astype(np.float32)
         x[: rows // 4] = np.round(x[: rows // 4])  # many equal values
         x[rows // 4 : rows // 2] *= rng.choice(np.float32([1e-30, 1.0, 1e4]), (rows // 4, 1))
         x[::7, ::5] = np.float32(0.0)
         x[::7, 1::5] = np.float32(-0.0)
-        x[3] = np.float32(1.25)  # one value everywhere: the first k experts
+        if rows > 3:
+            x[3] = np.float32(1.25)  # one value everywhere: the first k experts
         logits = Tensor(x[None]).contiguous().realize()
         name = f"{rows} rows, {n} experts, {k} a token"
-        if not moe_select.serves(logits, k):
+        if not moe_select.serves(logits, k, small=rows < moe_select.MIN_ROWS):
             report(name, False, "not a call the kernel takes")
             continue
         sel, probs = moe_select.select(logits, k)
@@ -87,7 +92,7 @@ def main() -> int:
         report(f"{name}: experts against NumPy", wrong == 0, f"{wrong} row(s) differ")
         diff = float(np.abs(got_probs - want_probs).max()) / scale
         report(f"{name}: weights against NumPy", bool(np.isfinite(got_probs).all()) and diff <= BOUND, f"{diff:.2g}")
-        _, own_sel = pairwise_topk(logits, k)
+        _, own_sel = pairwise(logits, k)
         own_probs = (logits.gather(-1, own_sel).softmax(-1) * scale).realize().numpy()[0]
         wrong = int((got_sel != own_sel.realize().numpy()[0]).any(-1).sum())
         report(f"{name}: experts against tinygrad", wrong == 0, f"{wrong} row(s) differ")

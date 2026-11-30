@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 
@@ -36,10 +36,13 @@ class Runner(Protocol):
         for the layout of `params` and of the result)."""
         ...
 
-    def feed_speculative(self, token: int, params: Sequence[Sequence[float]]) -> tuple[np.ndarray, int]:
+    def feed_speculative(
+        self, token: int, params: Sequence[Sequence[float]], *, draws: Any = None
+    ) -> tuple[np.ndarray, int]:
         """Run `token` and up to `speculative` drafted tokens, sampling the next token at each row on the device
         (one row of `params` per row): the (speculative + 1, OUTPUT) results and n, the number of drafts that
-        matched. Rows 0..n are the tokens produced; the state then holds `token` and the n matched drafts."""
+        matched. Rows 0..n are the tokens produced; the state then holds `token` and the n matched drafts.
+        `draws` (only for a runner with `takes_draws`): two uniform numbers a row, for speculative sampling."""
         ...
 
     def warmup(self) -> None:

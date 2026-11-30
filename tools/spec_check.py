@@ -17,7 +17,8 @@ difference.
 Qwen3.8-Flash-Next drafts with the MTP block of a GGUF of its own (--mtp, by default the one `tinyllm serve` finds).
 Its verify computes the rows together, which rounds differently from one-token decoding, so a greedy output may
 leave the plain one where the two best tokens are nearly tied: --tolerance accepts a first difference whose plain
-top-2 logit margin is below it.
+top-2 logit margin is below it. --extend N continues a chain whose K drafts all have at least --extend-gate
+probability under the draft head by N more (the session's `extend`, `extend_gate`); "off" never continues.
 """
 
 from __future__ import annotations
@@ -67,6 +68,9 @@ def main() -> int:
     ap.add_argument("--tolerance", type=float, default=0.0, help="accept a first difference at a margin below this")
     ap.add_argument("--copy", type=int, default=0, help="also verify blocks of this many tokens copied from earlier")
     ap.add_argument("--repeat", action="store_true", help="add a prompt whose reply repeats a 120-line source file")
+    ap.add_argument("--extend", type=int, default=0, help="drafts a sure chain continues by")
+    ap.add_argument("--extend-gate", default=None, help="the probability each draft needs for that (off: never)")
+    ap.add_argument("--programs", default=None, help="a directory to keep the compiled programs in between runs")
     args = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]  # progress shows up in a log file
 
@@ -90,10 +94,17 @@ def main() -> int:
         drafter=drafter,
         mtp_path=mtp,
         copy=args.copy,
+        programs=args.programs,
+        extend=args.extend,
     )
     tok = GGUFTokenizer(runner.kv)
     runner.warmup()
-    print(f"loaded and compiled in {time.perf_counter() - start:.0f} s, K = {runner.speculative}")
+    if args.extend_gate is not None:
+        runner.session.extend_gate = None if args.extend_gate == "off" else float(args.extend_gate)
+    more = int(getattr(runner.session, "extend", 0))
+    gate = getattr(runner.session, "extend_gate", None)
+    note = f", {more} more when each draft has p >= {gate}" if more and gate is not None else ""
+    print(f"loaded and compiled in {time.perf_counter() - start:.0f} s, K = {runner.speculative}{note}")
     k = runner.speculative
     settings = [("greedy", SamplingParams(temperature=0.0))]
     if args.seeded:
@@ -107,7 +118,9 @@ def main() -> int:
         for i, text in enumerate(prompts):
             ids = tok.encode(chat(text, i in THINKING))
             runs: dict[str, tuple[list[int], list[np.ndarray] | None]] = {}
-            cycles, accepted = 0, [0] * (k + 1)  # cycles of K drafts by how many they accepted
+            longest = max(getattr(runner.session, "verify_counts", (k,)))
+            cycles, accepted = 0, [0] * (longest + 1)  # cycles of the MTP's drafts by how many they accepted
+            verified = 0  # the MTP's drafts verified
             copied = [0, 0, 0]  # copied blocks, their drafts, the drafts accepted
             for mode in ("spec",) if args.spec_only else ("plain", "spec"):
                 runner.begin(ids)
@@ -125,8 +138,9 @@ def main() -> int:
                         rows, n = runner.feed_speculative(out[-1], sampler.device_rows(runner.speculative_rows))
                         out += [sampler.from_device(rows[j]).token for j in range(n + 1)]
                         cycles += 1
-                        if runner.last_drafted == k:
+                        if not runner.last_copied:
                             accepted[n] += 1
+                            verified += runner.last_drafted
                         else:
                             copied = [copied[0] + 1, copied[1] + runner.last_drafted, copied[2] + n]
                 seconds = time.perf_counter() - t0
@@ -146,7 +160,11 @@ def main() -> int:
                 verdict = f"DIFFER at token {diff} (plain top-2 margin {margin:.3f})"
                 failed = failed or not margin < args.tolerance
             blocks = f" copied {copied[2]}/{copied[1]} in {copied[0]} blocks" if copied[0] else ""
-            print(f"  {per_cycle:.2f} tokens/cycle {accepted}{blocks}  {verdict}  {tok.decode(spec[:16])!r}")
+            mtp_cycles = sum(accepted)
+            drafts = (
+                f" {verified / mtp_cycles:.2f} drafts verified" if mtp_cycles and verified != k * mtp_cycles else ""
+            )
+            print(f"  {per_cycle:.2f} tokens/cycle {accepted}{drafts}{blocks}  {verdict}  {tok.decode(spec[:16])!r}")
     for mode, (n, s) in totals.items():
         if n:
             print(f"{mode}: {n / s:.1f} tok/s over {n} tokens")
