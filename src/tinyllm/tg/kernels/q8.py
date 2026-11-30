@@ -23,7 +23,7 @@ from tinygrad.helpers import prod
 from tinygrad.llm.kernels.amd import _is_cdna, _is_rdna4
 from tinygrad.llm.kernels.amd_gguf import Q8_0, QUANT_SIZES, _load_u32, _wmma_words
 
-from tinyllm.tg.kernels import gemm
+from tinyllm.tg.kernels import gemm, linear_rows
 from tinyllm.tg.kernels.wmma import (
     FP16_1024,
     bind_rows,
@@ -202,11 +202,12 @@ def find_q8(layer: Any) -> tuple[int, Tensor] | None:
 
 
 def q8_linear(layer: Any, x: Tensor, fallback: Callable[[Any, Tensor], Tensor]) -> Tensor:
-    """`layer(x)` for a Q8_0 layer: matrix cores for multiples of 16 rows, tinygrad's path (`fallback`) otherwise."""
+    """`layer(x)` for a Q8_0 layer: matrix cores for multiples of 16 rows; a few rows of short rows (the gated
+    residual's up projection in a verify) on `linear_rows`; tinygrad's path (`fallback`) otherwise."""
     in_features, out_features = int(layer.in_features), int(layer.out_features)
     tokens = int(prod(x.shape[:-1]))
     if tokens % 16 or out_features % 16:
-        return fallback(layer, x)
+        return linear_rows.rows_linear(layer, x) if linear_rows.serves(layer, x) else fallback(layer, x)
     if GEMM and gemm.serves(layer, x, Q8_0):  # large prefill calls: the tiled kernel
         return gemm.gemm_linear(layer, layer.weight, Q8_0, x)
     cdna = _is_cdna(x.device)

@@ -361,6 +361,7 @@ def test_unknown_kernel_names_are_rejected() -> None:
         ["tools/tile_layout_check.py"],
         ["tools/moe_route_check.py"],
         ["tools/moe_rows_check.py"],
+        ["tools/linear_rows_check.py", "--no-timing"],
     ],
     ids=[
         "bf16",
@@ -405,6 +406,7 @@ def test_unknown_kernel_names_are_rejected() -> None:
         "tile-layout",
         "moe-route",
         "moe-rows",
+        "linear-rows",
     ],
 )
 def test_kernel_on_the_gpu(check: list[str]) -> None:
