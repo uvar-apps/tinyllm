@@ -4,6 +4,7 @@
     python3 tools/pi_replay.py extract ~/.pi/agent/sessions/<cwd>/<id>.jsonl <dir>    # pi's requests, rebuilt
     python3 tools/pi_replay.py run <dir> http://127.0.0.1:8011/v1 [--label tinyllm] [--first 0 --last 29]
     python3 tools/pi_replay.py run <dir> http://127.0.0.1:8080/v1 --model gufo-qwen3.8-flash-next --label gufo
+    python3 tools/pi_replay.py run <dir> http://127.0.0.1:8011/v1 --label greedy --temperature 0 --texts
 
 `extract` starts a recorder on a local port and runs tools/pi_requests.mjs (bun, pi-ai's own request code), which
 sends the session's requests to it: <dir>/NNN.json holds each request body as pi sent it, and <dir>/replies.json
@@ -17,6 +18,10 @@ The history of every request is the recorded session's, not what the server answ
 request's prompt is the original one; a server that reuses the previous reply's state then computes that reply
 again (the original's tokens), which costs first-token time, not decode speed. Replies are sampled: lengths and
 texts differ from the session's, and from one run to the next.
+
+--temperature T replaces the sampling pi asked for (0: greedy, whose replies two versions of a server share up to
+the first near-tie, so their acceptance can be compared on the same text). --texts keeps each reply's text (its
+reasoning, content and tool call arguments, in the order they streamed) in the run's file.
 """
 
 from __future__ import annotations
@@ -85,6 +90,8 @@ def run(
     last: int | None,
     model: str | None = None,
     seed: int | None = None,
+    temperature: float | None = None,
+    texts: bool = False,
 ) -> int:
     replies = json.loads((directory / "replies.json").read_text())
     rows = []
@@ -97,6 +104,8 @@ def run(
             body["model"] = model
         if seed is not None:  # each request its own fixed sampling stream: a run repeats while the numbers do
             body["seed"] = seed + reply["index"]
+        if temperature is not None:
+            body["temperature"] = temperature
         req = urllib.request.Request(
             url.rstrip("/") + "/chat/completions",
             data=json.dumps(body).encode(),
@@ -104,8 +113,9 @@ def run(
         )
         start = time.perf_counter()
         first_at = last_at = None
-        usage: dict = {}
+        usage: dict[str, int] = {}
         finish = None
+        text: list[str] = []
         with urllib.request.urlopen(req, timeout=3600) as resp:
             for raw in resp:
                 line = raw.decode().strip()
@@ -116,6 +126,12 @@ def run(
                     usage = chunk["usage"]
                 for choice in chunk.get("choices", []):
                     delta = choice.get("delta", {})
+                    if texts:
+                        text.append(delta.get("reasoning_content") or "")
+                        text.append(delta.get("content") or "")
+                        text += [
+                            (c.get("function") or {}).get("arguments") or "" for c in delta.get("tool_calls") or []
+                        ]
                     if delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"):
                         now = time.perf_counter()
                         first_at = first_at or now
@@ -134,6 +150,8 @@ def run(
             "decode": decode,
             "finish": finish,
         }
+        if texts:
+            row["text"] = "".join(text)
         rows.append(row)
         print(
             f"{row['index']:3d} prompt {row['prompt']:6d} (pi {row['pi_prompt']:6d}) ttft {ttft:5.2f} s, "
@@ -167,10 +185,14 @@ def main() -> int:
     r.add_argument("--last", type=int, default=None)
     r.add_argument("--model", default=None, help="the model name to ask for (default: the one pi sent)")
     r.add_argument("--seed", type=int, default=None, help="sample request i with seed SEED + i (default: unseeded)")
+    r.add_argument("--temperature", type=float, default=None, help="instead of the sampling pi asked for (0: greedy)")
+    r.add_argument("--texts", action="store_true", help="keep each reply's text in the run's file")
     args = ap.parse_args()
     if args.cmd == "extract":
         return extract(args.session.expanduser(), args.dir, args.port)
-    return run(args.dir, args.url, args.label, args.first, args.last, args.model, args.seed)
+    return run(
+        args.dir, args.url, args.label, args.first, args.last, args.model, args.seed, args.temperature, args.texts
+    )
 
 
 if __name__ == "__main__":
