@@ -47,6 +47,7 @@ from tinyllm.tg.kernels import (
     q4,
     q6k,
     q8,
+    q8r,
     q45k,
     qsa,
     wmma,
@@ -111,6 +112,15 @@ def _eligible(layer: Any) -> bool:
         and layer.weight.uop.axis is None
         and amd.amd_custom_kernels_supported(layer.weight.device)
     )
+
+
+def kernel_of(layer: Any) -> str | None:
+    """The kernel the hook runs `layer` on, chosen at its first call (here if it has not been called yet); "q8"
+    means its weights are now tinygrad's packed Q8_0 words (`layer.weight`, `layer.ggml_type`)."""
+    kernel = layer.__dict__.get("_tinyllm_kernel", _UNSET)
+    if kernel is _UNSET:
+        kernel = layer._tinyllm_kernel = _choose(layer)
+    return kernel  # type: ignore[no-any-return]
 
 
 def _choose(layer: Any) -> str | None:
@@ -200,9 +210,7 @@ def install(names: Iterable[str] = KERNELS) -> None:
         return
 
     def __call__(self: Any, x: Tensor) -> Tensor:
-        kernel = self.__dict__.get("_tinyllm_kernel", _UNSET)
-        if kernel is _UNSET:
-            kernel = self._tinyllm_kernel = _choose(self)
+        kernel = kernel_of(self)
         if kernel is None:
             return original(self, x)
         run = _RUN[kernel]  # rows a kernel does not serve go to tinygrad's own path (`original`)
@@ -241,18 +249,45 @@ def keep_f16(*roots: Any) -> int:
     """Realize, once, the fp16 weights `amd.f16_gemv` reads for every eligible layer under `roots` (models,
     blocks, an MTP block), before any program is built or loaded; returns how many. With `install`, the kernel then
     reads them instead of converting the weights again on every call."""
-    seen: set[int] = set()
     found = 0
 
-    def visit(obj: Any) -> None:
+    def keep(layer: Any) -> None:
         nonlocal found
+        if "_tinyllm_f16" not in layer.__dict__ and _f16_eligible(layer):
+            layer._tinyllm_f16 = amd._view_back(layer.weight).contiguous().realize()
+            found += 1
+
+    _visit_layers(roots, keep)
+    return found
+
+
+def keep_q8r(*roots: Any) -> int:
+    """Repack, once, the weights of every Q8_0 layer under `roots` that the hook runs on its "q8" kernel into the
+    aligned arrays `q8r` reads (`layer._tinyllm_q8r`), before any program is built or loaded; returns how many."""
+    found = 0
+
+    def keep(layer: Any) -> None:
+        nonlocal found
+        if "_tinyllm_q8r" in layer.__dict__ or not _eligible(layer) or q8.find_q8(layer) is None:
+            return
+        if kernel_of(layer) == "q8" and layer.groups == 1:
+            layer._tinyllm_q8r = q8r.repack(layer.weight, int(layer.out_features), int(layer.in_features))
+            found += 1
+
+    _visit_layers(roots, keep)
+    return found
+
+
+def _visit_layers(roots: Iterable[Any], fn: Callable[[Any], None]) -> None:
+    """`fn` on every `amd.Linear` under `roots` (models, blocks, an MTP block), each once."""
+    seen: set[int] = set()
+
+    def visit(obj: Any) -> None:
         if id(obj) in seen or isinstance(obj, Tensor) or obj is None:
             return
         seen.add(id(obj))
         if isinstance(obj, amd.Linear):
-            if "_tinyllm_f16" not in obj.__dict__ and _f16_eligible(obj):
-                obj._tinyllm_f16 = amd._view_back(obj.weight).contiguous().realize()
-                found += 1
+            fn(obj)
             return
         if isinstance(obj, (list, tuple)):
             for item in obj:
@@ -266,7 +301,6 @@ def keep_f16(*roots: Any) -> int:
 
     for root in roots:
         visit(root)
-    return found
 
 
 def _install_f16() -> None:

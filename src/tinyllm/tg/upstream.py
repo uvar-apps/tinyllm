@@ -360,8 +360,9 @@ class UpstreamSession:
             "dflash": self.dflash is not None,
             "checkpoints": self.checkpoints,
         }
-        if self.kernels:  # the fp16 weights of the small float layers, made once (`hook.keep_f16`)
+        if self.kernels:  # weights made once: the small float layers' fp16 copies, the Q8_0 layers' repacked arrays
             tl_kernels.hook.keep_f16(self.model, self.mtp, self.dflash)
+            tl_kernels.hook.keep_q8r(self.model, self.mtp, self.dflash)
         self.programs.identify(Path(model_path).name.removesuffix(".gguf"), files, settings)
         self.programs.restore()
 

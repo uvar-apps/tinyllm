@@ -362,6 +362,7 @@ def test_unknown_kernel_names_are_rejected() -> None:
         ["tools/moe_route_check.py"],
         ["tools/moe_rows_check.py"],
         ["tools/linear_rows_check.py", "--no-timing"],
+        ["tools/q8_repack_check.py", "--no-timing"],
     ],
     ids=[
         "bf16",
@@ -407,6 +408,7 @@ def test_unknown_kernel_names_are_rejected() -> None:
         "moe-route",
         "moe-rows",
         "linear-rows",
+        "q8-repack",
     ],
 )
 def test_kernel_on_the_gpu(check: list[str]) -> None:
