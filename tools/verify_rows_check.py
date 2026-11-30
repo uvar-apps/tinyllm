@@ -211,9 +211,16 @@ def main() -> int:
         diffs = [float(np.max(np.abs(verify[j] - plain[j]))) for j in range(count)]
         rounding.append(max(diffs))
         same = sum(int(verify[j].argmax() == plain[j].argmax()) for j in range(count))
+        kls, tops = [], []  # what sampling sees: the distributions' divergence, the top token's probability
+        for j in range(count):
+            p, q = (np.exp(x - x.max()) for x in (plain[j].astype(np.float64), verify[j].astype(np.float64)))
+            p, q = p / p.sum(), q / q.sum()
+            kls.append(float(np.sum(p * (np.log(np.maximum(p, 1e-300)) - np.log(np.maximum(q, 1e-300))))))
+            tops.append(abs(float(p.max() - q[p.argmax()])))
         print(
             f"info {count} rows against one-token steps: logits differ by {min(diffs):.3g} to {max(diffs):.3g}, "
-            f"{same} of {count} top tokens the same"
+            f"{same} of {count} top tokens the same, KL(one-token || verify) {np.mean(kls):.3g} mean "
+            f"{max(kls):.3g} max, the top token's probability {max(tops):.3g} apart at most"
         )
         for j in range(count - 1):
             put(final)
