@@ -6,11 +6,12 @@
 A verify keeps no state after each row: it writes the state it started from and each row's operands, and a
 rollback to row n replays rows 0..n from there (`tinyllm.tg.kernels.deltanet.replay_rows`). For a few DeltaNet
 layers of the model, for verifies of 5, 8 and 16 rows (K + 1, K + extend + 1, a copied block's) on random inputs
-after a prefill, and every n from 2 (a verify takes at least the convolution's 3 rows) to T - 2: the recurrent and
-convolution states after `restore_from(n)` against those after a verify of the first n + 1 rows from the same
-starting state (5 and 8 rows; at 16 the input projections run on the matrix cores, with other operands than a
-shorter verify's). And at every size, the states after the verify and after each `restore_from(n)` against the
-gated delta rule replayed in float64 from the starting state and the operands the verify kept. The replay compiles
+after a prefill, and every n from 0 to T - 2: from n = 2 (a verify takes at least the convolution's 3 rows), the
+recurrent and convolution states after `restore_from(n)` against those after a verify of the first n + 1 rows from
+the same starting state (5 and 8 rows; at 16 the input projections run on the matrix cores, with other operands than
+a shorter verify's). And at every size and every n, the states after the verify and after each `restore_from(n)`
+against the gated delta rule replayed in float64 from the starting state and the operands the verify kept (n = 0
+and 1, the rollbacks of a cycle whose first or second draft is rejected, only so). The replay compiles
 the scan for its own row count, so it may differ from the verify in the last place: the largest difference must
 stay under 1e-5 of the state's largest value. Exits non-zero otherwise.
 """
@@ -85,8 +86,8 @@ def main() -> int:
             base, keep = b.base.numpy().copy(), [t.numpy().copy() for t in b.keep]
             after = b.recurrent_state.numpy().copy()
             worst_rule = float(np.abs(after - rule(base, keep, T)).max()) / scale
-            for n in range(2, T - 1):
-                if T < 16:  # a verify of the first n + 1 rows from the same state
+            for n in range(T - 1):
+                if T < 16 and n >= 2:  # a verify of the first n + 1 rows from the same state
                     reset()
                     verify(x[:, : n + 1])
                     want, want_conv = b.recurrent_state.numpy().copy(), b.conv_state.numpy().copy()
