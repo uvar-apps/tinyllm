@@ -131,14 +131,14 @@ def _last_row(tokens: Any) -> int | None:
     return length - 1 if isinstance(length, int) else None
 
 
-def _mapped(n: int) -> tuple[Any, Any]:
-    """A float32 tensor of n elements in GPU memory the CPU can map, and a NumPy view of it (no copy)."""
+def _mapped(n: int, dtype: Any = dtypes.float32) -> tuple[Any, Any]:
+    """A float32 (or int32) tensor of n elements in GPU memory the CPU can map, and a NumPy view of it (no copy)."""
     buf = Buffer(default_device(), n * 4, options=BufferSpec(cpu_access=True)).ensure_allocated()
     view = buf._host_mv()
     if view is None:  # a device whose memory the host cannot map: an ordinary buffer would need copies
         raise RuntimeError(f"{default_device()} cannot map buffers into host memory")
-    tensor = Tensor(UOp.from_buffer(buf, dtypes.float32))
-    array = np.frombuffer(view, dtype=np.float32, count=n)
+    tensor = Tensor(UOp.from_buffer(buf, dtype))
+    array = np.frombuffer(view, dtype=np.int32 if dtype == dtypes.int32 else np.float32, count=n)
     array[:] = 0
     return tensor, array
 
@@ -308,6 +308,9 @@ class UpstreamSession:
         self._sampled: Any = None  # device tensor holding the ids sampled by the last call (sample mode)
         self._decode_in: Any = None  # logits mode: realized (rows, 1) input that each decode step overwrites
         self._logits_host: dict[int, Any] = {}  # logits mode: per output size, the host array outputs are copied into
+        # per fixed call length, the mapped input buffers of a prefill's calls (`_call_inputs`), the i-th call's i-th
+        self._inputs: dict[int, list[tuple[Any, Any, Any, Any]]] = {}
+        self._input_ids: set[int] = set()  # the tensors among them, which go into a program as they are
         self._io: Any = None  # logits mode: `decode_sampled`'s mapped input and output (tensor, host view) pairs
         self._sampled_host: Any = None
         # logits mode: hand out that array itself, overwritten by the next call (for a caller that is done with the
@@ -1068,6 +1071,25 @@ class UpstreamSession:
         else:
             self._ple.write_rows(self._history, at, len(ids), self.chunk)
 
+    def _call_inputs(self, length: int, index: int) -> tuple[Any, Any, Any, Any]:
+        """The inputs of the `index`-th fixed-length call of one `prefill`, `length` rows: the tokens and the tokens
+        after them as (rows, length) int32 tensors over GPU memory the host writes in place, and NumPy views of
+        them. Realized buffers go into a program as they are: a call's tokens made as a new tensor were scheduled
+        and copied first, about 20 ms of host time before the device could start (tinygrad's realize visits every
+        live tensor). Each call of a prefill has its own buffers, since the calls are queued before any is
+        awaited; `prefill` awaits its last call before it returns."""
+        pool = self._inputs.setdefault(length, [])
+        while len(pool) <= index:
+            (tok, tok_np), (nxt, nxt_np) = (_mapped(self.rows * length, dtypes.int32) for _ in range(2))
+            shape = (self.rows, length)
+            pool.append((tok.reshape(shape), tok_np.reshape(shape), nxt.reshape(shape), nxt_np.reshape(shape)))
+            self._input_ids.update((id(pool[-1][0]), id(pool[-1][2])))
+        return pool[index]
+
+    def _as_input(self, t: Any) -> Any:
+        """A program's input: a buffer of `_call_inputs` as it is, anything else made contiguous."""
+        return t if id(t) in self._input_ids else t.contiguous()
+
     def _partial_for(self, n_tokens: int) -> tuple[Any, Any] | None:
         """The program and the token-count variable of a call of `n_tokens` short of a chunk: the smallest partial
         program that takes it, None for a call longer than them all."""
@@ -1092,9 +1114,9 @@ class UpstreamSession:
             if fixed is not None and self.pads:  # the rows past `n_tokens` are padding
                 length = int(tokens.shape[1])
                 real = UOp.variable(f"real_{length}", 1, length).bind(n_tokens)
-                out = jit(tokens.contiguous(), following.contiguous(), self._temp, real, pos).realize()
+                out = jit(self._as_input(tokens), self._as_input(following), self._temp, real, pos).realize()
             else:
-                out = jit(tokens.contiguous(), following.contiguous(), self._temp, pos).realize()
+                out = jit(self._as_input(tokens), self._as_input(following), self._temp, pos).realize()
             self._spec_prev, self._copy_prev = (self.pos + n_tokens - 1, 0), (False, False)
             self.pos += n_tokens
             return out
@@ -1105,7 +1127,7 @@ class UpstreamSession:
             pos = UOp.variable("start_pos_0", 0, self.max_context - 1).bind(self.pos)
             jit = partial[0] if partial is not None else fixed
             assert jit is not None
-            out = jit(tokens.contiguous(), self._temp, pos).realize()
+            out = jit(self._as_input(tokens), self._temp, pos).realize()
             self.pos += n_tokens
             return out
         out = self.model(tokens, (self._v_pos.bind(self.pos),), self._temp).realize()
@@ -1174,17 +1196,22 @@ class UpstreamSession:
             raise ValueError("prefill needs at least one token")
         if end >= self.max_context:
             raise ValueError(f"{end} tokens do not fit a context of {self.max_context}")
-        buf = np.zeros((self.rows, self.max_context), dtype=np.int32)
-        buf[:, self.pos : end] = np.asarray(tokens, dtype=np.int32)
-        table = Tensor(buf)
-        nxt = None
-        if self.speculative:  # the same table shifted by one: row i holds the token at i + 1
-            shifted = np.zeros_like(buf)
-            shifted[:, :-1] = buf[:, 1:]
-            if following is not None:
-                shifted[:, end - 1] = following
-            nxt = Tensor(shifted)
-        out, calls, first = None, 0, self.pos
+        ids = np.asarray(tokens, dtype=np.int32)
+        # the token after each one, for the MTP block's KV: the prompt's next, then `following` (0 if not known)
+        after = np.append(ids[1:], np.int32(0 if following is None else following))
+        made: list[tuple[Any, Any]] = []
+
+        def tables() -> tuple[Any, Any]:
+            """The tokens (and shifted by one) over the whole context, for calls of a symbolic length."""
+            if not made:
+                buf = np.zeros((self.rows, self.max_context), dtype=np.int32)
+                buf[:, first:end] = ids
+                shifted = np.zeros_like(buf)
+                shifted[:, first:end] = after
+                made.append((Tensor(buf), Tensor(shifted) if self.speculative else None))
+            return made[0]
+
+        out, calls, first, fixed_calls = None, 0, self.pos, 0
         GlobalCounters.reset()
         start = time.perf_counter()
         # with a short-call program, the last call starts at the last multiple of small_chunk: the checkpoint taken
@@ -1207,19 +1234,26 @@ class UpstreamSession:
             if length > n and self._ple is not None:  # the padding rows read zeros: whatever they compute is finite
                 self._ple.table.zero(at + n, length - n)
             self._prefetch_ple(tokens, first, at + n, call_at(at + n)[0])
-            lo = self._v_pos.bind(at)
-            # slicing by bound variables lets every chunk and every position reuse one compiled program;
-            # with static chunks a full chunk has a fixed length and goes to its own program
+            # with static chunks a full chunk has a fixed length and goes to its own program, its tokens written into
+            # its own input buffers; slicing by bound variables lets every other call reuse one compiled program
             if length or n in self._static:
                 count: Any = length or n
+                tok, tok_np, nxt, nxt_np = self._call_inputs(count, fixed_calls)
+                fixed_calls += 1
+                tok_np[:, n:] = nxt_np[:, n:] = 0  # padding rows
+                tok_np[:, :n], nxt_np[:, :n] = ids[at - first : at - first + n], after[at - first : at - first + n]
+                call_tokens, following_rows = tok, nxt if self.speculative else None
             else:
                 partial = self._partial_for(n)
                 count = (self._v_toks if partial is None else partial[1]).bind(n)
-            following_rows = None if nxt is None else nxt[:, lo : lo + count]
+                lo = self._v_pos.bind(at)
+                table, nxt = tables()
+                call_tokens = table[:, lo : lo + count]
+                following_rows = None if nxt is None else nxt[:, lo : lo + count]
             if wait_each:
-                out = self._run("prefill", table[:, lo : lo + count], n, following_rows)
+                out = self._run("prefill", call_tokens, n, following_rows)
             else:
-                out, calls = self._submit(table[:, lo : lo + count], n, following_rows), calls + 1
+                out, calls = self._submit(call_tokens, n, following_rows), calls + 1
             if length:
                 self.padded_end = at + length
                 if inside_last is not None:
