@@ -1485,6 +1485,54 @@ The share of drafts accepted fell: per request (median) 65.6 -> 63.1% and 64.2 -
   - prefetch the next tile's K and V into registers (Gufo does), which needs registers this kernel does not have yet;
   - the softmax's cross-lane reductions with DPP (1.4% in an earlier probe, the same bits).
 
+### The stream kernels between blocks (2026-12-01)
+
+**What a block's end cost** (a 2,048-row call at 16,384 positions, GPU time):
+
+| Kernel | A call | A block |
+|---|---|---|
+| `hc_update_norm_inject`: the attention's update and the feed-forward's norm (tinyllm's) | 64.4 ms | 1.34 ms |
+| `E_256_40_8_16_4_4`: the feed-forward's update of the streams (tinygrad's) | 46.7 ms | 0.97 ms |
+| `hc_norm_inject`: the next block's norm (tinyllm's) | 39.8 ms | 0.81 ms |
+| `r_256_40_8_16_4_10`: the 10 experts' weighted sum (tinygrad's) | 33.4 ms | 0.70 ms |
+
+The norm kernel already formed a sublayer's update itself where one sublayer followed another inside a block (`FUSE_UPDATE`). At a block's end it could not: the block's tinygrad `function` returned the updated streams, written by a generic pass of 84 MB that the next block's norm read straight back.
+
+**What was built** (91086ed): a block with gated residuals in a prefill call of a fixed number of rows goes through `hc._block_call`.
+- **The parts, not the sum:** the block's function returns the feed-forward's output and its gates instead of their sum with the streams. The block returns that sum unrealized, with its parts remembered.
+- **The next block forms the streams:** it passes the parts in, and its first norm kernel adds the update as it normalises.
+- **The streams stay in a buffer the caller gives:** a value a tinygrad function returns is stored into the call's own storage. When the streams were returned, that store copied all 84 MB, 1.1 ms a block, more than the pass it replaced (the call went from 1,657 to 1,674 ms). Now the feed-forward's norm kernel writes them into a buffer the caller allocates, as the attention layers write their caches, and the caller reads it after the call.
+- **Other readers compute the sum as before:** the head's mix, the MTP block, and the block that adds the n-gram embedding first. That block forgets the parts: read inside its function beside the sum made of them, they made a cycle in tinygrad's ordering of the writes.
+- **Result:** the stream kernels of a call take 258.2 ms instead of 272.4.
+
+**Two reductions tinygrad ran on 16 workgroups,** one thread a row of 2,560 values:
+- **The n-gram layer's score:** the sum over a stream's dims of its normalised key times its normalised stream, for each of the 8,192 stream rows of a call: 11–12.5 ms, plus 1.4 ms for the first norm. One kernel now takes both norms and the sum in a pass, one workgroup a token (`hc.stream_score`, from `SpecPLELayer`): 0.92 ms. Its third norm stays tinygrad's, which is faster there (0.24 ms against 1.0 for a kernel that needs its input written first).
+- **The MTP block's norm of the main model's streams:** about 4 ms. One kernel writes each stream's 1 / rms (`hc.stream_rms_norm`, 0.53 ms), reading the last block's parts directly.
+
+| A 2,048-row call at 16,384 positions, GPU | Before | Cross-block update | Score and norm kernels |
+|---|---|---|---|
+| The whole call (span) | 1,657 ms | 1,652 ms | 1,632 ms |
+| Generic reductions (`r_`) | 80.5 ms | 85.4 ms | 69.0 ms |
+| Generic elementwise (`E_`) | 87.7 ms | 44.6 ms | 40.9 ms |
+| Mixer kernels (`hc_*`) | 104.2 ms | 128.4 ms | 129.5 ms |
+
+The whole call varies by a few ms between runs; the kernels' own times are steadier. With the attention kernel's two steps, a 2,048-row call went from 1,735 ms to 1,632 ms on the GPU today.
+
+**Correctness:**
+- The update in the norm kernel equals tinygrad's sum bit for bit (random inputs; both round once). Writing the experts' sum out before the update gives the same bits too.
+- The logits of a long prefill (two 2,048-token calls, a padded 1,792-row call, then a 100-token call, MTP block included) move by rounding. The attention redesign, a pure rounding change, moved the same logits as much:
+
+| The same prefill, against the code before | KL (first / second call) | Largest difference | Top 10 the same |
+|---|---|---|---|
+| Attention redesign | 6.8e-6 / 1.5e-8 | 0.82 / 1.49 | 10 / 9 |
+| Cross-block update | 9.3e-6 / 2.8e-8 | 1.05 / 1.48 | 10 / 9 |
+| Score and norm kernels | 1.4e-5 / 7.8e-9 | 1.06 / 1.37 | 10 / 10 |
+
+- Which operation of the cross-block update rounds differently is not found: the update and the experts' sum match tinygrad on their own. Two probes meant to find it were wrong themselves (one read an unwritten buffer, one hung) and are not evidence either way.
+- The 12 AMD golden records pass after each step, and so do the Flash-Next prefill tests (checkpoints past the sparse-attention bound, padded calls, a checkpoint inside a padded call).
+
+**Not done:** the experts' weighted sum (0.70 ms a block) could go into the next block's norm kernel too, which would then read the 10 experts' fp16 rows instead of their sum. By the bytes, about 0.2 ms a block.
+
 ## 16. Start-up: programs kept between starts (2026-11-27)
 
 A start of the server compiled for 22 minutes with every kernel's binary and every tuning result already in tinygrad's caches. The programs are now saved after that and loaded at the next start: the server is ready 65 s after it is launched, of which 40 s load the model. Nothing about the programs changes, and the outputs are the same bit for bit. It applies to every model the server runs, not only this one.
