@@ -89,6 +89,8 @@ SPLITS_LARGE, LARGE_ROWS = 1, 512  # from this many rows one workgroup takes all
 GROUPED = True  # prefill rows in groups sharing their keys (`_union`, `_attend_group`); off: one row a workgroup
 GROUP, WAVES_D = 4, 2  # rows of a group; waves sharing out the output dimensions of the group attention
 GROUP_MIN_ROWS = 64  # fewer rows (decode, the speculative verify) keep the one-row kernel
+SCORES_MMA = True  # prefill scores on the matrix cores (`_scores_mma`), from rows of whole SCORE_TILE tiles
+SCORE_TILE = 64  # rows and blocks of a workgroup's tile of scores
 TILE_REF = 40.0  # most a grouped tile's reference (its maximum) is held below the running maximum
 GRID = {"head": 0, "split": 1, "row": 2}  # range ids of the attention kernel's grid axes
 NO_SCORE = 0x7F800001  # the bits after +inf: no score is at least this
@@ -163,6 +165,94 @@ def _scores(out: UOp, iq: UOp, blk: UOp, q_first: Any, rows: Any, kpool: int, to
         total = total + dot.maximum(0) * D**-0.5
     store = out[bb, row, block.valid(inside)].store(total)
     return store.end(tid, chunk, row, bb).sink(arg=KernelInfo(name="qsa_scores", opts_to_apply=()))
+
+
+@functools.cache
+def _scores_mma(out: UOp, iq: UOp, blk: UOp, q_first: Any, rows: Any, kpool: int, topb: int) -> UOp:
+    """`_scores` on the matrix cores, as float32 as theirs: a workgroup takes SCORE_TILE rows x SCORE_TILE blocks,
+    a wave 16 rows. The tile's keys go into local memory once, blocks x dims, each value as two fp16 parts (high,
+    then what the high part misses), and the queries are split the same way in registers; each product is three
+    matrix operations (high x high, high x low, low x high: 22 bits of each factor, products exact in fp32), summed
+    in fp32. The old kernel read a block's 128 keys again for every row, from L2 (4.8 GB a layer at 2,048 rows and
+    16k positions). Tiles of blocks that no row of the tile sees do no work (their scores are not read)."""
+    q_first, rows = _unbind(q_first), _unbind(rows)
+    B, R, H, D = iq.shape  # (batch, padded rows, heads, 128) float32
+    TR = TB = SCORE_TILE
+    waves, TBw, KS = TR // 16, TB // 16, D // 16
+    threads = waves * WARP_SIZE
+    assert R % TR == 0 and D % 32 == 0 and TB * D // 2 % threads == 0
+    n_last = (q_first + rows) // kpool  # complete blocks the last row sees
+    bb = UOp.range(B, 0, AxisType.GLOBAL)
+    rt = UOp.range((rows + TR - 1) // TR, 1, AxisType.GLOBAL)
+    bt = UOp.range((n_last + TB - 1) // TB, 2, AxisType.GLOBAL)
+    wave, lane = UOp.range(waves, 3, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+    tid = wave * WARP_SIZE + lane
+    col, lane_group = lane % 16, lane // 16
+    first_block = bt * TB
+    # the tile's keys: a thread takes two dims of one block (a wave reads 32 consecutive blocks of a dim's row)
+    K_hi = UOp.alloc((TB, D + LDS_PAD * 2), dtypes.half, addrspace=AddrSpace.LOCAL)
+    K_lo = UOp.alloc((TB, D + LDS_PAD * 2), dtypes.half, addrspace=AddrSpace.LOCAL)
+    stores = []
+    for i in range(TB * D // 2 // threads):
+        item = tid + i * threads
+        b, d = item % TB, (item // TB) * 2
+        live = first_block + b < n_last
+        for e in range(2):
+            x = blk[bb, d + e, live.where(first_block + b, 0)].load()
+            hi = x.cast(dtypes.half)
+            lo = (x - hi.cast(dtypes.float32)).cast(dtypes.half)
+            stores += [K_hi[b, d + e].store(hi), K_lo[b, d + e].store(lo)]
+    k_hi, k_lo = K_hi.after(*stores), K_lo.after(*stores)
+    # the tile does work when its last valid row sees its first block
+    last_row = (rt * TR + TR - 1).minimum(rows - 1)
+    needed = first_block < (q_first + last_row + 1) // kpool
+    totals = [UOp.alloc((8,), dtypes.float32, addrspace=AddrSpace.REG) for _ in range(TBw)]
+    totals = [t.after(t.store(t.const_like(0))) for t in totals]
+    head = UOp.range(needed.where(H, 0), 10)
+    accs = [UOp.alloc((8,), dtypes.float32, addrspace=AddrSpace.REG) for _ in range(TBw)]
+    accs = [a.after(a.after(head).store(a.const_like(0))) for a in accs]
+    ks = UOp.range(KS, 11)
+    row = rt * TR + wave * 16 + col  # this lane's row of the A fragments
+    q = [iq[bb, row, head, ks * 16 + e].load() for e in range(16)]
+    q_hi = [x.cast(dtypes.half) for x in q]
+    q_lo = [(x - h.cast(dtypes.float32)).cast(dtypes.half) for x, h in zip(q, q_hi, strict=True)]
+    a_hi, a_lo = UOp.stack(*q_hi), UOp.stack(*q_lo)
+    values = [a.after(ks) for a in accs]
+    for j in range(TBw):
+        b_hi = UOp.stack(*(k_hi[j * 16 + col, ks * 16 + e].load() for e in range(16)))
+        b_lo = UOp.stack(*(k_lo[j * 16 + col, ks * 16 + e].load() for e in range(16)))
+        v = UOp.wmma(a_hi, b_hi, values[j], WMMA_ARG[0], 32)
+        v = UOp.wmma(a_hi, b_lo, v, WMMA_ARG[0], 32)
+        values[j] = UOp.wmma(a_lo, b_hi, v, WMMA_ARG[0], 32)
+    step = UOp.group(*(accs[j].store(values[j]) for j in range(TBw))).end(ks)
+    done = [a.after(step) for a in accs]
+    relu_add = UOp.group(
+        *(
+            totals[j][v].store(totals[j].after(head)[v].load() + done[j][v].load().maximum(0))
+            for j in range(TBw)
+            for v in range(8)
+        )
+    ).end(head)
+    finals = [t.after(relu_add) for t in totals]
+    # lane l holds rows 2v + l // 16 of block column l % 16 of each 16 x 16 tile
+    out_stores = []
+    for j in range(TBw):
+        block = first_block + j * 16 + col
+        inside = block < n_last
+        for v in range(8):
+            r = rt * TR + wave * 16 + 2 * v + lane_group
+            out_stores.append(out[bb, r, block.valid(inside)].store(finals[j][v].load() * D**-0.5))
+    sink = UOp.group(*out_stores).end(wave, lane).end(bb, rt, bt)
+    return sink.sink(arg=KernelInfo(name="qsa_scores_mma", opts_to_apply=()))
+
+
+def _scores_serve_mma(iq: Tensor) -> bool:
+    """Prefill calls the matrix-core scores take: whole SCORE_TILE tiles of rows, 128-dimensional keys, gfx11."""
+    R, D = int(iq.shape[1]), int(iq.shape[3])
+    dev = iq.device
+    if not SCORES_MMA or R % SCORE_TILE or D != 128 or not isinstance(dev, str):
+        return False
+    return amd_custom_kernels_supported(dev) and not _is_rdna4(dev) and not _is_cdna(dev)
 
 
 @functools.cache
@@ -770,7 +860,8 @@ def select(iq: Tensor, blk: Tensor, q_first: Any, rows: Any, kpool: int, topb: i
     float32 at positions q_first .. q_first + rows - 1: selected blocks ascending, then the tail block."""
     B, R = iq.shape[:2]
     scores = Tensor.empty(B, R, blk.shape[2], dtype=dtypes.float32, device=iq.device)
-    fxn = functools.partial(_scores, q_first=q_first, rows=rows, kpool=kpool, topb=topb)
+    kernel = _scores_mma if _scores_serve_mma(iq) else _scores
+    fxn = functools.partial(kernel, q_first=q_first, rows=rows, kpool=kpool, topb=topb)
     scores = Tensor.custom_kernel(scores, _bound(iq, q_first, rows), blk, fxn=fxn)[0]
     sel = Tensor.empty(B, R, topb + 1, dtype=dtypes.int32, device=iq.device)
     fxn = functools.partial(_select, q_first=q_first, rows=rows, kpool=kpool, topb=topb)

@@ -115,7 +115,8 @@ def main() -> int:
         iq, q = Tensor(iq_np).realize(), Tensor(q_np).realize()
         pos, n_rows = v_pos.bind(q_first), (v_rows.bind(rows) if symbolic else rows)
         scores = Tensor.empty(1, pad, N // KPOOL, dtype=dtypes.float32)
-        fxn = qsa.functools.partial(qsa._scores, q_first=pos, rows=n_rows, kpool=KPOOL, topb=TOPB)
+        kernel = qsa._scores_mma if qsa._scores_serve_mma(iq) else qsa._scores  # as `qsa.select` chooses
+        fxn = qsa.functools.partial(kernel, q_first=pos, rows=n_rows, kpool=KPOOL, topb=TOPB)
         scores = Tensor.custom_kernel(scores, qsa._bound(iq, pos, n_rows), blk, fxn=fxn)[0]
         sel = Tensor.empty(1, pad, TOPB + 1, dtype=dtypes.int32)
         fxn = qsa.functools.partial(qsa._select, q_first=pos, rows=n_rows, kpool=KPOOL, topb=TOPB)
@@ -142,7 +143,8 @@ def main() -> int:
             worst_a = np.maximum(worst_a, np.abs(out_np[:, r] - want).max() / np.abs(want).max())
         ok &= worst_s < 1e-5 and worst_a < 5e-3 and not np.isnan(out_np[:, :rows]).any()  # max() drops NaN
         form = f"{rows} row(s){' (symbolic)' if symbolic else ''} from {q_first}"
-        print(f"{form}: {sparse_rows} sparse; scores {worst_s:.1e}, attention {worst_a:.1e}: {'ok' if ok else 'FAIL'}")
+        how = "matrix-core scores" if kernel is qsa._scores_mma else "scores"
+        print(f"{form}: {sparse_rows} sparse; {how} {worst_s:.1e}, attention {worst_a:.1e}: {'ok' if ok else 'FAIL'}")
         return ok
 
     def run_lists(q_first: int, rows: int) -> bool:
