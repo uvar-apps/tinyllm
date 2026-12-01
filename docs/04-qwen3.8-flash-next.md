@@ -1341,13 +1341,95 @@ What is left of the glue is about 5.6 ms of the verify in some 2,500 kernels of 
 
 **The prompt's tokens.** The chat endpoint renders and encodes the whole conversation before every request. pi's prompts of 17,000 to 30,000 tokens took 25 to 44 ms to encode at full CPU clock, about three times that with the CPU clocked down under the GPU's load; `GGUFTokenizer.encode` now keeps the pieces between special tokens (every message is one), the same tokens in 1.2 ms.
 
-**Where a request's time goes, against Gufo 0.38.1** (pi replay, seed 1000; seed 2000's Gufo run found its prompts cached from the first and is left out): per request, the median first-token time is 0.93 s against 0.63 and the decode rate 55.6 against 60.4 tok/s; the request (first token and decode) takes 4.53 s against 4.22, 7% longer. Of the first token's 0.3 s, about 0.2 s is a fixed cost a request (fitted over the 30: 0.49 s + 0.64 ms a new token against 0.29 s + 0.60 ms) and the rest is about 100 more tokens to prefill: tinyllm resumes from its checkpoints on the 256-token grid, Gufo from 5 or 6 tokens before the previous prompt's end. A checkpoint off the grid would break the rule that a resumed request makes a fresh one's prefill calls (so its outputs do not depend on what was cached), and the row a prefill call keeps its state at is fixed in its program: not changed.
+**Where a request's time goes, against Gufo 0.38.1** (pi replay, seed 1000; seed 2000's Gufo run found its prompts cached from the first and is left out): per request, the median first-token time is 0.93 s against 0.63 and the decode rate 55.6 against 60.4 tok/s; the request (first token and decode) takes 4.53 s against 4.22, 7% longer. Where the first token's 0.3 s goes is in "The first token against Gufo" below. (A first fit, on new tokens alone, put 0.2 s of it in a fixed cost per request: the rows a padded call adds hid in that constant. Fitted like for like, the fixed part is about 70 ms.) Part of the gap is the 256-token checkpoint grid: tinyllm resumes about 100 tokens earlier than Gufo, which resumes 5 or 6 tokens before the previous prompt's end. A checkpoint off the grid would break the rule that a resumed request makes a fresh one's prefill calls (so its outputs do not depend on what was cached). The user chose on 2026-12-01 to keep the grid.
 
 Against b4 (the code before linear_rows, q8r and the encode cache) on the same tokens (59 of 60 requests the same; seed 2000's long write left the other run after some thousands of tokens and ran to its limit): the decode rate +1.4% and +0.9% per request (median), the first token 27 and 48 ms sooner, a request 1.5% and 1.2% shorter.
 
 On the user's pi replay (seeds 1000 and 2000) the three changes give a per-request median of 55.6 and 51.3 tok/s against 53.5 and 51.3 before, and 51.9 and 49.6 token-weighted against 54.4 and 54.6. The token-weighted rate follows request 2, the 6,000 to 8,000-token file write that holds about 40% of a run's tokens, and that request's speed varies between runs on its own: seed 1000 replayed on the same code gave the same tokens at 55.5 token-weighted, request 2 15% faster than the first time (unexplained; the other requests within 4%).
 
-The share of drafts accepted fell: per request (median) 65.6 -> 63.1% and 64.2 -> 57.6%, overall 65.3 -> 61.5% and 65.7 -> 54.6%, most of it in request 2 (59% and 45% against 66% and 70%; without it 63.2% and 62.0% against 64.9% and 63.3%). A run is deterministic: the same code repeats every request token for token, and saved programs reproduce freshly built ones exactly. Any change in rounding, though, resamples every reply, and request 2 alone, on the code before the changes, accepts between 47% and 70% depending on the seed; on four more seeds 63.3, 47.1, 60.2 and 60.9% before the changes against 64.9, 45.4, 57.0 and 59.5% after. Each of these is within the noise, but they point the same way (over both seeds' 60 requests, paired, -2.9 points, 90% interval -5.3 to -0.6): a loss of 1 to 3 points is not ruled out. It is not the fp16 copies: the code before plus `keep_f16` alone repeats the earlier run's first 10 requests token for token (request 2's 1,445 cycles included), 4.4% faster per request (median, every request 2.6 to 8.7%). The keep-awake reads cannot change a token. What changes the replies is the rounding of the few-row residual mix and of the one-launch scan, a path not bit for bit with decoding before either. Measured without resampling (`pi_replay.py --temperature 0 --texts`, a trace line per cycle, both versions from saved programs): greedy replies part early, 10 to 40 tokens into most requests, because a verify row's logits already differ from one-token decoding's by up to about 1.5 (KL 1e-4 to 1e-3), which flips near-ties. On the 1,059 tokens both versions decoded, the drafts were accepted alike (60.7% of 1,143 before, 61.9% of 1,125 after), and of the cycles that started at the same token and accepted differently (a draft that flipped), 4 favoured the code before and 6 the code after. Whole runs: 66.2% against 66.7% without request 2, per-request medians 65.0% and 65.6%; request 2 again lower (60.7% against 49.5%), its greedy reply after the changes a coherent one that argued the algorithm's correctness in prose for thousands of tokens before the code (to the length limit). `verify_rows_check` now reports what sampling sees: on the same prompt, the verify rows of 5, 8 and 16 rows against one-token steps have KL 1.3e-4, 4.1e-4 and 7.5e-4 (mean) before the changes and 3.6e-5, 6.0e-4 and 8.4e-4 after, the top token's probability at most 0.007, 0.015 and 0.023 apart before and 0.003, 0.025 and 0.021 after, every top token the same. Neither the drafts nor the rows sampled from changed beyond rounding. Request 2 stays lower after the changes in 6 of 7 runs (61.2% against 54.3% on average, t = -1.7): its acceptance follows how much of the reply is prose, and no cause in the computation was found.
+The share of drafts accepted fell: per request (median) 65.6 -> 63.1% and 64.2 -> 57.6%, overall 65.3 -> 61.5% and 65.7 -> 54.6%, most of it in request 2 (59% and 45% against 66% and 70%; without it 63.2% and 62.0% against 64.9% and 63.3%). A run is almost always deterministic: the same code repeats every request token for token, and saved programs reproduce freshly built ones exactly (but a long reply can part late, see "The first token against Gufo"). Any change in rounding, though, resamples every reply, and request 2 alone, on the code before the changes, accepts between 47% and 70% depending on the seed; on four more seeds 63.3, 47.1, 60.2 and 60.9% before the changes against 64.9, 45.4, 57.0 and 59.5% after. Each of these is within the noise, but they point the same way (over both seeds' 60 requests, paired, -2.9 points, 90% interval -5.3 to -0.6): a loss of 1 to 3 points is not ruled out. It is not the fp16 copies: the code before plus `keep_f16` alone repeats the earlier run's first 10 requests token for token (request 2's 1,445 cycles included), 4.4% faster per request (median, every request 2.6 to 8.7%). The keep-awake reads cannot change a token. What changes the replies is the rounding of the few-row residual mix and of the one-launch scan, a path not bit for bit with decoding before either. Measured without resampling (`pi_replay.py --temperature 0 --texts`, a trace line per cycle, both versions from saved programs): greedy replies part early, 10 to 40 tokens into most requests, because a verify row's logits already differ from one-token decoding's by up to about 1.5 (KL 1e-4 to 1e-3), which flips near-ties. On the 1,059 tokens both versions decoded, the drafts were accepted alike (60.7% of 1,143 before, 61.9% of 1,125 after), and of the cycles that started at the same token and accepted differently (a draft that flipped), 4 favoured the code before and 6 the code after. Whole runs: 66.2% against 66.7% without request 2, per-request medians 65.0% and 65.6%; request 2 again lower (60.7% against 49.5%), its greedy reply after the changes a coherent one that argued the algorithm's correctness in prose for thousands of tokens before the code (to the length limit). `verify_rows_check` now reports what sampling sees: on the same prompt, the verify rows of 5, 8 and 16 rows against one-token steps have KL 1.3e-4, 4.1e-4 and 7.5e-4 (mean) before the changes and 3.6e-5, 6.0e-4 and 8.4e-4 after, the top token's probability at most 0.007, 0.015 and 0.023 apart before and 0.003, 0.025 and 0.021 after, every top token the same. Neither the drafts nor the rows sampled from changed beyond rounding. Request 2 stays lower after the changes in 6 of 7 runs (61.2% against 54.3% on average, t = -1.7): its acceptance follows how much of the reply is prose, and no cause in the computation was found.
+
+### The first token against Gufo (2026-12-01)
+
+**The fits.** Over the pi replay's requests after the first (seed 1000; seed 2000 gives the same within 10 ms):
+
+| | Fixed | A row of the call | A new token | Per 1,000 positions | Error (rms) |
+|---|---|---|---|---|---|
+| tinyllm | 0.29 s | 0.56 ms (padding included) | 0.19 ms more | 3.3 ms | 14 ms |
+| Gufo 0.38.1 | 0.22 s | | 0.60 ms | 3.7 ms | 27 ms |
+
+- **A typical request:** 640 new tokens from the grid, run as one call padded to 768 rows at 23,000 positions. It waits 0.92 s for its first token; Gufo waits 0.62 s for its 517 new tokens.
+- **Where the 0.3 s goes:**
+  - about 70 ms of fixed cost;
+  - about 80 ms for the padding rows;
+  - about 70 ms for the roughly 120 tokens the 256-token grid runs again (kept on purpose);
+  - the rest is the cost of a row: about 0.75 ms a real row against Gufo's 0.60.
+- **The padding rows cost three quarters of a real row.** The dense, attention-free and mixer kernels compute every row of a call. The dense kernels can skip padding only in whole blocks of 256 rows (`wmma.valid_rows`), and a padded call's last block always holds real rows, so turning that on would skip nothing.
+
+**A 768-row call on the GPU clock** (position 24,576, the server's programs; GPU busy time in ms):
+
+| | 513 real rows | 768 real rows | 512-row call, 512 real |
+|---|---|---|---|
+| Experts | 321 | 365 | 298 |
+| Dense layers | 200 | 208 | 144 |
+| Sparse attention | 110 | 132 | 94 |
+| DeltaNet | 58 | 59 | 40 |
+| Generic reductions (`r_`) | 40 | 40 | 20 |
+| Mixer norms (`hc_*`) | 39 | 39 | 21 |
+| Generic elementwise (`E_`) | 25 | 26 | 17 |
+
+- **Experts** have a floor of about 230 ms: every expert is read once, whatever the row count.
+- **512 to 768 rows** costs more than 1.5 times as much in the split-K dense kernels, their sums and the mixer norms. The causes:
+  - **Wave quantization:** the 2,560-output layers launch 120 workgroups at 768 rows, two rounds where 512 rows take one.
+  - **Cache spill:** the 31 MB copies of the residual streams no longer fit the 32 MB last-level cache.
+  - Re-choosing the splits per call size would give back about 12 ms of a 768-row call. Not done.
+- **Sparse attention is the largest gap per row:** 0.17 ms a row here against about 0.05 for Gufo at 16,000 positions, from its published numbers. The grouped kernel (`qsa_attention_group`) is 89 ms of it, the scoring 27 and the selection 13. Alone, on lists that overlap like the model's (`attn_bench`), the kernel takes 5.1 ms a layer:
+  - with the key and value gathers replaced by constants it is no faster, and with every load in its loop removed, 4.6 ms;
+  - with half the local memory, so twice as many workgroups fit a WGP, 5.2 ms;
+  - two independent Q·K chains: 5.7 ms;
+  - FlashAttention-2's accumulation (probabilities against the running maximum, P·V straight into the output registers): 4.8 ms, but it changes the outputs, and about 4 ms a call did not justify new golden records. Not kept.
+  - So the kernel is bound by the work inside a tile: matrix operations, the online softmax's reductions, local-memory exchanges and four barriers. It reaches about a third of what the matrix units could do. A redesign is the next step there.
+  - A scoring kernel that loads a block's key once for 8 rows was slower and changed 1–3% of the scores by one ulp (the compiler fuses the multiply-adds differently). Not kept.
+
+**Host time of a request, in the server** (timers wrapped around the request path, the 30 requests; a 768-row request at 24,000 positions):
+
+| Phase | ms |
+|---|---|
+| Queueing the call (`_submit`) | 20–27 |
+| `begin`: checkpoint matching and the plan; loading the state | 11–15, growing with the prompt; the load is 6–7 of it |
+| N-gram rows | 4–7 (21 when cold) |
+| Template render and encoding, before the request reaches the engine | 6–10 |
+| Saving the checkpoint, the sampler, the first sample | about 4 |
+
+**Queueing a call was tinygrad realizing its tokens.** A call's tokens, and the tokens after them for the MTP block, were slices of a new tensor over the whole context, made contiguous before the program ran. tinygrad scheduled and copied them, and its realize visits every live tensor in the process (about 17,600). The GPU waited the whole time.
+
+**What was built** (`UpstreamSession._call_inputs`, b5a8c84):
+- Calls of a fixed length take their tokens in mapped int32 buffers, which the host writes in place and which go into the program as they are.
+- Each call of a prefill has its own buffers, since the calls are queued before any is awaited, and `prefill` awaits its last call.
+- Calls of a symbolic length (256 tokens or fewer) keep the old path.
+- **Speed:** queueing a call takes 0.7–0.9 ms instead of 17–19.
+- **A side effect on long prompts:** the last call no longer waits for the earlier calls to finish before it is queued (1.5 s of host waiting in the A/B).
+- **Checks:**
+  - the logits are the same bit for bit (two 2,048-token calls, a padded 768-row call and a 100-token call);
+  - the checkpoint check (a resumed request equals a fresh one, max difference 0);
+  - the saved-programs test;
+  - the 12 AMD golden records.
+- **In the server** (pi replay, seed 1000, against HEAD before it on the same tokens; 29 of 30 requests the same):
+  - the first token 21 ms sooner per request (median and mean), though the new run read its n-gram rows from the drive;
+  - with the n-gram rows' time taken out, 29 ms sooner;
+  - `_submit` takes 0.4–1.2 ms a request where it took 20–27; the decode rate is unchanged (55.9 against 55.6 tok/s per request, median).
+
+**The n-gram rows come from the drive.**
+- With the server up, 105 GB of the 123 is in use and the page cache holds 5–7 GB. So most of the 28.8 GB table is not cached.
+- A request's rows cost 10–48 ms in a replay of requests the server had not just seen (I/O stalls 3–26 ms, no memory stalls). They cost 4–7 ms when the same requests had just been replayed.
+- Read alone, 32,768 cold rows take 193 ms with the 64-thread gather (`ngram_cold`), about what starting all the reads at once with WILLNEED gives. The reader is not slow; the rows are many.
+- Open: once, right after a rebuild of the programs, request 3's rows (7,897 tokens) took 36 s, and its first token came after 37 s instead of 6.5. Not seen again; not explained.
+
+**Replays are not always deterministic** (correcting "A run is deterministic" in "Less glue in a pass" above):
+- Two fresh server starts on the same code repeated requests 0 to 3 until position 9,945 of request 2's reply. There, after a cycle that accepted no draft, the draft program's third draft came out with a different probability (0.6728 against 0.6497), and the replies parted.
+- An earlier instance has the same signature: b4 against the code after it, seed 2000, request 2, parted after thousands of tokens. A change of rounding parts replies within tens of tokens, so that was not `linear_rows`.
+- Of about 45 replays on file, such a late divergence shows in 3, always in a long reply. Per-request medians hardly move; a token-weighted total, which request 2 dominates, can.
+- The n-gram rows a cycle writes while the GPU drafts are not read by the draft program, by design. The cause is not found.
 
 ## 16. Start-up: programs kept between starts (2026-11-27)
 
