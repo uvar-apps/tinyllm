@@ -17,8 +17,10 @@ rebuild the fp32 normalised streams from the streams and 1 / rms, as tinygrad co
 
 The residual update. Where one gated residual follows another in a block, the second one's norm kernel forms the
 streams itself in those calls (`FUSE_UPDATE`: streams + output * gates, written out and normalised), and the
-streams are read once for both (1,640 -> 1,622 ms). The update at a block's end stays tinygrad's: the block returns
-the streams. What a pending update is made of is remembered only while the tensor that stands for it is alive
+streams are read once for both (1,640 -> 1,622 ms). The update at a block's end goes to the next block's first norm
+kernel too (`FUSE_BLOCKS`, `_block_call`): the block's function returns the output and the gates, its streams stay
+in a buffer the caller gave it, and the next block passes the three in (the stream kernels of a 2,048-row call
+272 -> 258 ms). What a pending update is made of is remembered only while the tensor that stands for it is alive
 (`_remember`): tinygrad writes out every tensor that is still referenced when it schedules a block, and parts kept
 longer cost the pass they were meant to save.
 
@@ -40,6 +42,7 @@ from typing import Any
 
 from tinygrad import Tensor, UOp, dtypes
 from tinygrad.dtype import AddrSpace
+from tinygrad.function import function
 from tinygrad.llm import model as llm_model
 from tinygrad.llm.kernels.amd import WARP_SIZE, _is_cdna, _is_rdna4, _unbind, amd_custom_kernels_supported, warp_reduce
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops
@@ -53,11 +56,15 @@ MIX = True  # the mix in the up projection's stores (`gemm.mix_linear`)
 MIX_TILES = True  # that mix reads the norm kernel's fp16 streams by tile, not the fp32 streams again
 FUSE_UPDATE = True  # a sublayer's residual update in the next sublayer's norm kernel, where one follows the other
 SMALL = True  # calls of fewer than MIN_TOKENS rows: the norm, the gates and the update in one kernel (`_few_rows`)
+FUSE_BLOCKS = True  # a block's last residual update in the next block's first norm kernel (`_block_call`, prefill)
 _enabled = False
 # What each pending residual update is made of, (streams, output, gates), by the id of the tensor a gated residual
 # returned for it. An entry lives as long as that tensor: a tensor alive when tinygrad schedules a block is
 # written out there, so parts kept past the tensor would cost the pass over their bytes that fusing saves
 _updates: dict[int, tuple[Tensor, Tensor, Tensor]] = {}
+# The buffer a gated residual's norm kernel writes its updated streams into, by the id of the gated residual, when
+# the caller provides it (`_block_call`): a value a block's function returns is copied into storage of the call's own
+_stream_targets: dict[int, Tensor] = {}
 
 
 @functools.cache
@@ -154,12 +161,14 @@ def norm_inject(
     blocked: bool = False,
     before: tuple[Tensor, Tensor] | None = None,
     half: bool = True,
+    target: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """(xn (B, T, count * dim) fp16, gates (B, T, count) and the streams' 1 / rms (B, T, count), float32, and the
     streams) for the streams xs (B, T, count, dim). With `blocked` (one sequence, a fixed number of rows), xn is
     laid out by tile for the down projection (`gemm.blocked_shape`). With `before`, the output (B, T, dim) and the
     gates (B, T, count) of the sublayer before, xs are the streams it started from: the kernel adds its update, and
-    the streams returned are the updated ones (a fixed number of rows). Without `half`, xn is float32."""
+    the streams returned are the updated ones (a fixed number of rows), written into `target` (B * T, count * dim)
+    when given. Without `half`, xn is float32."""
     from tinyllm.tg.kernels import gemm
 
     B, T, count, dim = xs.shape
@@ -196,7 +205,7 @@ def norm_inject(
     else:
         assert not isinstance(T, UOp), "the update in the norm kernel takes a fixed number of rows"
         out, out_gates = before
-        new = Tensor.empty(B * R, count * dim, dtype=dtypes.float32, device=xs.device)
+        new = Tensor.empty(B * R, count * dim, dtype=dtypes.float32, device=xs.device) if target is None else target
         sources = (out.float().contiguous().reshape(B * R, dim), out_gates.float().contiguous().reshape(B * R, count))
         xn, gates, invs, new = Tensor.custom_kernel(xn, gates, invs, new, flat, weight, inject, *sources, fxn=fxn)[:4]
         streams = new.reshape(B, R, count, dim)
@@ -298,10 +307,90 @@ def _few_rows(block: Any, xs: Tensor, sublayer: Any) -> tuple[Tensor, Tensor | N
     return result, aux
 
 
+def _serves_block(block: Any, x: Tensor) -> bool:
+    """A block with gated residuals over one sequence of a fixed number of prefill rows (at least MIN_TOKENS)."""
+    hc = block.config.hc
+    if not (FUSE_BLOCKS and FUSE_UPDATE and _enabled and ACTIVE) or hc is None or not hc.low_rank:
+        return False
+    if len(x.shape) != 4 or int(x.max_shape[0]) != 1:
+        return False
+    rows = x.shape[1]
+    return isinstance(rows, int) and rows >= MIN_TOKENS
+
+
+def _block_call(block: Any, x: Tensor, start_pos: Any, idx_mask: Tensor | None, tokens: Tensor | None) -> Any:
+    """`FFNBlock.__call__` (tinygrad.llm.model, pinned commit) for a block with gated residuals in prefill. When the
+    feed-forward's norm kernel forms the streams (FUSE_UPDATE), the block's function returns the parts of its last
+    residual update, the feed-forward's output and its gates, instead of their sum with the streams; the streams
+    are written by that norm kernel into a buffer the caller provides (a value the function returned would be
+    copied into the call's own storage, 1.1 ms a block). The block returns the sum, unrealized, with its parts
+    remembered (`_remember`). A block that receives such a sum passes the parts into its function, and its first
+    norm kernel forms the streams: the sum is not written out by a pass of its own between two blocks. Other readers
+    of a block's result (the head's mix, the MTP block, the block that adds the n-gram embedding first) compute the
+    sum as before."""
+    parts = None if hasattr(block, "ple") else _updates.pop(id(x), None)
+    block._init_state(x)
+    if hasattr(block, "ple"):
+        block.ple._init_state(x)
+    meta: dict[str, bool] = {}
+    B, T, count, dim = x.shape
+    # the streams after the attention's update, written by the feed-forward's norm kernel into storage of the caller's
+    target = Tensor.empty(B * T, count * dim, dtype=dtypes.float32, device=x.device)
+    _stream_targets[id(block.hc_ffn)] = target
+
+    @function(precompile=True, allow_implicit=True)  # type: ignore[untyped-decorator]
+    def _run(x: Any, start_pos: Any, idx_mask: Any, tokens: Any, parts: Any) -> Any:
+        if parts is not None:
+            x = parts[0] + parts[1].unsqueeze(2) * parts[2].unsqueeze(-1)
+            _remember(x, parts)
+        if hasattr(block, "ple"):
+            x = x + block.ple(x, start_pos)
+
+        def attend(h: Tensor) -> tuple[Tensor, Tensor | None]:
+            h = block.attn_norm(h)
+            mask = block._indexer_mask(h, start_pos, idx_mask)
+            return block._attention(h, start_pos, mask), mask
+
+        x, idx_mask = block.hc_attn(x, attend)
+        result, _ = block.hc_ffn(x, lambda h: (block._feed_forward(block.ffn_norm(h), tokens), None))
+        found = _updates.pop(id(result), None)
+        written = _stream_targets.pop(id(block.hc_ffn), None) is not target  # registered above: popped, it was taken
+        meta["parts"], meta["mask"] = found is not None and written, idx_mask is not None
+        # the streams stay in `target`; the output and the gates are written into the call's outputs
+        outs = (found[1].contiguous(), found[2].contiguous()) if found and written else (result.contiguous(),)
+        return outs + ((idx_mask,) if idx_mask is not None else ())
+
+    ret = _run(None if parts is not None else x, start_pos, idx_mask, tokens, parts)
+    _stream_targets.pop(id(block.hc_ffn), None)
+    outs = ret if isinstance(ret, tuple) else (ret,)
+    mask = outs[-1] if meta["mask"] else None
+    if not meta["parts"]:
+        return outs[0], mask
+    out, gates = outs[:2]
+    xs = Tensor(target.uop.after(out.uop)).reshape(B, T, count, dim)  # read after the call that wrote it
+    result = xs + out.unsqueeze(2) * gates.unsqueeze(-1)
+    _remember(result, (xs, out, gates))
+    return result, mask
+
+
 def install() -> None:
-    """Route GatedResidual calls in prefill through `norm_inject` (once per process)."""
+    """Route GatedResidual calls in prefill through `norm_inject`, and blocks with them through `_block_call`
+    (once per process)."""
     global _enabled
     _enabled = True
+    block_cls = llm_model.FFNBlock
+    if not getattr(block_cls.__call__, "_tinyllm_hc", False):
+        block_original = block_cls.__call__
+
+        def block_call(
+            self: Any, x: Tensor, start_pos: Any, idx_mask: Tensor | None = None, tokens: Tensor | None = None
+        ) -> Any:
+            if _serves_block(self, x):
+                return _block_call(self, x, start_pos, idx_mask, tokens)
+            return block_original(self, x, start_pos, idx_mask, tokens)
+
+        block_call._tinyllm_hc = True  # type: ignore[attr-defined]
+        block_cls.__call__ = block_call
     cls = llm_model.GatedResidual
     if getattr(cls.__call__, "_tinyllm_hc", False):
         return
@@ -322,11 +411,13 @@ def install() -> None:
         fuse = FUSE_UPDATE and ggml_type is not None
         parts = _updates.pop(id(xs), None) if fuse else None
         before = None
+        target = None
         if parts is not None:  # xs is the sum the gated residual before returned: this norm kernel computes it
             xs, before = parts[0], parts[1:]
+            target = _stream_targets.pop(id(self), None)
         else:
             xs = xs.contiguous()  # the streams once in memory: the norm and the residual update read them
-        xn, gates, invs, xs = norm_inject(self, xs, ggml_type is not None, before)
+        xn, gates, invs, xs = norm_inject(self, xs, ggml_type is not None, before, target=target)
         if ggml_type is None:
             low = self.down(xn)
         else:
