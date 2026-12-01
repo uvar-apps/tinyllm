@@ -79,6 +79,7 @@ from tinygrad.renderer import Estimates
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops
 
 from tinyllm.tg.kernels import gemm
+from tinyllm.tg.kernels.lanes import xor_reduce
 
 THREADS = 256  # threads of a scoring or selection workgroup
 SLOTS = WMMA_M  # a row's query heads of one KV head, padded to a matrix tile
@@ -598,7 +599,7 @@ def _attend_group(
     S_reg = S_reg.after(S_reg[rm, 0].store(masked).end(rm))
     # the row maxima over this wave's keys, then over the pair's, exchanged through local memory
     m_part, ri_w = _reg((TM,), -math.inf, tile), UOp.range(TM, 270)
-    m_part = m_part.after(m_part[ri_w].store(warp_reduce(S_reg[ri_w, 0], Ops.MAX)).end(ri_w))
+    m_part = m_part.after(m_part[ri_w].store(xor_reduce(S_reg[ri_w, 0], op=Ops.MAX)).end(ri_w))
     M_lds = UOp.alloc((WAVES_D, QM), dtypes.float, addrspace=AddrSpace.LOCAL)
     rw = UOp.range(TM, 272)
     M_tile = M_lds.after(M_lds[wave_n, query_index(rw)].store(m_part[rw]).end(rw))
@@ -616,7 +617,7 @@ def _attend_group(
     m_ref = m_ref.after(m_ref[rq].store(m_ij[rq].maximum(m_new[rq] - TILE_REF)).end(rq))
     S_reg = S_reg.after(S_reg.store(((S_reg - m_ref.reshape(TM, 1)) * LOG2E).exp2()))
     p_part, ri_ws = _reg((TM,), 0, tile), UOp.range(TM, 295)
-    p_part = p_part.after(p_part[ri_ws].store(warp_reduce(S_reg[ri_ws, 0])).end(ri_ws))
+    p_part = p_part.after(p_part[ri_ws].store(xor_reduce(S_reg[ri_ws, 0])).end(ri_ws))
     # one probability tile for the pair: this wave writes its keys' columns, and its rows' partial sums
     P_lds = UOp.alloc((QM, BLOCK_N), dtypes.half, addrspace=AddrSpace.LOCAL)
     L_lds = UOp.alloc((WAVES_D, QM), dtypes.float, addrspace=AddrSpace.LOCAL)
