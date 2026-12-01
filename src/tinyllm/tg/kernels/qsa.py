@@ -89,6 +89,7 @@ SPLITS_LARGE, LARGE_ROWS = 1, 512  # from this many rows one workgroup takes all
 GROUPED = True  # prefill rows in groups sharing their keys (`_union`, `_attend_group`); off: one row a workgroup
 GROUP, WAVES_D = 4, 2  # rows of a group; waves sharing out the output dimensions of the group attention
 GROUP_MIN_ROWS = 64  # fewer rows (decode, the speculative verify) keep the one-row kernel
+TILE_REF = 40.0  # most a grouped tile's reference (its maximum) is held below the running maximum
 GRID = {"head": 0, "split": 1, "row": 2}  # range ids of the attention kernel's grid axes
 NO_SCORE = 0x7F800001  # the bits after +inf: no score is at least this
 WAYS = 16  # intervals each pass of the threshold search splits its interval into
@@ -375,8 +376,16 @@ def _attend_group(
     """Attention of a group of GROUP rows over the union of their lists (`_union`), one workgroup per (KV head,
     group): each union tile of BLOCK_N keys is gathered once for the group's GROUP x (query heads of the KV head)
     queries, packed into matrix tiles. A key counts for a query when the query's row listed its block and it is not
-    past the query. Waves split the queries (one matrix tile each) and the output dimensions; the result is
-    normalised here (one workgroup sees all of a group's keys)."""
+    past the query.
+
+    A pair of waves takes a matrix tile of queries. Each wave holds its queries over half the dims in registers for
+    the whole sweep and scores both 16-key halves of a key tile with them (two independent chains); the pair adds
+    the halves through local memory, each wave keeping its own 16 keys, and splits the output dims for P.V, which
+    accumulates straight into the output registers. A tile's probabilities are taken against its own maximum:
+    against the running one, their fp16 rounding made the output 40% less accurate. The output registers and the
+    sum are kept against the last tile's maximum (`m_a`), and TILE_REF bounds how far a tile's reference falls below
+    the running maximum, so they cannot overflow. The result is normalised here (one workgroup sees all of a group's
+    keys)."""
     q_first, rows = _unbind(q_first), _unbind(rows)
     BKV, RQ, D = q.shape  # (batch * KV heads, rows * heads per KV head, head size) half
     _, B, H_KV, N, cache_dim = cache.shape
@@ -390,9 +399,8 @@ def _attend_group(
     TM, TN = WMMA_M // LANES_PER_WAVE_M, BLOCK_N // LANES_PER_WAVE_N
     TD, SCALE = D // (WAVES_D * LANES_PER_WAVE_N), 1 / math.sqrt(D)
     entries, maxu = BLOCK_N // kpool, int(ulist.shape[2])
-    Q_ELEMS, CHUNKS = QM * D // threads, BLOCK_N * D // 8  # Q values per thread; 8-value chunks of a K or V tile
-    assert TN == WAVES_D, "each wave of a pair scores one 16-key matrix tile of a key tile"
-    assert QM * D % threads == 0 and D % Q_ELEMS == 0
+    KS, CHUNKS = D // (WAVES_D * WMMA_K), BLOCK_N * D // 8  # k-steps of a wave's share of the dims; 8-value chunks
+    assert TN == WAVES_D == 2, "a wave pair: each wave scores both 16-key matrix tiles over half the dims"
     block_bh, grp = UOp.range(BKV, 0, AxisType.GLOBAL), UOp.range(R // GROUP, 1, AxisType.GLOBAL)
     wave_m, wave_n = UOp.range(WM, 2, AxisType.LOCAL), UOp.range(WAVES_D, 3, AxisType.LOCAL)
     lane = UOp.range(WARP_SIZE, -1, AxisType.WARP)
@@ -401,14 +409,16 @@ def _attend_group(
     b, kv_head = block_bh // H_KV, block_bh % H_KV
     n_u = ulen[b, grp, 0].load().cast(dtypes.weakint).maximum(0).minimum(maxu)
     last_pos = q_first + (grp * GROUP + GROUP - 1).minimum(rows - 1)  # keys past it are not written yet
-    Q_lds = UOp.alloc((QM, D + LDS_PAD), dtypes.half, addrspace=AddrSpace.LOCAL)[:, :D]
-    q_rows = q.reshape(BKV, R // GROUP, QM * D)[block_bh, grp].reshape(threads, Q_ELEMS)
-    qv = Q_lds.after(Q_lds.reshape(threads, Q_ELEMS)[tid].store(q_rows[tid]))
+    # the wave's 16 queries over its half of the dims, held for the whole sweep: lane_n's query, k-step by k-step
+    q_src = q.reshape(BKV, R // GROUP, WM, WMMA_M, WAVES_D, KS, WMMA_K)[block_bh, grp, wave_m, lane_n, wave_n]
+    q_reg = UOp.alloc((KS, WMMA_K), dtypes.half, addrspace=AddrSpace.REG)
+    q_reg = q_reg.after(q_reg.store(q_src))
     # one buffer for the K tile (keys x dims), then the V tile (dims x keys): QK is done before V is copied
     KV = UOp.alloc((max(BLOCK_N * (D + LDS_PAD), D * (BLOCK_N + LDS_PAD)),), dtypes.half, addrspace=AddrSpace.LOCAL)
     K_lds = KV[: BLOCK_N * (D + LDS_PAD)].reshape(BLOCK_N, D + LDS_PAD)[:, :D]
     V_lds = KV[: D * (BLOCK_N + LDS_PAD)].reshape(D, BLOCK_N + LDS_PAD)[:, :BLOCK_N]
     acc, m_i, l_i = _reg((TM, TD), 0), _reg((TM,), -math.inf), _reg((TM,), 0)
+    m_a = _reg((TM,), -math.inf)  # the maximum acc and l_i are kept against (the last tile's reference)
     tile = UOp.range((n_u + entries - 1) // entries, 100)
 
     def entry_of(kidx: UOp) -> tuple[UOp, UOp, UOp]:
@@ -419,7 +429,9 @@ def _attend_group(
         pos = ulist[b, grp, safe].load().cast(dtypes.weakint) * kpool + kidx % kpool
         return listed, safe, pos
 
-    def copy_tile(target: Any, src: UOp, zero_unwritten: bool) -> list[UOp]:
+    def copy_keys(target: Any) -> list[UOp]:
+        """The K tile, keys x dims: a wave reads a key's 512 contiguous bytes (values of unwritten keys only meet
+        masked scores)."""
         stores = []
         for c in range(-(-CHUNKS // threads)):
             chunk = tid + c * threads
@@ -427,10 +439,9 @@ def _attend_group(
             key, d0 = (chunk // (D // 8)).minimum(BLOCK_N - 1), (chunk % (D // 8)) * 8
             listed, _, pos = entry_of(key)
             live = listed & (pos <= last_pos)
-            vec = _amd_load(src[block_bh, live.where(pos, 0) * D + d0], 8)
+            vec = _amd_load(k[block_bh, live.where(pos, 0) * D + d0], 8)
             for e in range(8):
-                value = live.where(vec[e], vec[e].const_like(0)) if zero_unwritten else vec[e]
-                stores.append(target[key.valid(ok) if CHUNKS % threads else key, d0 + e].store(value))
+                stores.append(target[key.valid(ok) if CHUNKS % threads else key, d0 + e].store(vec[e]))
         return stores
 
     def copy_values(target: Any) -> list[UOp]:
@@ -457,16 +468,25 @@ def _attend_group(
                     stores.append(target[d0 + e, key.valid(ok) if units % threads else key].store(vals[h][e]))
         return stores
 
-    K_tile = K_lds.after(*copy_tile(K_lds.after(tile), k, False))
-    # each wave of a pair scores its own 16 of the tile's keys; the pair splits the output dimensions for PV
-    S_reg = _reg((TM, 1), 0, tile)
-    k_qk, tm1 = UOp.range(D // WMMA_K, 101), UOp.range(TM // WMMA_ACC, 200)
-    S_frag = S_reg.reshape(TM // WMMA_ACC, WMMA_ACC, 1).permute(0, 2, 1)[tm1, 0]
-    q_frag = qv.after(tile).reshape(WM, TM // WMMA_ACC, WMMA_M, D // WMMA_K, WMMA_K)[wave_m, tm1, lane_n, k_qk]
-    k_frag = K_tile.reshape(TN, WMMA_N, D // WMMA_K, WMMA_K)[wave_n, lane_n, k_qk]
-    q_frag, k_frag = (_wmma_fragment(f, lane, rdna4) for f in (q_frag, k_frag))
-    qk = S_frag.store(UOp.wmma(q_frag, k_frag, S_frag.after(k_qk), *WMMA_ARG)).end(tm1).end(k_qk).barrier()
-    S_reg = S_reg.after(qk, S_reg.store(S_reg * SCALE))
+    K_tile = K_lds.after(*copy_keys(K_lds.after(tile)))
+    # each wave scores both 16-key matrix tiles of the key tile over its half of the dims (two independent chains),
+    # then keeps the one of its own keys (wave_n) and hands the other half-sum to its partner through local memory;
+    # the pair splits the output dimensions for PV
+    S_part = _reg((TN, TM), 0, tile)
+    k_qk, kt = UOp.range(KS, 101), UOp.range(TN, 200)
+    S_frag = S_part[kt]
+    k_frag = K_tile.reshape(TN, WMMA_N, WAVES_D, KS, WMMA_K)[kt, lane_n, wave_n, k_qk]
+    q_frag, k_frag = (_wmma_fragment(f, lane, rdna4) for f in (q_reg[k_qk], k_frag))
+    S_part = S_part.after(S_frag.store(UOp.wmma(q_frag, k_frag, S_frag.after(k_qk), *WMMA_ARG)).end(kt).end(k_qk))
+    X_lds = UOp.alloc((WM, WAVES_D, TM, WARP_SIZE), dtypes.float, addrspace=AddrSpace.LOCAL)
+    rh = UOp.range(TM, 210)
+    own = wave_n.eq(0)
+    # one barrier: the half-sums are written and every wave is done reading the K tile, which V overwrites
+    qk = X_lds[wave_m, wave_n, rh, lane].store(own.where(S_part[1, rh], S_part[0, rh])).end(rh).barrier()
+    X_tile = X_lds.after(qk)
+    S_reg, rs = UOp.alloc((TM, 1), dtypes.float, addrspace=AddrSpace.REG), UOp.range(TM, 220)
+    half_sum = own.where(S_part[0, rs], S_part[1, rs]) + X_tile[wave_m, 1 - wave_n, rs, lane].load()
+    S_reg = S_reg.after(S_reg[rs, 0].store(half_sum * SCALE).end(rs))
 
     def query_index(rm: UOp | int) -> UOp:
         """This lane's query rm, as an index into the group's queries."""
@@ -496,8 +516,14 @@ def _attend_group(
     for w in range(1, WAVES_D):
         pair_max = pair_max.maximum(M_tile[w, query_index(rx)].load())
     m_ij = m_ij.after(m_ij[rx].store(pair_max).end(rx))
-    tile_max = m_ij.reshape(TM, 1).maximum(-1e30)
-    S_reg = S_reg.after(S_reg.store(((S_reg - tile_max) * LOG2E).exp2()))
+    # probabilities against the running maximum with this tile's, so their products accumulate into acc (a union tile
+    # can hold no key of a row: with no key seen yet both maxima are -inf, and -inf - -inf would make the rescaling
+    # NaN; clamped, the rescale and the tile's probabilities are both 0)
+    m_new, rn = _reg((TM,), -math.inf, tile), UOp.range(TM, 276)
+    m_new = m_new.after(m_new[rn].store(m_i[rn].maximum(m_ij[rn]).maximum(-1e30)).end(rn))
+    m_ref, rq = _reg((TM,), -math.inf, tile), UOp.range(TM, 277)
+    m_ref = m_ref.after(m_ref[rq].store(m_ij[rq].maximum(m_new[rq] - TILE_REF)).end(rq))
+    S_reg = S_reg.after(S_reg.store(((S_reg - m_ref.reshape(TM, 1)) * LOG2E).exp2()))
     p_part, ri_ws = _reg((TM,), 0, tile), UOp.range(TM, 295)
     p_part = p_part.after(p_part[ri_ws].store(warp_reduce(S_reg[ri_ws, 0])).end(ri_ws))
     # one probability tile for the pair: this wave writes its keys' columns, and its rows' partial sums
@@ -512,36 +538,25 @@ def _attend_group(
     P_tile = P_lds.after(P_store, L_store, *V_store)
     V_tile = V_lds.after(P_store, L_store, *V_store)
     L_tile = L_lds.after(P_store, L_store, *V_store)
-    beta_i, ri4, rj4 = UOp.alloc((TM,), dtypes.float, addrspace=AddrSpace.REG), UOp.range(TM, 330), UOp.range(TD, 331)
+    ri4, rj4 = UOp.range(TM, 330), UOp.range(TD, 331)
     p_sum = L_tile[0, query_index(ri4)].load()
     for w in range(1, WAVES_D):
         p_sum = p_sum + L_tile[w, query_index(ri4)].load()
-    # a union tile can hold no key of a row: with no key seen yet both maxima are -inf, and -inf - -inf would
-    # make the rescaling NaN; clamped, the rescale and the tile's weight are both 0
-    m_new = m_i[ri4].maximum(m_ij[ri4]).maximum(-1e30)
-    alpha_val, beta_val = ((m_i[ri4] - m_new) * LOG2E).exp2(), ((m_ij[ri4] - m_new) * LOG2E).exp2()
+    up_val = ((m_a[ri4] - m_ref[ri4]) * LOG2E).exp2()
     correction = UOp.group(
-        acc[ri4, rj4].store(alpha_val * acc[ri4, rj4]).end(rj4),
-        l_i[ri4].store(alpha_val * l_i[ri4] + beta_val * p_sum),
-        m_i[ri4].store(m_new),
-        beta_i[ri4].store(beta_val),
+        acc[ri4, rj4].store(up_val * acc[ri4, rj4]).end(rj4),
+        l_i[ri4].store(up_val * l_i[ri4] + p_sum),
+        m_i[ri4].store(m_new[ri4]),
+        m_a[ri4].store(m_ref[ri4]),
     ).end(ri4)
-    acc, l_i, m_i, beta_i = (
-        acc.after(correction),
-        l_i.after(correction),
-        m_i.after(correction),
-        beta_i.after(correction),
-    )
-    pv_acc = _reg((TM, TD), 0, tile)
+    acc, l_i, m_i, m_a = acc.after(correction), l_i.after(correction), m_i.after(correction), m_a.after(correction)
     k_pv, tm2, tn2 = UOp.range(BLOCK_N // WMMA_K, 400), UOp.range(TM // WMMA_ACC, 401), UOp.range(TD, 402)
-    pv_frag = pv_acc.reshape(TM // WMMA_ACC, WMMA_ACC, TD).permute(0, 2, 1)[tm2, tn2]
+    pv_frag = acc.reshape(TM // WMMA_ACC, WMMA_ACC, TD).permute(0, 2, 1)[tm2, tn2]
     p_frag = P_tile.reshape(WM, TM // WMMA_ACC, WMMA_M, BLOCK_N // WMMA_K, WMMA_K)[wave_m, tm2, lane_n, k_pv]
     v_frag = V_tile.reshape(WAVES_D, TD, WMMA_N, BLOCK_N // WMMA_K, WMMA_K)[wave_n, tn2, lane_n, k_pv]
     p_frag, v_frag = (_wmma_fragment(f, lane, rdna4) for f in (p_frag, v_frag))
     pv_done = pv_frag.store(UOp.wmma(p_frag, v_frag, pv_frag.after(k_pv), *WMMA_ARG)).end(tm2, tn2).end(k_pv)
-    pv_acc = pv_acc.after(pv_done)
-    ri5, rj5 = UOp.range(TM, 410), UOp.range(TD, 411)
-    tile_end = acc[ri5, rj5].store(acc[ri5, rj5] + beta_i[ri5] * pv_acc[ri5, rj5]).end(ri5, rj5).end(tile)
+    tile_end = pv_done.end(tile)
     acc, l_i = acc.after(tile_end), l_i.after(tile_end)
     stores = []
     for rm_ in range(TM):
