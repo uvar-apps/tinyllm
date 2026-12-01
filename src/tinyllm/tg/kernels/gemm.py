@@ -62,6 +62,10 @@ MIN_WORKGROUPS_SMALL = 320
 # the wall clock unsplit wins, 1,721-1,725 against 1,730-1,733 ms a call, and it sums as the per-wave loop does:
 # the same logits bit for bit.
 UNSPLIT: frozenset[int] = frozenset({GGML_F32})
+# Those types take the narrow tile (BN_NARROW outputs) instead: each output still sums its inputs in the same order,
+# and the router has twice the workgroups (64 at 2,048 rows): 0.562 -> 0.461 ms (tools/prefill_kernel_check.py
+# --type f32 --rows 2048 --shapes router=512x2560; 0.481 with 128-row tiles too)
+NARROW_UNSPLIT = True
 PIPELINE = False  # double-buffered tiles, the next step fetched into registers: 20 against 25 TFLOPS (Q8_0)
 Q8_OFFSET = 1024 + 128
 BLOCKED = True  # kernels that can write a layer's activations by tile do (`takes_blocked`)
@@ -145,6 +149,7 @@ def _gemm_kernel(
     mix: int = 0,
     blocked: bool = False,
     mix_tiles: bool = False,
+    narrow: bool = False,
 ) -> UOp:
     """With `blocked`, x is laid out by tile (`blocked_shape`): a step's activations are contiguous in memory.
     With `mix` (the gated residual's stream count, `mix_linear`): extra = (xs, invs, weight), and each wave's
@@ -152,7 +157,7 @@ def _gemm_kernel(
     `mix_tiles` too, extra = (xn,): the normalised streams in fp16, laid out by tile."""
     M, N, K = int(out.shape[0]) // splits, out_features, in_features
     BM = _bm(M)
-    BN = BN_WIDE if N % BN_WIDE == 0 else BN_NARROW
+    BN = BN_NARROW if narrow else BN_WIDE if N % BN_WIDE == 0 else BN_NARROW
     if mix:
         assert mix == WAVE_N // 16 and BN == BN_WIDE and splits == 1, "a wave's 4 output tiles are the 4 streams"
     WM, WN = BM // WAVE_M, BN // WAVE_N
@@ -263,6 +268,7 @@ def _gemm_kernel(
             ggml_type,
             block_k,
             M,
+            BM,
         )
     first = [u for r in range(a_items) for u in write_a(a_lds, 0, r, fetch_a(r, 0))]
     first += [u for r in range(b_items) for u in write_b(b_lds, 0, r, fetch_w(r, 0))]
@@ -319,6 +325,7 @@ def _gemm_kernel(
         ggml_type,
         block_k,
         M,
+        BM,
     )
 
 
@@ -389,8 +396,8 @@ def _finish(
     ggml_type: int,
     block_k: UOp,
     M: int,
+    BM: int,
 ) -> UOp:
-    BM = _bm(M)
     TMw, TNw = len(accs), len(accs[0])
     update = UOp.group(*(accs[i][j].store(values[i][j]) for i in range(TMw) for j in range(TNw)), *extra).end(step)
     # lane l holds rows 2v + l // 16 (v = 0..7) of column l % 16 of each 16 x 16 tile
@@ -515,8 +522,9 @@ def _run(layer: Any, raw: Tensor, ggml_type: int, xs: Tensor, tokens: int, rows:
     BN = BN_WIDE if out_features % BN_WIDE == 0 else BN_NARROW
     splits, blocks, n_steps = 1, (tokens // _bm(tokens)) * (out_features // BN), in_features // 32
     wanted = MIN_WORKGROUPS if _bm(tokens) == BM else MIN_WORKGROUPS_SMALL
+    narrow = False
     if ggml_type in UNSPLIT:
-        wanted = 1
+        wanted, narrow = 1, NARROW_UNSPLIT and out_features % BN_NARROW == 0
     while not PIPELINE and blocks * splits < wanted and n_steps % (2 * splits) == 0 and n_steps // splits >= 16:
         splits *= 2
     fxn = functools.partial(
@@ -527,6 +535,7 @@ def _run(layer: Any, raw: Tensor, ggml_type: int, xs: Tensor, tokens: int, rows:
         rows=rows,
         splits=splits,
         blocked=blocked,
+        narrow=narrow,
     )
     out = Tensor.empty(splits * tokens, out_features, dtype=dtypes.float32, device=xs.device)
     result = Tensor.custom_kernel(out, raw, xs, fxn=fxn)[0]
