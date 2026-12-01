@@ -433,6 +433,30 @@ def _attend_group(
                 stores.append(target[key.valid(ok) if CHUNKS % threads else key, d0 + e].store(value))
         return stores
 
+    def copy_values(target: Any) -> list[UOp]:
+        """The V tile, dims x keys, with values of keys not yet written zeroed. A thread takes 8 dims of two adjacent
+        keys, so its two values of a dim fill one dword; a wave's 16 lanes of a dim chunk take the tile's 16 key
+        pairs (16 consecutive dwords of a row) and its other 16 lanes the next chunk, 8 rows on (another 16 banks).
+        One 16-bit store a value with a wave's lanes on rows 8 apart put every lane of a store on the same banks."""
+        pairs = BLOCK_N // 2
+        units = pairs * (D // 8)
+        stores = []
+        for c in range(-(-units // threads)):
+            unit = tid + c * threads
+            ok = unit < units
+            pair, d0 = unit % pairs, (unit // pairs).minimum(D // 8 - 1) * 8
+            vals = []
+            for h in range(2):
+                listed, _, pos = entry_of(pair * 2 + h)
+                live = listed & (pos <= last_pos)
+                vec = _amd_load(v[block_bh, live.where(pos, 0) * D + d0], 8)
+                vals.append([live.where(vec[e], vec[e].const_like(0)) for e in range(8)])
+            for e in range(8):
+                for h in range(2):
+                    key = pair * 2 + h
+                    stores.append(target[d0 + e, key.valid(ok) if units % threads else key].store(vals[h][e]))
+        return stores
+
     K_tile = K_lds.after(*copy_tile(K_lds.after(tile), k, False))
     # each wave of a pair scores its own 16 of the tile's keys; the pair splits the output dimensions for PV
     S_reg = _reg((TM, 1), 0, tile)
@@ -484,7 +508,7 @@ def _attend_group(
     P_store = P_lds[query_index(rp), key].store(S_reg[rp, 0].cast(dtypes.half)).end(rp)
     L_store = L_lds[wave_n, query_index(rl)].store(p_part[rl]).end(rl)
     # values of keys not yet written are zeroed: garbage times a zero probability need not be zero
-    V_store = copy_tile(V_lds.after(qk).permute(1, 0), v, True)
+    V_store = copy_values(V_lds.after(qk))
     P_tile = P_lds.after(P_store, L_store, *V_store)
     V_tile = V_lds.after(P_store, L_store, *V_store)
     L_tile = L_lds.after(P_store, L_store, *V_store)
