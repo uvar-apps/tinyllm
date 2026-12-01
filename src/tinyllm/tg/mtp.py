@@ -28,6 +28,8 @@ from tinygrad.llm.gguf import gguf_parse, gguf_shard
 from tinygrad.llm.kernels.amd import Linear
 from tinygrad.llm.model import GatedResidual, GroupedRMSNorm, Transformer, TransformerBlock
 
+from tinyllm.tg.kernels import hc as tl_hc
+
 EMBED_APART = 16  # calls of 2 up to this many tokens look each one up on its own (`embed`)
 
 
@@ -187,7 +189,8 @@ class StreamMTPBlock(TransformerBlock):  # type: ignore[misc]
         B, T, count, dim = h.shape
         e = embed(model, tokens).float()
         en = self.nextn.enorm(e).unsqueeze(2).expand(B, T, count, dim)
-        x = en.cat(self.nextn.hnorm(h.float()), dim=-1).reshape(B, T * count, 2 * dim)
+        hn = tl_hc.stream_rms_norm(self.nextn.hnorm, h)  # one kernel in prefill calls
+        x = en.cat(self.nextn.hnorm(h.float()) if hn is None else hn, dim=-1).reshape(B, T * count, 2 * dim)
         x = self.nextn.eh_proj(x).reshape(B, T, count, dim)
         if row is None:
             x, _ = self(x, start_pos, None, tokens)

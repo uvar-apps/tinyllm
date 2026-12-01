@@ -38,9 +38,10 @@ from typing import Any
 
 from tinygrad import Tensor, UOp, dtypes
 from tinygrad.llm.kernels.amd import amd_custom_kernels_supported, flash_attention, gated_delta_prefill
-from tinygrad.llm.model import GatedDeltaNetBlock, PLELayer, TransformerBlock, apply_rope
+from tinygrad.llm.model import GatedDeltaNetBlock, PLELayer, TransformerBlock, apply_rope, short_conv
 
 from tinyllm.tg.kernels import attention, decode_mma, deltafuse
+from tinyllm.tg.kernels import hc as tl_hc
 from tinyllm.tg.kernels.deltanet import gated_delta_rows, gated_delta_step, replay_rows
 
 
@@ -316,7 +317,8 @@ def attention_blocks(model: Any) -> list[SpecAttentionBlock]:
 class SpecPLELayer(PLELayer):  # type: ignore[misc]
     """Qwen3.8-Flash-Next's n-gram embedding layer that, while `recording` is set, keeps its convolution's inputs
     so a partly rejected verify can put the convolution state back (`restore_from`). The recording path mirrors
-    `PLELayer.__call__` at the pinned commit for a fixed number of rows (re-check on bumps)."""
+    `PLELayer.__call__` at the pinned commit for a fixed number of rows (re-check on bumps), and so does the path of
+    prefill calls whose rows' scores come from one kernel (`tinyllm.tg.kernels.hc.stream_score`)."""
 
     recording = False
     conv_window: Any = None  # (B, hist + T, count * dim): the convolution's previous inputs, then the T rows
@@ -332,14 +334,29 @@ class SpecPLELayer(PLELayer):  # type: ignore[misc]
         """The buffer for the state at a row inside a padded prefill call."""
         self.mid_conv = Tensor.zeros(batch, self.hist, self.count * self.dim, device=device).contiguous().realize()
 
+    def _score(self, emb: Tensor, x: Tensor) -> Tensor:
+        """`PLELayer.__call__`'s scores of the rows (B, T, count, 1), the two norms and their sum in one kernel where
+        `stream_score` takes the call."""
+        return tl_hc.stream_score(self.norm_key, self.key(emb).reshape(x.shape), self.norm_query, x, self.dim**-0.5)
+
     def __call__(self, x: Tensor, start_pos: Any) -> Tensor:
         if not self.recording and self.padding is None:
-            return super().__call__(x, start_pos)
+            if tl_hc.stream_rms_norm(self.norm_query, x, check=True) is None:
+                return super().__call__(x, start_pos)
+            # `PLELayer.__call__` (pinned commit) with the scores from `_score`
+            pos = start_pos[0]
+            (B, T), T_pad, n = x.shape[:2], x.max_shape[1], len(self.ple.multipliers)
+            emb = self.table.read(pos, T_pad, x.device).reshape(B, T_pad, -1)[:, :T].float()
+            s = self._score(emb, x)
+            gated = self.value(emb).unsqueeze(2) * (s.sign() * s.abs().clamp(min_=1e-6).sqrt()).sigmoid()
+            rows, initial = self.norm_conv(gated).flatten(2), Tensor(pos).eq(0)
+            conv, store = short_conv(self.conv_state, rows, self.conv1d["weight"], initial, n)
+            return Tensor((gated + conv[:, :T].reshape(gated.shape)).contiguous().uop.after(store))
         (B, T), n = x.shape[:2], len(self.ple.multipliers)
         assert len(start_pos) == 1 and isinstance(T, int), "recording: one fixed-length row"
         pos = start_pos[0]
         emb = self.table.read(pos, T, x.device).reshape(B, T, -1).float()
-        s = (self.norm_key(self.key(emb).reshape(x.shape)) * self.norm_query(x)).sum(-1, keepdim=True) * self.dim**-0.5
+        s = self._score(emb, x)
         gated = self.value(emb).unsqueeze(2) * (s.sign() * s.abs().clamp(min_=1e-6).sqrt()).sigmoid()
         state, weight = self.conv_state, self.conv1d["weight"]
         rows = self.norm_conv(gated).flatten(2).cast(state.dtype)

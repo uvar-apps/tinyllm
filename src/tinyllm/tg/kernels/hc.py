@@ -24,6 +24,10 @@ in a buffer the caller gave it, and the next block passes the three in (the stre
 (`_remember`): tinygrad writes out every tensor that is still referenced when it schedules a block, and parts kept
 longer cost the pass they were meant to save.
 
+Two reductions over the streams that tinygrad ran on 16 workgroups, a thread a row of 2,560 values, take a kernel a
+token in prefill: the n-gram layer's score of its rows, its two norms and their sum in one pass (`stream_score`,
+12.5 -> 0.9 ms of a 2,048-row call), and the MTP block's norm of the main model's streams (`stream_rms_norm`).
+
 Calls of a few rows ran tinygrad's path as some 13 small kernels a gated residual; the stream norm alone 13.6 us at
 5 rows, a reduction of 160 serial steps a thread. Calls of 2 to 31 rows (the speculative verify, the MTP block's
 catch-up, a copied block) take the same kernel, with the normalised streams kept in float32 as tinygrad's path has
@@ -57,6 +61,7 @@ MIX_TILES = True  # that mix reads the norm kernel's fp16 streams by tile, not t
 FUSE_UPDATE = True  # a sublayer's residual update in the next sublayer's norm kernel, where one follows the other
 SMALL = True  # calls of fewer than MIN_TOKENS rows: the norm, the gates and the update in one kernel (`_few_rows`)
 FUSE_BLOCKS = True  # a block's last residual update in the next block's first norm kernel (`_block_call`, prefill)
+STREAM_RMS = True  # prefill: the MTP block's stream norm, the n-gram layer's score (`stream_rms_norm`, `stream_score`)
 _enabled = False
 # What each pending residual update is made of, (streams, output, gates), by the id of the tensor a gated residual
 # returned for it. An entry lives as long as that tensor: a tensor alive when tinygrad schedules a block is
@@ -218,6 +223,130 @@ def norm_inject(
     return xn, gates, invs, streams
 
 
+@functools.cache
+def _stream_rms_kernel(invs: UOp, *src: UOp, count: int, eps: float) -> UOp:
+    """1 / rms of each of the `count` streams of each token (invs (tokens, count)): src = (xs,), the streams
+    (tokens, count * dim), or (xs, out, out_gates), the streams xs + out * out_gates of a pending residual update.
+    One workgroup a token, as `_norm_inject_kernel`."""
+    xs = src[0]
+    rows, width = xs.shape
+    dim, waves = width // count, THREADS // WARP_SIZE
+    per = width // THREADS
+    per_stream = per // count
+    token = UOp.range(rows, 0, AxisType.GLOBAL)
+    wave, lane = UOp.range(waves, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+    tid = wave * WARP_SIZE + lane
+    cols = [tid + THREADS * j for j in range(per)]  # column tid + THREADS * j is in stream j // per_stream
+    vals = [xs[token, c].load() for c in cols]
+    if len(src) == 3:
+        out, out_gates = src[1:]
+        added = [out[token, tid + THREADS * k].load() for k in range(per_stream)]
+        factors = [out_gates[token, s].load() for s in range(count)]
+        vals = [v + added[j % per_stream] * factors[j // per_stream] for j, v in enumerate(vals)]
+    squares = [
+        sum(
+            (v * v for v in vals[s * per_stream + 1 : (s + 1) * per_stream]),
+            vals[s * per_stream] * vals[s * per_stream],
+        )
+        for s in range(count)
+    ]
+    lds = UOp.alloc((waves, count), dtypes.float32, addrspace=AddrSpace.LOCAL)
+    done = lds.after(*(lds[wave, i].store(warp_reduce(p, Ops.ADD, full_wave=True)) for i, p in enumerate(squares)))
+    totals = [sum((done[w, i].load() for w in range(1, waves)), done[0, i].load()) for i in range(count)]
+    first = tid.eq(0)
+    stores = [
+        invs[token, UOp.const(i, dtypes.weakint).valid(first)].store((t / dim + eps).rsqrt())
+        for i, t in enumerate(totals)
+    ]
+    return UOp.group(*stores).end(wave, lane, token).sink(arg=KernelInfo(name="hc_stream_rms", opts_to_apply=()))
+
+
+def stream_rms_norm(norm: Any, h: Tensor, check: bool = False) -> Tensor | None:
+    """`GroupedRMSNorm` (`norm`) of float32 streams h (B, T, count, dim) in a prefill call of a fixed number of rows:
+    the 1 / rms of each stream from one kernel, a workgroup a token, with the products left to the reader; it reads
+    a pending residual update's parts (`_block_call`) when h is one. None for other calls (tinygrad's path); with
+    `check`, h itself when it would serve, without running anything. The
+    MTP block's norm of the main model's streams is one: tinygrad's reduction took about 4 ms of a 2,048-row call
+    (16 workgroups, a thread a row of 2,560 values)."""
+    if len(h.shape) != 4 or h.dtype != dtypes.float32:
+        return None
+    B, T, count, dim = h.shape
+    dev = h.device
+    if not (STREAM_RMS and _enabled and ACTIVE) or not isinstance(T, int) or int(B) != 1 or T < MIN_TOKENS:
+        return None
+    if not isinstance(dev, str) or not amd_custom_kernels_supported(dev) or _is_rdna4(dev) or _is_cdna(dev):
+        return None
+    if dim % THREADS or (count * dim // THREADS) % count:
+        return None
+    if check:
+        return h
+    rows, parts = B * T, _updates.get(id(h))
+    src: tuple[Tensor, ...]
+    if parts is not None:  # contiguous first, then the reshape: the other order copies the streams
+        xs, out, gates = parts
+        src = (
+            xs.float().contiguous().reshape(rows, count * dim),
+            out.float().contiguous().reshape(rows, dim),
+            gates.float().contiguous().reshape(rows, count),
+        )
+    else:
+        src = (h.float().contiguous().reshape(rows, count * dim),)
+    invs = Tensor.empty(rows, count, dtype=dtypes.float32, device=dev)
+    fxn = functools.partial(_stream_rms_kernel, count=count, eps=norm.eps)
+    invs = Tensor.custom_kernel(invs, *src, fxn=fxn)[0]
+    return h.float() * invs.reshape(B, T, count, 1) * norm.weight.reshape(count, dim)
+
+
+@functools.cache
+def _stream_score_kernel(out: UOp, a: UOp, b: UOp, wa: UOp, wb: UOp, *, count: int, eps: tuple[float, float],
+                         scale: float) -> UOp:  # fmt: skip
+    """out (tokens, count): per stream, the sum over its dims of norm_a(a) * norm_b(b) * scale, where norm_x is a
+    GroupedRMSNorm (weights wa, wb): sum(a * wa * b * wb) / rms(a) / rms(b) * scale, from three sums per stream in
+    one pass over a and b. One workgroup a token, as `_norm_inject_kernel`."""
+    rows, width = a.shape
+    dim, waves = width // count, THREADS // WARP_SIZE
+    per = width // THREADS
+    per_stream = per // count
+    token = UOp.range(rows, 0, AxisType.GLOBAL)
+    wave, lane = UOp.range(waves, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+    tid = wave * WARP_SIZE + lane
+    cols = [tid + THREADS * j for j in range(per)]  # column tid + THREADS * j is in stream j // per_stream
+    av, bv = [a[token, c].load() for c in cols], [b[token, c].load() for c in cols]
+    products = [x * wa[c].load() * y * wb[c].load() for x, y, c in zip(av, bv, cols, strict=True)]
+
+    def per_stream_sums(vals: list[UOp]) -> list[UOp]:
+        return [sum(vals[s * per_stream + 1 : (s + 1) * per_stream], vals[s * per_stream]) for s in range(count)]
+
+    partials = per_stream_sums([x * x for x in av]) + per_stream_sums([y * y for y in bv]) + per_stream_sums(products)
+    lds = UOp.alloc((waves, 3 * count), dtypes.float32, addrspace=AddrSpace.LOCAL)
+    done = lds.after(*(lds[wave, i].store(warp_reduce(p, Ops.ADD, full_wave=True)) for i, p in enumerate(partials)))
+    totals = [sum((done[w, i].load() for w in range(1, waves)), done[0, i].load()) for i in range(3 * count)]
+    first = tid.eq(0)
+    stores = []
+    for i in range(count):
+        inv_a, inv_b = ((totals[k * count + i] / dim + eps[k]).rsqrt() for k in range(2))
+        stores.append(
+            out[token, UOp.const(i, dtypes.weakint).valid(first)].store(totals[2 * count + i] * inv_a * inv_b * scale)
+        )
+    return UOp.group(*stores).end(wave, lane, token).sink(arg=KernelInfo(name="hc_stream_score", opts_to_apply=()))
+
+
+def stream_score(norm_a: Any, a: Tensor, norm_b: Any, b: Tensor, scale: float) -> Tensor:
+    """(norm_a(a) * norm_b(b)).sum(-1, keepdim=True) * scale for float32 streams a and b (B, T, count, dim) and
+    GroupedRMSNorms norm_a and norm_b, as the n-gram layer scores its rows (`PLELayer.__call__`). In a prefill call
+    of a fixed number of rows (`stream_rms_norm`'s) one kernel takes the two norms and the sum in a pass; tinygrad's
+    reduction of the products took 11-12.5 ms of a 2,048-row call (16 workgroups, a thread a row of 2,560)."""
+    if stream_rms_norm(norm_a, a, check=True) is None or b.shape != a.shape or b.dtype != dtypes.float32:
+        return (norm_a(a) * norm_b(b)).sum(-1, keepdim=True) * scale
+    B, T, count, dim = a.shape
+    rows = B * T
+    src = [t.float().contiguous().reshape(rows, count * dim) for t in (a, b)]  # contiguous first: no copy
+    weights = [n.weight.float().contiguous().reshape(count * dim) for n in (norm_a, norm_b)]
+    out = Tensor.empty(rows, count, dtype=dtypes.float32, device=a.device)
+    fxn = functools.partial(_stream_score_kernel, count=count, eps=(norm_a.eps, norm_b.eps), scale=scale)
+    return Tensor.custom_kernel(out, *src, *weights, fxn=fxn)[0].reshape(B, T, count, 1)
+
+
 def mix(block: Any, h: Tensor, xs: Tensor, invs: Tensor, xn: Tensor | None = None) -> Tensor:
     """mean over the streams of sigmoid(up(h)) * xs / rms * weight (B, T, dim) float32, as `GatedResidual.mix`. A Q8_0
     or Q6_K up projection of whole 128-row blocks forms it in the tiled gemm's stores (`gemm.mix_linear`); with
@@ -328,7 +457,11 @@ def _block_call(block: Any, x: Tensor, start_pos: Any, idx_mask: Tensor | None, 
     norm kernel forms the streams: the sum is not written out by a pass of its own between two blocks. Other readers
     of a block's result (the head's mix, the MTP block, the block that adds the n-gram embedding first) compute the
     sum as before."""
-    parts = None if hasattr(block, "ple") else _updates.pop(id(x), None)
+    # a block that adds the n-gram embedding first takes the sum; its parts are forgotten, so that nothing inside the
+    # block's function reads them beside the sum made of them (a cycle in tinygrad's ordering of the writes)
+    parts = _updates.pop(id(x), None)
+    if hasattr(block, "ple"):
+        parts = None
     block._init_state(x)
     if hasattr(block, "ple"):
         block.ple._init_state(x)
