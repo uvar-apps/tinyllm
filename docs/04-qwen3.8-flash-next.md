@@ -1387,7 +1387,7 @@ The share of drafts accepted fell: per request (median) 65.6 -> 63.1% and 64.2 -
   - with the key and value gathers replaced by constants it is no faster, and with every load in its loop removed, 4.6 ms;
   - with half the local memory, so twice as many workgroups fit a WGP, 5.2 ms;
   - two independent Q·K chains: 5.7 ms;
-  - FlashAttention-2's accumulation (probabilities against the running maximum, P·V straight into the output registers): 4.8 ms, but it changes the outputs, and about 4 ms a call did not justify new golden records. Not kept.
+  - FlashAttention-2's accumulation (probabilities against the running maximum, P·V straight into the output registers): 4.8 ms, but it changes the outputs, and about 4 ms a call did not justify new golden records. Not kept. (Wrong premise: the golden records use 32-token calls, which this kernel does not run. And these probes all ran while the V copy's bank conflicts held the kernel back; see "The prefill attention kernel under a thread trace" below.)
   - So the kernel is bound by the work inside a tile: matrix operations, the online softmax's reductions, local-memory exchanges and four barriers. It reaches about a third of what the matrix units could do. A redesign is the next step there.
   - A scoring kernel that loads a block's key once for 8 rows was slower and changed 1–3% of the scores by one ulp (the compiler fuses the multiply-adds differently). Not kept.
 
@@ -1430,6 +1430,60 @@ The share of drafts accepted fell: per request (median) 65.6 -> 63.1% and 64.2 -
 - An earlier instance has the same signature: b4 against the code after it, seed 2000, request 2, parted after thousands of tokens. A change of rounding parts replies within tens of tokens, so that was not `linear_rows`.
 - Of about 45 replays on file, such a late divergence shows in 3, always in a long reply. Per-request medians hardly move; a token-weighted total, which request 2 dominates, can.
 - The n-gram rows a cycle writes while the GPU drafts are not read by the draft program, by design. The cause is not found.
+
+### The prefill attention kernel under a thread trace (2026-12-01)
+
+**How it was traced.** tinygrad records a thread trace (SQTT) with `SQTT=1 PROFILE=1`: every instruction issued by one SIMD per shader engine, with its cycle. The trace needs the GPU's `profile_standard` power level, which tinygrad sets with `sudo` and restores at exit. A script ran the grouped kernel alone (`attn_bench`'s inputs: 2,048 rows at 16,384 positions, lists that overlap like the model's), outside TinyJit so each kernel is its own dispatch. For each instruction it summed the cycles each wave waited between issuing the previous instruction and issuing it.
+
+**The V copy was a fifth of the kernel.**
+- The V tile goes into local memory transposed (dims x keys), so that P·V reads its fragments contiguously. It was written one 16-bit value per store: 47 stores a thread a tile.
+- Each store waited about 72 cycles. A wave's 32 lanes wrote rows 8 dims apart, 144 dwords, so every lane of a store fell on the same banks.
+- Together with the wait for those stores and the barrier after them, about a quarter of the wave time.
+
+**What was built** (ae1375f): a thread copies 8 dims of two adjacent keys, so its two values of a dim fill one dword. A wave's 16 lanes of a dim chunk take the tile's 16 key pairs (16 consecutive dwords of a row); its other 16 lanes take the next chunk, 8 rows on, which lands on the other 16 banks. The compiler merges each pair into a 32-bit store. The output is the same bit for bit.
+
+**Then the two matrix phases were half the kernel** (P·V 30%, Q·K 23% of the wave time), for two reasons:
+- **Registers:** at 248 VGPRs, the compiler reloads fragments into registers that the previous matrix operation is still reading, so each load waits for it (70–240 cycles).
+- **One chain:** Q·K was one chain of 16 dependent matrix operations.
+
+**What was built** (5d79242), after Gufo's grouped kernel:
+- **Queries in registers:** a pair of waves takes a matrix tile of queries. Each wave holds its 16 queries over half the dims in registers for the whole sweep. It scores both 16-key halves of a key tile with them: two independent chains of 8.
+- **The halves are added through local memory:** each wave keeps the 16 keys it owns. One barrier covers the exchange and frees the K tile for V.
+- **P·V goes straight into the output registers:** there is no separate accumulator to fold in after each tile.
+- **The query tile leaves local memory:** 47 KB becomes 28 KB, and 240 VGPRs instead of 248. About 6 waves fit a SIMD instead of 3.
+- **Probabilities against the tile's maximum.** FlashAttention-2 as written takes them against the running maximum. That made the output 41% less accurate against float64: the fp16 rounding of P. They are now taken against the tile's own maximum. The output registers and the sum are kept against the last tile's maximum, rescaled when the next tile comes, which costs nothing. `TILE_REF` (40) bounds how far a tile's reference may sit below the running maximum, so the registers cannot overflow.
+
+| 2,048 rows at 16,384 positions | Before | V copy | Redesign |
+|---|---|---|---|
+| The kernel alone | 13.48 ms | 10.67 ms | 8.69 ms |
+| In the model, a 2,048-row call (13 layers) | 223.4 ms | 171.5 ms | 140.0 ms |
+| The whole call, GPU span | 1,735 ms | 1,691 ms | 1,657 ms |
+| Local memory, VGPRs | 47 KB, 248 | 47 KB, 248 | 28 KB, 240 |
+
+**Accuracy against float64** (512 of the bench's rows, all heads and dims; the queries rounded to half as the kernel takes them):
+
+| | Mean error | Largest |
+|---|---|---|
+| Before (and the V copy: same bits) | 3.89e-6 | 2.48e-5 |
+| FlashAttention-2 as written, not kept | 5.50e-6 | 3.72e-5 |
+| The redesign | 3.89e-6 | 2.46e-5 |
+| Before, with scores spread 20 times wider | 1.48e-6 | 3.80e-4 |
+| The redesign, the same | 1.00e-6 | 3.92e-4 |
+
+**Checks:** `qsa_check` (its grouped calls match float64 as closely as before, out to 262,144 positions), and the Flash-Next prefill tests: checkpoints past the sparse-attention bound, padded calls, a checkpoint inside a padded call. The golden records cannot move: they are captured with 32-token calls, and the grouped kernel starts at 64 rows.
+
+**What limits it now** (a new trace):
+- **Matrix units:** busy about 39% of the time, against 30% after the V copy fix.
+- **Where a wave's time goes:**
+  - P·V: 20%;
+  - Q·K: 14%;
+  - the score exchange, masking and the row maximum: 21%;
+  - the exponentials, the row sums and the V copy: 35%;
+  - the K copy: 8%.
+- **Global loads:** the K and V copies wait about 300 cycles each on their own loads.
+- **Next candidates:**
+  - prefetch the next tile's K and V into registers (Gufo does), which needs registers this kernel does not have yet;
+  - the softmax's cross-lane reductions with DPP (1.4% in an earlier probe, the same bits).
 
 ## 16. Start-up: programs kept between starts (2026-11-27)
 
