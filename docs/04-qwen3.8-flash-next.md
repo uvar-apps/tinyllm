@@ -1531,6 +1531,21 @@ The whole call varies by a few ms between runs; the kernels' own times are stead
 - Which operation of the cross-block update rounds differently is not found: the update and the experts' sum match tinygrad on their own. Two probes meant to find it were wrong themselves (one read an unwritten buffer, one hung) and are not evidence either way.
 - The 12 AMD golden records pass after each step, and so do the Flash-Next prefill tests (checkpoints past the sparse-attention bound, padded calls, a checkpoint inside a padded call).
 
+**In the server** (the pi replay, both seeds, my server on 8011; against c5, 37364ef, the last plain run before the mapped prefill inputs and today's kernels; requests after the first):
+
+| | First token, median | First token, mean | Decode, per-request median | Decode, token-weighted |
+|---|---|---|---|---|
+| Gufo 0.38.1, seed 1000 | 0.63 s | 0.83 s | 61.2 tok/s | 56.6 |
+| c5, seed 1000 | 0.93 s | 1.22 s | 55.4 tok/s | 56.5 |
+| Now (4947874), seed 1000 | 0.87 s | 1.15 s | 58.8 tok/s | 56.2 |
+| c5, seed 2000 | 0.92 s | 1.21 s | 51.2 tok/s | 50.5 |
+| Now, seed 2000 | 0.87 s | 1.15 s | 56.9 tok/s | 54.1 |
+
+- **First token:** 0.05 and 0.04 s sooner per request (median; mean 0.07 and 0.06). About 0.02 s of that is the mapped inputs (b5a8c84), so today's kernels give about 0.03 s on a typical request (about 640 new tokens, a 768-row call), and 0.14–0.21 s on the few long prefills (first token over 1.5 s before).
+- **Against Gufo** (seed 1000): the median gap per request is 0.27 s, from 0.32. Gufo's seed-2000 run is not a reference for first tokens: it answered every request in 0.02–0.03 s from its prompt cache, which still held the seed-1000 replay's conversation.
+- **Decode** came out faster too (per-request median 58.8 against 55.4, 56.9 against 51.2), but nothing on the decode path changed. The prefill's new rounding changes the sampled replies, and with them what the drafts meet; it is not evidence of a faster decode.
+- **The token-weighted totals** are dominated by request 2's long reply: half of Gufo's tokens and 59% of c5's in seed 1000. Gufo slows to 49 tok/s on it while tinyllm keeps about 55, so the totals come out level while c5 decoded a typical request 5–10% slower than Gufo (58.9 against 56.1 tok/s token-weighted without requests 2 and 3; 61.2 against 55.4 per-request median).
+
 **Not done:** the experts' weighted sum (0.70 ms a block) could go into the next block's norm kernel too, which would then read the 10 experts' fp16 rows instead of their sum. By the bytes, about 0.2 ms a block.
 
 ## 16. Start-up: programs kept between starts (2026-11-27)
