@@ -29,6 +29,8 @@ from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.llm.kernels.amd import warp_reduce
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops
 
+from tinyllm.tg.kernels.lanes import xor_reduce
+
 
 @functools.cache
 def _step_kernel(
@@ -209,6 +211,12 @@ def _rows_kernel(
 
 
 ROW_LANES = 4  # lanes a state row spans in the prefill scan (`_spans_kernel`); 0: tinygrad's layout, all 32
+# tokens a loop iteration of the prefill scan takes (`_spans_kernel`), in stretches of at least UNROLL_MIN tokens: the
+# state stays in registers between them, so the compiler's copy of the state at the end of an iteration and the loop's
+# address arithmetic come once for both (218 -> 167 instructions a token with the DPP sums; 4 tokens took 187, the
+# registers run short). The compiler fuses multiplies and adds differently in the longer loop (2e-7 apart), so shorter
+# stretches (the golden records' 32-token calls) and a speculative verify keep one token an iteration
+UNROLL, UNROLL_MIN = 2, 64
 
 
 @functools.cache
@@ -283,40 +291,61 @@ def _spans_kernel(
     if base is not None:
         start = base.reshape(src.shape)
         base_stores = [start[bh, row, col].store(x) for col, x in zip(cols, started, strict=True)]
-    step_index = UOp.range(count, 2)
-    token = step_index + first
-    state = [current.after(step_index)[c].load() for c in range(per_lane)]
-    keys = [k[kh, token, col].load() for col in cols]
-    queries = [q[kh, token, col].load() for col in cols]
 
-    def dot(values: list[UOp]) -> UOp:  # four chains in the lane, then the row's lanes
-        chains = [
-            sum((state[c] * values[c] for c in range(j + 4, per_lane, 4)), state[j] * values[j]) for j in range(4)
-        ]
-        return warp_reduce((chains[0] + chains[1]) + (chains[2] + chains[3]), masks=masks)
+    def token_step(token: UOp, state: list[UOp]) -> tuple[list[UOp], list[UOp]]:
+        """One token: (its stores, the state after it)."""
+        keys = [k[kh, token, col].load() for col in cols]
+        queries = [q[kh, token, col].load() for col in cols]
 
-    decay = alpha[bh, token].load()
-    value, rate, qk = v[bh, token, row].load(), beta[bh, token].load(), kq[kh, token].load()
-    delta = (value - decay * dot(keys)) * rate
-    out = core[bh, token, row.valid((lane % span).eq(0))].store(decay * dot(queries) + delta * qk)
-    update = current.store(UOp.stack(*(state[c] * decay + delta * keys[c] for c in range(per_lane))))
-    kept = []
-    if keep is not None:  # each operand once: the first value head of a key head, the first row of its tile
-        kq_, kk_, kv_, kb_, ka_, kd_ = keep
-        rows_cap = int(kv_.shape[-2])
-        kq_, kk_ = (x.reshape(key_heads or batch * heads, rows_cap, key_dim) for x in (kq_, kk_))
-        kv_ = kv_.reshape(batch * heads, rows_cap, value_dim)
-        kb_, ka_ = (x.reshape(batch * heads, rows_cap) for x in (kb_, ka_))
-        kd_ = kd_.reshape(key_heads or batch * heads, rows_cap)
-        first_row = (bh_tile % tiles).eq(0) & (lane // span).eq(0)
-        owner = first_row & (bh < key_heads) if key_heads else first_row
-        kept += [kq_[kh, token, col.valid(owner)].store(x) for col, x in zip(cols, queries, strict=True)]
-        kept += [kk_[kh, token, col.valid(owner)].store(x) for col, x in zip(cols, keys, strict=True)]
-        kept.append(kv_[bh, token, row.valid((lane % span).eq(0))].store(value))
-        lead = first_row & lane.eq(0)
-        kept += [kb_[bh, token.valid(lead)].store(rate), ka_[bh, token.valid(lead)].store(decay)]
-        kept.append(kd_[kh, token.valid(owner & lane.eq(0))].store(qk))
-    step = UOp.group(out, update, *kept).end(step_index)
+        def dot(values: list[UOp]) -> UOp:  # four chains in the lane, then the row's lanes
+            chains = [
+                sum((state[c] * values[c] for c in range(j + 4, per_lane, 4)), state[j] * values[j]) for j in range(4)
+            ]
+            return xor_reduce((chains[0] + chains[1]) + (chains[2] + chains[3]), masks)
+
+        decay = alpha[bh, token].load()
+        value, rate, qk = v[bh, token, row].load(), beta[bh, token].load(), kq[kh, token].load()
+        delta = (value - decay * dot(keys)) * rate
+        out = core[bh, token, row.valid((lane % span).eq(0))].store(decay * dot(queries) + delta * qk)
+        new = [state[c] * decay + delta * keys[c] for c in range(per_lane)]
+        kept = []
+        if keep is not None:  # each operand once: the first value head of a key head, the first row of its tile
+            kq_, kk_, kv_, kb_, ka_, kd_ = keep
+            rows_cap = int(kv_.shape[-2])
+            kq_, kk_ = (x.reshape(key_heads or batch * heads, rows_cap, key_dim) for x in (kq_, kk_))
+            kv_ = kv_.reshape(batch * heads, rows_cap, value_dim)
+            kb_, ka_ = (x.reshape(batch * heads, rows_cap) for x in (kb_, ka_))
+            kd_ = kd_.reshape(key_heads or batch * heads, rows_cap)
+            first_row = (bh_tile % tiles).eq(0) & (lane // span).eq(0)
+            owner = first_row & (bh < key_heads) if key_heads else first_row
+            kept += [kq_[kh, token, col.valid(owner)].store(x) for col, x in zip(cols, queries, strict=True)]
+            kept += [kk_[kh, token, col.valid(owner)].store(x) for col, x in zip(cols, keys, strict=True)]
+            kept.append(kv_[bh, token, row.valid((lane % span).eq(0))].store(value))
+            lead = first_row & lane.eq(0)
+            kept += [kb_[bh, token.valid(lead)].store(rate), ka_[bh, token.valid(lead)].store(decay)]
+            kept.append(kd_[kh, token.valid(owner & lane.eq(0))].store(qk))
+        return [out, *kept], new
+
+    # a prefill call takes `unroll` tokens an iteration (the state carried in registers between them; the copy of
+    # the state the compiler makes at the end of an iteration, and the loop's address arithmetic, once for them),
+    # then the tokens left over one by one
+    unroll = UNROLL if keep is None and base is None and count >= UNROLL_MIN else 1
+    passes, left = divmod(count, unroll)
+    step: UOp | None = None
+    if passes:
+        step_index = UOp.range(passes, 2)
+        state = [current.after(step_index)[c].load() for c in range(per_lane)]
+        outs: list[UOp] = []
+        for u in range(unroll):
+            done, state = token_step(step_index * unroll + first + u, state)
+            outs += done
+        step = UOp.group(*outs, current.store(UOp.stack(*state))).end(step_index)
+    for extra in range(left):
+        ready = current if step is None else current.after(step)
+        state = [ready[c].load() for c in range(per_lane)]
+        done, state = token_step(UOp.const(first + passes * unroll + extra, dtypes.weakint), state)
+        step = UOp.group(*done, ready.store(UOp.stack(*state)))
+    assert step is not None
     stores = [dst[bh, row, col].store(current.after(step)[c].load().cast(dst.dtype)) for c, col in enumerate(cols)]
     stores += base_stores
     name = f"gated_delta_span{span}" + ("_shared" if key_heads else "") + ("_kept" if keep is not None else "")
