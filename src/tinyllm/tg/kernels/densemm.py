@@ -45,6 +45,13 @@ MIN_ROWS = 16  # fewer rows go to the decode kernel
 # Smaller layers stay on the decode kernel at every row count: the DeltaNet gate projections (16 to 48 outputs),
 # whose results feed exponentials, keep fp32 activations there, and they are too small to gain anything here.
 MIN_OUT_FEATURES = 256
+# BF16/F16 layers from this many outputs in calls of at least DENSE_ROWS rows: Flash-Next's indexer key projection
+# (2,560 -> 128) at 2,048 rows takes 0.186 ms here against 0.710 on the decode kernel (tools/prefill_kernel_check.py
+# --type bf16), 4.6 ms of a 2,048-row call. Smaller calls keep MIN_OUT_FEATURES: the indexer's keys round differently
+# here, which moves near-tie selections, and on the 32-row calls of the golden records that changed a greedy token on
+# a long prompt. F32 layers keep MIN_OUT_FEATURES: their few-output layers (the DeltaNet decay and rate, 2,560 -> 48)
+# are no faster here than on the fp16 copy tinygrad's matrix-vector kernel reads, and would lose precision
+MIN_OUT_FEATURES_DENSE, DENSE_ROWS = 128, 64
 # Overrides for experiments (tools/prefill_kernel_check.py); None selects by row count, see `_config`.
 GROUPS_PER_STEP: int | None = None
 MODE: str | None = None  # "bf16" or "f16", for BF16 weights
@@ -159,11 +166,11 @@ def _dense_wmma_kernel(
     )
 
 
-def serves(layer: Any, x: Tensor) -> bool:
+def serves(layer: Any, x: Tensor, min_out: int = MIN_OUT_FEATURES) -> bool:
     """Whether `dense_mm_linear` takes these rows: multiples of 16, at least MIN_ROWS, of a layer with at least
-    MIN_OUT_FEATURES outputs."""
+    `min_out` outputs."""
     tokens, out_features = int(prod(x.shape[:-1])), int(layer.out_features)
-    return tokens >= MIN_ROWS and tokens % 16 == 0 and out_features % 16 == 0 and out_features >= MIN_OUT_FEATURES
+    return tokens >= MIN_ROWS and tokens % 16 == 0 and out_features % 16 == 0 and out_features >= min_out
 
 
 def dense_mm_linear(layer: Any, x: Tensor) -> Tensor:

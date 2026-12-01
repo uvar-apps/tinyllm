@@ -68,7 +68,9 @@ _enabled: set[str] = set()
 
 def _dense(layer: Any, x: Tensor, fallback: Callable[[Any, Tensor], Tensor]) -> Tensor:
     """BF16/F16 layers: matrix cores for the rows dense_mm serves, the decode kernel for the others."""
-    if "dense_mm" in _enabled and densemm.serves(layer, x):
+    tokens = int(prod(x.shape[:-1]))
+    min_out = densemm.MIN_OUT_FEATURES_DENSE if tokens >= densemm.DENSE_ROWS else densemm.MIN_OUT_FEATURES
+    if "dense_mm" in _enabled and densemm.serves(layer, x, min_out):
         return densemm.dense_mm_linear(layer, x)
     return dense.dense_linear(layer, x) if "dense" in _enabled else fallback(layer, x)
 
