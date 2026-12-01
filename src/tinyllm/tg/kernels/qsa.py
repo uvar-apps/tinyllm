@@ -91,6 +91,7 @@ GROUP, WAVES_D = 4, 2  # rows of a group; waves sharing out the output dimension
 GROUP_MIN_ROWS = 64  # fewer rows (decode, the speculative verify) keep the one-row kernel
 SCORES_MMA = True  # prefill scores on the matrix cores (`_scores_mma`), from rows of whole SCORE_TILE tiles
 SCORE_TILE = 64  # rows and blocks of a workgroup's tile of scores
+QUERIES = True  # prefill: the attention's queries normalised, rotated and laid out in one kernel (`_queries_kernel`)
 TILE_REF = 40.0  # most a grouped tile's reference (its maximum) is held below the running maximum
 GRID = {"head": 0, "split": 1, "row": 2}  # range ids of the attention kernel's grid axes
 NO_SCORE = 0x7F800001  # the bits after +inf: no score is at least this
@@ -883,15 +884,20 @@ def union(sel: Tensor, q_first: Any, rows: Any, kpool: int, topb: int, blocks: i
     return out[0], out[1], out[2]
 
 
-def attend(q: Tensor, cache_kv: Tensor, sel: Tensor, q_first: Any, rows: Any, kpool: int, topb: int) -> Tensor:
+def attend(
+    q: Tensor, cache_kv: Tensor, sel: Tensor, q_first: Any, rows: Any, kpool: int, topb: int, qg: Tensor | None = None
+) -> Tensor:
     """Attention of `q` (B, H, padded rows, D) over the positions each row's list names in `cache_kv`
-    (2, B, H_KV, N, D) half: (B, H, padded rows, D) float32."""
+    (2, B, H_KV, N, D) half: (B, H, padded rows, D) float32. With `qg`, the grouped kernel takes the queries in its
+    own layout from there (`_queries_kernel`), and q gives only the shape."""
     B, H, R, D = q.shape
     H_KV = int(cache_kv.shape[2])
     group = H // H_KV
     if GROUPED and R >= GROUP_MIN_ROWS and R % GROUP == 0 and (GROUP * group) % WMMA_M == 0 and not _is_rdna4(q.device):
         ulist, umask, ulen = union(sel, q_first, rows, kpool, topb, int(cache_kv.shape[3]) // kpool + 1)
-        qg = q.half().reshape(B, H_KV, group, R, D).permute(0, 1, 3, 2, 4).reshape(B * H_KV, R * group, D).contiguous()
+        if qg is None:
+            qg = q.half().reshape(B, H_KV, group, R, D).permute(0, 1, 3, 2, 4).reshape(B * H_KV, R * group, D)
+            qg = qg.contiguous()
         out = Tensor.empty(B, H, R, D, dtype=dtypes.float32, device=q.device)
         fxn = functools.partial(_attend_group, q_first=q_first, rows=rows, kpool=kpool, rdna4=False)
         return Tensor.custom_kernel(out, qg, _bound(cache_kv, q_first, rows), ulist, umask, ulen, fxn=fxn)[0]
@@ -974,7 +980,8 @@ def _attention(block: Any, x: Tensor, start_pos: tuple[Any, ...]) -> Tensor:
     if isinstance(T, UOp):  # symbolic chunk: pad the rows to the static maximum; garbage rows are sliced off
         iq, q = iq.pad_to((B, R, idx.n_heads, idx.head_dim)), q.pad_to((B, cfg.n_heads, R, cfg.head_dim))
     sel = select(iq.float().contiguous(), blk, pos, T, kpool, topb)
-    attn = attend(q, assigned_kv, sel, pos, T, kpool, topb)
+    qg = _queries(block, proj, start_pos, T, R) if proj is not None else None
+    attn = attend(q, assigned_kv, sel, pos, T, kpool, topb, qg)
     out = block.attn_output
     # the output projection reads its activations by tile when it is a layer of the tiled kernel (gemm.py)
     tiled = proj is not None and int(B) == 1 and cfg.head_dim % WARP_SIZE == 0
@@ -989,6 +996,57 @@ def _attention(block: Any, x: Tensor, start_pos: tuple[Any, ...]) -> Tensor:
         attn = attn[:, :, :T]
     attn = attn.transpose(1, 2).reshape(B, T, -1)
     return out(attn if gate is None else attn * gate.sigmoid())
+
+
+@functools.cache
+def _queries_kernel(
+    qg: UOp, proj: UOp, weight: UOp, freqs: UOp, q_first: Any, heads: int, group: int, dim: int, rope: int, eps: float
+) -> UOp:
+    """The grouped attention's queries qg (KV heads, rows * group, dim) half from the query projection proj (rows,
+    heads * 2 * dim) float32 (each head's query, then its output gate): each head RMS-normalised over its dims
+    (`weight`), rotated on its first `rope` dims at its row's position (cos, then sin, in `freqs`), as tinygrad's
+    `attn_q_norm` and `apply_rope` compute them, and laid out as `attend` lays them out. A wave a head of a row,
+    dimension lane + 32 i in lane `lane`, so a rotary pair (d, d + 32) is in one lane. tinygrad took two passes
+    over the 100 MB projection (the norm's sums, then the rest): 2.2 ms a layer at 2,048 rows."""
+    q_first = _unbind(q_first)
+    T = proj.shape[0]
+    per, waves = dim // WARP_SIZE, 8
+    assert rope == 2 * WARP_SIZE and dim % WARP_SIZE == 0 and heads % waves == 0 and heads % group == 0
+    row, hb = UOp.range(T, 0, AxisType.GLOBAL), UOp.range(heads // waves, 1, AxisType.GLOBAL)
+    wave, lane = UOp.range(waves, 2, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+    h = hb * waves + wave
+    dims = [lane + WARP_SIZE * i for i in range(per)]
+    xs = [proj[row, h * 2 * dim + d].load() for d in dims]
+    sq = warp_reduce(sum((x * x for x in xs[1:]), xs[0] * xs[0]), full_wave=True)
+    inv = (sq / dim + eps).rsqrt()
+    ys = [x * inv * weight[d].load() for x, d in zip(xs, dims, strict=True)]
+    cos, sin = freqs[q_first + row, lane].load(), freqs[q_first + row, lane + WARP_SIZE].load()
+    ys = [ys[0] * cos - ys[1] * sin, ys[1] * cos + ys[0] * sin, *ys[2:]]
+    g, j = h // group, h % group
+    stores = [qg[g, row * group + j, d].store(y.cast(dtypes.half)) for d, y in zip(dims, ys, strict=True)]
+    return UOp.group(*stores).end(wave, lane).end(row, hb).sink(arg=KernelInfo(name="qsa_queries", opts_to_apply=()))
+
+
+def _queries(block: Any, proj: Tensor, start_pos: tuple[Any, ...], T: Any, R: int) -> Tensor | None:
+    """`_queries_kernel` for this layer and call, or None where tinygrad's path stays (a symbolic row count, a batch,
+    calls the grouped kernel does not take, another layout of the norm or the rotary)."""
+    cfg = block.config
+    if not QUERIES or not isinstance(T, int) or int(proj.shape[0]) != 1 or T != R or R < GROUP_MIN_ROWS:
+        return None
+    if cfg.qk_norm != cfg.head_dim or not cfg.attn_output_gate or cfg.rope_dim != 2 * WARP_SIZE:
+        return None
+    heads, kv_heads, dim = cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
+    group = heads // kv_heads
+    if dim % WARP_SIZE or heads % 8 or R % GROUP or (GROUP * group) % WMMA_M or _is_rdna4(proj.device):
+        return None
+    norm = block.attn_q_norm
+    qg = Tensor.empty(kv_heads, T * group, dim, dtype=dtypes.half, device=proj.device)
+    fxn = functools.partial(
+        _queries_kernel, q_first=start_pos[0], heads=heads, group=group, dim=dim, rope=cfg.rope_dim, eps=norm.eps
+    )
+    weight, freqs = norm.weight.float().contiguous(), block.freqs_cis.float().contiguous()
+    flat = proj.float().contiguous().reshape(T, heads * 2 * dim)  # contiguous first: no copy
+    return Tensor.custom_kernel(qg, _bound(flat, start_pos[0]), weight, freqs, fxn=fxn)[0]
 
 
 @functools.cache
