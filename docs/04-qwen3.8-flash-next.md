@@ -1548,6 +1548,42 @@ The whole call varies by a few ms between runs; the kernels' own times are stead
 
 **Not done:** the experts' weighted sum (0.70 ms a block) could go into the next block's norm kernel too, which would then read the 10 experts' fp16 rows instead of their sum. By the bytes, about 0.2 ms a block.
 
+### Smaller prefill kernels (2026-12-01 and 02)
+
+**Where a 2,048-row call at 16,384 positions stood** after the attention and stream work: 1,632 ms on the GPU against Gufo's 1,200 (its published pp2048 at 16k, 1,707 tok/s). The gap is spread over every part (estimates of Gufo's parts from its published breakdown): attention about 125 ms, the dense layers about 85, DeltaNet 64, the mixers about 57, the experts 20–35. Each step below was measured in the model (`trace2048`), checked against the logits of a long prefill, the 12 AMD golden records and the Flash-Next prefill tests, and committed alone.
+
+| Step | Commit | Kernel time in a call | Note |
+|---|---|---|---|
+| The indexer's scores on the matrix cores | daba1f9 | 44.2 -> 12.6 ms | fp16 high and low parts, three products each; 2e-6 of float64 |
+| The router on narrow tiles | 45bd8a5 | 32.2 -> 21.7 ms | twice the workgroups, the same sums |
+| The attention's queries in one kernel | 0879806 | 27.7 -> 7.7 ms | the norm, the rotary and the layout of the grouped kernel |
+| The grouped attention's row sums with DPP | 1c67e0f | 140.8 -> 128.9 ms | the same lanes in the same order: the same bits |
+| The indexer's key projection on the matrix cores | 6af63b8 | 15.3 -> 10.7 ms | calls of 64 rows or more |
+| The DeltaNet scan two tokens an iteration, DPP sums | 0c00a1a | 107.1 -> 87.9 ms | stretches of 64 tokens or more |
+
+**The whole call:** 1,632 -> 1,544 ms busy on the GPU (1,326 tok/s). With the attention and stream work, from 1,735 ms (1,180 tok/s) on the morning of 2026-12-01.
+
+**Details:**
+- **The scores** were a thread a score in fp32, reading a block's 128 keys again for every row from L2: 4.8 GB a layer, 2.8 ms. The new kernel takes 64 rows x 64 blocks a workgroup, the keys in local memory once. Plain fp16 products would have been 1e-3 off, which `qsa_check` (1e-5 of a row's largest score) rejects and which moves near-tie selections; each value is split into an fp16 part and what it misses, and three matrix products (high x high, high x low, low x high) give 2e-6. 65,535 of 65,536 listed blocks are the same. `qsa_check` called the old kernel directly; it now runs the one `select` chooses.
+- **The router** (F32, 2,560 -> 512) is never split (a split sums in another order and moves the logits). With 64 outputs a tile instead of 128 it has twice the workgroups and each output sums in the same order. 128-row tiles as well were slower.
+- **The indexer's key projection** (BF16, 128 outputs) was below the matrix-core loop's 256-output minimum. Taken in every call, it moved both Flash-Next golden records (near-tie selections on the long-code prompt; a greedy token on UD-Q4_K_XL), so calls under 64 rows keep the decode kernel. The DeltaNet decay and rate (F32, 48 outputs) gain nothing there: tinygrad's matrix-vector kernel already reads an fp16 copy (0.19 ms).
+- **The DeltaNet scan**, traced (SQTT): bound by instruction issue, 85% of the traced SIMD's cycles, 218 instructions a token and wave. 32 of them copied the state between registers: the compiler updated it in the registers the next token's loads write. Two tokens an iteration take the copy and the loop's address arithmetic once for both (172 a token); the scan then waits on latency, and DPP sums for a row's four lanes help (167 a token, 4.75M -> 3.84M cycles). DPP alone gave nothing in the model: a first single run of the scan alone had suggested 14%, and back-to-back runs showed it was clock noise.
+
+**Tried, not kept:**
+- **The scan's state divided by a running product of the decays**, so an update is one multiply-add a value instead of a multiply and a multiply-add: correct without renormalisation, but the product underflows over long stretches, and renormalising needs a branch that tinygrad's kernels cannot express (gated stores to registers fail its verification; a loop bounded by a value from inside the token loop computed wrong results). Without a branch, the select costs what the trick saves.
+- **The scan four tokens an iteration:** 187 instructions a token, the registers run short.
+- **The streams' up projection (`gemm_q8_0_mix_tiles`, 61 ms)**, traced: latency-bound, 27% issue; its 320 inputs make ten steps a workgroup, each waiting about 700 cycles for its weights and 1,100 at the barrier. 128-row tiles (twice the workgroups) were slower: 1,155 -> 1,470 us alone.
+- **The update-and-norm kernel**: tinygrad's trace decoder fails on one of its instructions ("35 is not a valid InstOp"). It runs at memory speed already (231 MB a call in 1.34 ms).
+
+**Correction:** the plan of 2026-12-01 counted 3 GB for fp16 copies of the dense weights. The Q8_0 dense layers prefill uses hold 3.6 billion weights, so fp16 copies would add about 7 GB beside the Q8_0 ones decoding reads. The main Q8_0 matrix kernel already reaches 36 TFLOPS (11.8 TFLOP in 325 ms), against the 39–48 Gufo reports for fp16: about 35 ms to gain.
+
+**What is left:** none of the remaining items is large by itself, and several need what tinygrad's kernels lack:
+- The grouped attention, rebuilt along Gufo's lines (16-key tiles, the next tile's K and V prefetched into registers, two barriers a tile): perhaps 30–60 ms; registers and local memory are near their limits in today's layout.
+- The DeltaNet values computed in the scan (about 12 ms): the order of the convolution state's writes changes, padded calls and checkpoints included.
+- The experts' weighted sum in the next block's norm kernel (about 12 ms): the experts' output needs a buffer the caller provides, as the streams have.
+- The top-512 selection (17.7 ms): a radix select would read the scores half as often, but needs local-memory atomics, which tinygrad's kernels lack.
+- fp16 dense weights: about 35 ms for 7 GB.
+
 ## 16. Start-up: programs kept between starts (2026-11-27)
 
 A start of the server compiled for 22 minutes with every kernel's binary and every tuning result already in tinygrad's caches. The programs are now saved after that and loaded at the next start: the server is ready 65 s after it is launched, of which 40 s load the model. Nothing about the programs changes, and the outputs are the same bit for bit. It applies to every model the server runs, not only this one.
