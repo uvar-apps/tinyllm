@@ -224,7 +224,10 @@ def main(args: argparse.Namespace) -> int:
     server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, log_level="warning", lifespan="off"))
     http = threading.Thread(target=server.run, name="http", daemon=True)
     http.start()
-    stretch = f", YaRN {yarn.mode} at {yarn.largest(runner.max_context):g} over {yarn.native}" if yarn else ""
+    most = f"up to {yarn.largest(runner.max_context):g}" if yarn and yarn.mode == "dynamic" else ""
+    stretch = (
+        f", YaRN {yarn.mode} {most or f'at {yarn.largest(runner.max_context):g}'} over {yarn.native}" if yarn else ""
+    )
     log.info("serving %s on http://%s:%d/v1 (context %d%s)", name, args.host, args.port, runner.max_context, stretch)
     signal.signal(signal.SIGTERM, lambda *_: engine.stop())  # what service managers send; Ctrl-C raises below
     try:
@@ -249,10 +252,12 @@ def add_parser(sub: Any) -> None:
     )
     sp.add_argument(
         "--yarn",
-        choices=("fixed",),
+        choices=("fixed", "dynamic"),
         default=None,
-        help="hold --ctx tokens past the model's native context by YaRN: 'fixed' stretches every position by "
-        "ctx / native (as llama.cpp's --rope-scaling yarn), requests within the native context included",
+        help="hold --ctx tokens past the model's native context by YaRN. 'dynamic' keeps the native rotation "
+        "while a conversation fits the native context and past it stretches positions by the smallest whole "
+        "factor that covers them, at most ctx / native (as Gufo's --enable-yarn); 'fixed' stretches every "
+        "position by ctx / native, requests within the native context included (as llama.cpp's --rope-scaling yarn)",
     )
     sp.add_argument("--host", default="127.0.0.1", help="address to listen on (default: %(default)s)")
     sp.add_argument("--port", type=int, default=8000)

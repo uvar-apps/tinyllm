@@ -115,6 +115,7 @@ class UpstreamRunner:
         held = len(self.tokens)
         if 0 < held < n and common_prefix(self.tokens, prompt) == held:
             self._fed = self.reused = held
+            self.session.yarn_reach = n  # dynamic YaRN takes the factor of the whole prompt (tinyllm.tg.yarn)
             return held
         self._settle()
         ids = np.asarray(prompt, dtype=np.int64)
@@ -128,6 +129,7 @@ class UpstreamRunner:
             self.tokens, self._last_checkpoint = [], 0
         self._jumps = [(at, found[pos]) for at, pos in jumps]
         self._fed, self.reused = start, n - run
+        self.session.yarn_reach = n
         return start
 
     def forget(self) -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -71,7 +72,7 @@ def _kv(**more: object) -> dict[str, object]:
 def test_check_takes_a_context_past_the_native_one_only_through_yarn() -> None:
     assert tl_yarn.check(_kv(), NATIVE, None) is None
     assert tl_yarn.check(_kv(), 32768, None) is None
-    with pytest.raises(ValueError, match="add --yarn fixed"):
+    with pytest.raises(ValueError, match="add --yarn dynamic"):
         tl_yarn.check(_kv(), NATIVE + 1, None)
     scaling = tl_yarn.check(_kv(), 409_600, "fixed")
     assert scaling == tl_yarn.Scaling(NATIVE, "fixed")
@@ -119,3 +120,102 @@ def test_reference_llama_cpp_takes_the_record_yarn() -> None:
     at = server.cmd.index("--rope-scaling")
     assert server.cmd[at : at + 6] == ["--rope-scaling", "yarn", "--rope-scale", "2.0", "--yarn-orig-ctx", "262144"]
     assert server.cmd[server.cmd.index("-c") + 1] == "524288"
+
+
+# ---- dynamic ----
+
+
+def test_dynamic_factor_is_native_then_the_smallest_whole_cover() -> None:
+    scaling, context = tl_yarn.Scaling(NATIVE, "dynamic"), 1_000_000  # at most 3.81...
+    assert tl_yarn.factor_for(scaling, context, 1) == 1.0
+    assert tl_yarn.factor_for(scaling, context, NATIVE) == 1.0
+    assert tl_yarn.factor_for(scaling, context, NATIVE + 1) == 2.0
+    assert tl_yarn.factor_for(scaling, context, 2 * NATIVE + 1) == 3.0
+    assert tl_yarn.factor_for(scaling, context, 3 * NATIVE + 1) == context / NATIVE
+    assert tl_yarn.factor_for(scaling, 409_600, 300_000) == 1.5625
+    assert tl_yarn.amended(_kv(), scaling, context) == {**_kv(), "qwen4exp.context_length": context}
+
+
+def _randn(shape: tuple[int, ...], seed: int) -> Any:
+    from tinygrad import Tensor
+
+    return Tensor(np.random.default_rng(seed).standard_normal(shape).astype(np.float32))
+
+
+def _rope(x: Any, table: Any) -> Any:
+    return tl_yarn.llm_model.apply_rope(x, table)
+
+
+def _ulps(a: np.ndarray, b: np.ndarray) -> float:
+    """The largest difference of two arrays of rotated halves (..., rope), in units of the last place of each rotary
+    pair's length in `b` (a rotation moves a pair's error between its two values)."""
+    b32 = b.astype(np.float32)
+    half = b32.shape[-1] // 2
+    length = np.hypot(b32[..., :half], b32[..., half:])
+    spacing = np.spacing(np.concatenate([length, length], axis=-1).astype(np.float16)).astype(np.float32)
+    return float(np.max(np.abs(a.astype(np.float32) - b32) / np.maximum(spacing, 2.0**-24)))
+
+
+@pytest.mark.parametrize(("before", "after"), [(1.0, 2.0), (2.0, 4.0), (3.0, 1.0)])
+def test_rerotated_keys_are_keys_rotated_at_the_new_factor(before: float, after: float) -> None:
+
+    n, native = 4096, 1024
+    old = tl_yarn.table(DIM, n, BASE, None, before, native).realize()
+    new = tl_yarn.table(DIM, n, BASE, None, after, native).realize()
+    keys = _randn((1, 2, n, DIM), 1).realize()
+    stored = _rope(keys, old).cast("half")
+    turned = tl_yarn.rerotated(stored.float(), old, new).cast("half").numpy()
+    direct = _rope(keys, new).cast("half").numpy()
+    assert _ulps(turned, direct) <= 2  # within two halves' last places of keys written at the new factor
+
+
+def test_rotation_rewrites_tables_in_place_and_rotates_every_cached_key() -> None:
+    from types import SimpleNamespace
+
+    from tinygrad import Tensor
+
+    native, context, kpool, head = 256, 1024, 4, 128
+    scaling = tl_yarn.Scaling(native, "dynamic")
+    block = SimpleNamespace()
+    # the model's own native table, a hair off what `table` computes (tinygrad made it inside the first call)
+    made = tl_yarn.table(DIM, context + 31, BASE, None, 1.0, native) * (1 + 2.0**-20)
+    block.freqs_cis = made.contiguous().realize()
+    block.cache_kv = _randn((2, 1, 2, context, head), 2).cast("half").contiguous().realize()
+    cache_blk = _randn((1, 128, context // kpool), 3).contiguous().realize()
+    block.indexer = SimpleNamespace(idx=SimpleNamespace(kpool=kpool), cache_blk=cache_blk)
+    other = SimpleNamespace(freqs_cis=block.freqs_cis)  # a block of the same table that has no cache
+    buffers = [block.freqs_cis.uop.buffer, block.cache_kv.uop.buffer, cache_blk.uop.buffer]
+    native_table, kv, blk = block.freqs_cis.numpy(), block.cache_kv.numpy(), cache_blk.numpy()
+    rotation = tl_yarn.Rotation(scaling, context, DIM, BASE, lambda: [block, other])
+
+    rotation.ensure(native)
+    assert rotation.factor == 1.0 and rotation.changes == 0
+    rotation.ensure(10, reach=native + 1)  # the prompt being run ends past the native context
+    assert rotation.factor == 2.0 and rotation.changes == 1
+    assert [block.freqs_cis.uop.buffer, block.cache_kv.uop.buffer, cache_blk.uop.buffer] == buffers
+    two = tl_yarn.table(DIM, context + 31, BASE, None, 2.0, native).numpy()
+    np.testing.assert_array_equal(block.freqs_cis.numpy(), two)
+    old, new = Tensor(native_table[:context]), Tensor(two[:context])
+    expected = tl_yarn.rerotated(Tensor(kv[0, ..., :DIM]).float(), old, new).cast("half").numpy()
+    np.testing.assert_array_equal(block.cache_kv.numpy()[0, ..., :DIM], expected)
+    np.testing.assert_array_equal(block.cache_kv.numpy()[0, ..., DIM:], kv[0, ..., DIM:])  # past the rotary part
+    np.testing.assert_array_equal(block.cache_kv.numpy()[1], kv[1])  # the values
+    rows = slice(0, context, kpool)
+    turned = tl_yarn.rerotated(Tensor(blk[:, :DIM].transpose(0, 2, 1)), old[rows], new[rows]).numpy()
+    np.testing.assert_allclose(cache_blk.numpy()[:, :DIM], turned.transpose(0, 2, 1), rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(cache_blk.numpy()[:, DIM:], blk[:, DIM:])
+
+    rotation.ensure(3 * native + 1)
+    assert rotation.factor == 4.0  # at most context / native
+    rotation.ensure(5)  # a short request again: the model's own native table, bit for bit
+    assert rotation.factor == 1.0 and rotation.changes == 3
+    np.testing.assert_array_equal(block.freqs_cis.numpy(), native_table)
+    assert _ulps(block.cache_kv.numpy()[0, ..., :DIM], kv[0, ..., :DIM]) <= 4  # three rounds of rounding
+
+
+def test_rotation_waits_for_the_first_call() -> None:
+    from types import SimpleNamespace
+
+    rotation = tl_yarn.Rotation(tl_yarn.Scaling(256, "dynamic"), 1024, DIM, BASE, lambda: [SimpleNamespace()])
+    rotation.ensure(10, reach=900)
+    assert rotation.factor == 1.0 and rotation.changes == 0

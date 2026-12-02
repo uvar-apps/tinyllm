@@ -340,6 +340,15 @@ class UpstreamSession:
         self.reuse_logits = False
         self.pos = 0
         self.trace: list[StepRecord] = []
+        # `dynamic` YaRN: the factor follows the positions held (tinyllm.tg.yarn.Rotation); `yarn_reach` is where the
+        # prompt being run ends, which the runner sets before running it (0: the positions of each call)
+        cfg = self.model.config
+        self._rotation = (
+            tl_yarn.Rotation(yarn, self.max_context, cfg.rope_dim, cfg.rope_theta, self._attention_blocks)
+            if yarn is not None and yarn.mode == "dynamic"
+            else None
+        )
+        self.yarn_reach = 0
         # Qwen3.8-Flash-Next's n-gram embedding (tinygrad's PLELayer): each position's rows are copied out of the
         # table on the host before the call that reads them, from the ids fed up to there (`_feed_ple`)
         ple = self.model.config.ple
@@ -398,10 +407,28 @@ class UpstreamSession:
 
     def reset(self) -> None:
         """Start over at position 0. Upstream clears recurrent state itself when a call starts there."""
-        self.pos, self._sampled = 0, None
+        self.pos, self._sampled, self.yarn_reach = 0, None, 0
         self._history.clear()
         if self.speculative:
             self._restore_row, self._spec_prev, self._copy_pause, self._copy_prev = None, None, 0, (False, False)
+
+    # ---- dynamic YaRN (tinyllm.tg.yarn) ----
+
+    def _attention_blocks(self) -> list[Any]:
+        """The blocks with an attention cache: the model's and the MTP block's."""
+        return [b for b in [*self.model.blk, self.mtp] if b is not None and hasattr(b, "cache_kv")]
+
+    @property
+    def yarn_factor(self) -> float:
+        """The factor positions are rotated with now: 1 without YaRN or within the native context."""
+        if self._rotation is not None:
+            return self._rotation.factor
+        return self.yarn.largest(self.max_context) if self.yarn is not None else 1.0
+
+    def _stretch(self, end: int) -> None:
+        """Before a call that holds `end` positions: the factor `dynamic` YaRN takes for them (or `yarn_reach`)."""
+        if self._rotation is not None:
+            self._rotation.ensure(end, self.yarn_reach)
 
     # ---- recurrent-state checkpoints (tinyllm.runner.checkpoints) ----
 
@@ -947,6 +974,7 @@ class UpstreamSession:
             raise ValueError(f"a cycle of {self.speculative_rows} tokens does not fit the context")
         if self._spec_prev is None:
             raise ValueError("speculate needs a prefill first")
+        self._stretch(self.pos + self.speculative_rows)
         GlobalCounters.reset()
         start = time.perf_counter()
         self._settle()
@@ -1220,6 +1248,7 @@ class UpstreamSession:
             raise ValueError("prefill needs at least one token")
         if end >= self.max_context:
             raise ValueError(f"{end} tokens do not fit a context of {self.max_context}")
+        self._stretch(end)
         ids = np.asarray(tokens, dtype=np.int32)
         # the token after each one, for the MTP block's KV: the prompt's next, then `following` (0 if not known)
         after = np.append(ids[1:], np.int32(0 if following is None else following))
@@ -1298,6 +1327,7 @@ class UpstreamSession:
         """
         if self.pos + 1 >= self.max_context:
             raise ValueError(f"context of {self.max_context} tokens is full")
+        self._stretch(self.pos + 1)
         if tokens is None:
             if self._sampled is None:
                 raise ValueError("no previously sampled tokens to continue from")
@@ -1328,6 +1358,7 @@ class UpstreamSession:
             raise ValueError("decode_sampled needs a one-row session in logits mode")
         if self.pos + 1 >= self.max_context:
             raise ValueError(f"context of {self.max_context} tokens is full")
+        self._stretch(self.pos + 1)
         GlobalCounters.reset()
         start = time.perf_counter()
         if self._io is None:

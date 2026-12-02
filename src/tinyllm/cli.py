@@ -111,7 +111,9 @@ def build_parser() -> argparse.ArgumentParser:
     op.add_argument("--decode", type=int, default=16, help="tokens to generate per prompt (default: %(default)s)")
     op.add_argument("--ctx", type=int, default=1024)
     op.add_argument("--topk", type=int, default=8)
-    op.add_argument("--yarn", choices=("fixed",), default=None, help="a --ctx past the model's native one, by YaRN")
+    op.add_argument(
+        "--yarn", choices=("fixed", "dynamic"), default=None, help="a --ctx past the model's native one, by YaRN"
+    )
     op = osub.add_parser("check", help="recapture and compare with a stored record")
     op.add_argument("golden")
     op.add_argument("--model", help="model path (default: located by the file name stored in the record)")
