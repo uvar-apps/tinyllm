@@ -1630,7 +1630,10 @@ The 384- and 640-row rows are with the split-K change below; before it they were
 
 - The run's median request is among those that kept their program, so the median first token did not move; the requests that changed program gained what the table above predicts.
 - Request 23 (1,209 rows, the unchanged 1,280-row program) took 45–50 ms longer in both seeds. Not explained; the n-gram rows read from the drive with 0.94 GB less page cache are one candidate.
-- Decode rounds did not slow (76.0 → 72.2 and 74.1 → 73.4 ms, by cycle). The decode rates moved (median 56.4 → 57.1 and 56.1 → 52.1 tok/s) because the new programs round differently, every reply was resampled, and acceptance follows the replies (63.8 → 56.9% and 61.2 → 57.9%).
+- **Decode did not slow.** A cycle took 76.0 → 72.2 and 74.1 → 73.4 ms (weighted by cycles). The new programs round differently, so the replies were resampled:
+  - per request, the decode rate's median 56.4 → 57.1 and 56.1 → 52.1 tok/s, its token-weighted rate 58.4 → 52.2 and 55.8 → 52.7;
+  - the token-weighted drop is request 2's reply: 5,726 → 7,739 tokens at 45.3 tok/s (seed 1000). Without request 2 the rate is 57.2 → 59.2 and 56.0 → 55.9;
+  - acceptance per request, paired: +1.9 points on average for the requests that changed program and −3.4 for the others (standard deviation 10–14 points, 30 requests each). The new programs do not draft worse.
 
 **What is left of the padding:**
 - Up to 127 rows a call are still padding.
