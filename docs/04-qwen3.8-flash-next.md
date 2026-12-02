@@ -1584,6 +1584,59 @@ The whole call varies by a few ms between runs; the kernels' own times are stead
 - The top-512 selection (17.7 ms): a radix select would read the scores half as often, but needs local-memory atomics, which tinygrad's kernels lack.
 - fp16 dense weights: about 35 ms for 7 GB.
 
+**Against Gufo, corrected (2026-12-02):** Gufo's 1,707 tok/s at 16k is measured on its own benchmark prompt, where 66% of a layer's experts are active. On code 85% are, and its expert time scales from 388 to 480–500 ms. On code a 2,048-row call would take Gufo about 1,300 ms, so the gap at 1,544 ms is about 16%, not 36%. On the same basis the attention rebuild above is worth perhaps 15–20 ms, not 30–60. The first-token time on the user's requests is the measure that matters, and there the padding rows weigh more than any single kernel (below).
+
+### Fewer padding rows (2026-12-02)
+
+**Why.** A prompt's last stretch runs as one call padded to a program's length ("One call for a prompt's last stretch"), and the programs came every 256 rows. On the pi replay the last call carried 136 padding rows on average. A program's cost follows its length more than its real rows: the dense layers, the mixers and tinygrad's own kernels compute every row, and only the experts and the attention follow the real rows.
+
+**Busy GPU time of a last call at position 24,576** (`sizes_trace`, the server's BEAM 2):
+
+| Program | Fewest real rows | All real rows |
+|---|---|---|
+| 384 | 447 ms (257 rows) | 477 |
+| 512 | 547 (385) | 560 |
+| 640 | 629 (513) | 670 |
+| 768 | 753 (641) | 781 |
+| 896 | 829 (769) | 862 |
+| 1,024 | 891 (897) | 932 |
+| 1,152 | 980 (1,025) | 1,003 |
+| 1,280 | 1,075 (1,153) | 1,132 |
+
+The 384- and 640-row rows are with the split-K change below; before it they were 496/524 and 664/698.
+
+**What was built** (525a213):
+- **Programs of 384, 640 and 896 rows** beside the multiples of 256 (`STATIC_SIZES`). The planner (`prefill_call`) takes the shortest program whose checkpoint row is the one the real rows give.
+- **The checkpoint stays on the grid.** A padded call keeps its state at the grid's last position before its end (`checkpoint_row`): row 512 of a 640-row call, as of a 768-row one. A resumed request still makes a fresh one's calls.
+- **Split-K for calls of 128-row blocks.** Calls that 256 does not divide use 128-row tiles, and the GEMM split them until 320 workgroups, a figure measured on the 27B's 128-row calls. At 384 rows that split the 2,560-output layers in eight, and tinygrad's sums of the splits took 46 ms of the call against 14 at 512 rows. Calls of more than one 128-row block now split until 80 workgroups, as 256-row blocks do: the 384-row call takes 447 ms instead of 496 (160 workgroups: 460), the 640-row one 629 instead of 664.
+- **Memory:** each program holds about 0.47 MB a row of its own buffers, 0.94 GB for the three. Building them adds about 130 s to the first start after a change (883 s against 754).
+- **Not built:** a 1,152-row program saves 37–71 ms against 1,280 but serves one of the 29 requests, for 520 MB.
+
+**Checks:**
+- `tools/padded_call_check.py` at 384 and 896 rows, and at 640 in the GPU test: the states within 3–12% of one row's change, the same greedy tokens.
+- The Flash-Next checkpoint tests (`checkpoint_check --mtp find`).
+- The logits of a long prefill: the same bits (the 2,048- and 1,792-row programs do not change).
+- The 12 AMD golden records.
+
+**On the pi replay** (both seeds, against f6ea38b the same morning, the same prompts and cached lengths):
+
+| | Seed 1000 | Seed 2000 |
+|---|---|---|
+| The 14 requests whose last call changed program: first token, median change | −76 ms | −63 ms |
+| Their median first token | 0.832 → 0.758 s | 0.820 → 0.757 s |
+| The other 15: median change | +2 ms | +16 ms |
+| All 29 after the first: mean change | −35 ms | −20 ms |
+| All 29: median first token | 0.833 → 0.830 s | 0.825 → 0.834 s |
+
+- The run's median request is among those that kept their program, so the median first token did not move; the requests that changed program gained what the table above predicts.
+- Request 23 (1,209 rows, the unchanged 1,280-row program) took 45–50 ms longer in both seeds. Not explained; the n-gram rows read from the drive with 0.94 GB less page cache are one candidate.
+- Decode rounds did not slow (76.0 → 72.2 and 74.1 → 73.4 ms, by cycle). The decode rates moved (median 56.4 → 57.1 and 56.1 → 52.1 tok/s) because the new programs round differently, every reply was resampled, and acceptance follows the replies (63.8 → 56.9% and 61.2 → 57.9%).
+
+**What is left of the padding:**
+- Up to 127 rows a call are still padding.
+- Skipping them needs kernels that stop at the real rows. The dense kernels can skip only whole row blocks, and tinygrad's generic kernels cannot skip at all.
+- The 1,280-row program is slow for its length: its dense layers take 340–365 ms against 290–300 at 1,152 rows. Five 256-row blocks give 100 workgroups of a 2,560-output layer, two rounds of the machine. 128-row blocks there might save about 30 ms.
+
 ## 16. Start-up: programs kept between starts (2026-11-27)
 
 A start of the server compiled for 22 minutes with every kernel's binary and every tuning result already in tinygrad's caches. The programs are now saved after that and loaded at the next start: the server is ready 65 s after it is launched, of which 40 s load the model. Nothing about the programs changes, and the outputs are the same bit for bit. It applies to every model the server runs, not only this one.
