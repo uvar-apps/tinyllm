@@ -47,6 +47,7 @@ from tinyllm.tg import mtp as tl_mtp
 from tinyllm.tg import ngram as tl_ngram
 from tinyllm.tg import programs as tl_programs
 from tinyllm.tg import speculative as spec
+from tinyllm.tg import yarn as tl_yarn
 from tinyllm.tg.dflash import DFlash
 from tinyllm.tg.kernels.moe_small import install_decoders
 from tinyllm.tg.kernels.topk import topk
@@ -218,8 +219,11 @@ class UpstreamSession:
         copy: int = 0,
         programs: str | Path | None = None,
         extend: int = 0,
+        yarn: tl_yarn.Scaling | None = None,
     ) -> None:
         self.rows, self.chunk, self.logits = rows, chunk, logits
+        # positions past the model's native context (tinyllm.tg.yarn): None holds at most the native context
+        self.yarn = yarn
         # the compiled programs, kept in the directory `programs` between starts (tinyllm.tg.programs); None
         # builds them at every start. The session itself and the n-gram row reader alias buffers from the host:
         # they create those here, in the constructor, and their attributes are not saved
@@ -246,25 +250,26 @@ class UpstreamSession:
             realize = not default_device().startswith("AMD")
         self.mtp: Any = None  # the MTP block, when it drafts
         self.dflash: Any = None  # the DFlash2 drafter, when it drafts
-        if speculative:
-            if not logits or rows != 1:
-                raise ValueError("speculative decoding needs a one-row session in logits mode")
-            if drafter is None:
-                self.model, self.kv, self.mtp = tl_mtp.load(str(model_path), max_context, realize)
-                if self.mtp is None and mtp_path is not None:  # the block ships in a file of its own
-                    self.mtp = tl_mtp.load_streams(self.model, str(mtp_path), realize)
-                if self.mtp is None:
-                    raise ValueError(f"{model_path} has no MTP block to draft with")
+        with tl_yarn.loading(yarn, max_context):  # the file's keys amended for YaRN as tinygrad reads them
+            if speculative:
+                if not logits or rows != 1:
+                    raise ValueError("speculative decoding needs a one-row session in logits mode")
+                if drafter is None:
+                    self.model, self.kv, self.mtp = tl_mtp.load(str(model_path), max_context, realize)
+                    if self.mtp is None and mtp_path is not None:  # the block ships in a file of its own
+                        self.mtp = tl_mtp.load_streams(self.model, str(mtp_path), realize)
+                    if self.mtp is None:
+                        raise ValueError(f"{model_path} has no MTP block to draft with")
+                else:
+                    self.model, self.kv = Transformer.from_gguf(str(model_path), max_context, realize=realize)
+                    self.dflash = DFlash.load(drafter, int(self.model.max_context))
+                    if speculative >= self.dflash.block_size:
+                        raise ValueError(f"DFlash2 drafts at most {self.dflash.block_size - 1} tokens per block")
+                    cfg = self.model.config
+                    if self.dflash.dim != cfg.dim or max(self.dflash.target_layers) >= cfg.num_blocks:
+                        raise ValueError(f"{drafter} was not made for {model_path}: width or layers differ")
             else:
                 self.model, self.kv = Transformer.from_gguf(str(model_path), max_context, realize=realize)
-                self.dflash = DFlash.load(drafter, int(self.model.max_context))
-                if speculative >= self.dflash.block_size:
-                    raise ValueError(f"DFlash2 drafts at most {self.dflash.block_size - 1} tokens per block")
-                cfg = self.model.config
-                if self.dflash.dim != cfg.dim or max(self.dflash.target_layers) >= cfg.num_blocks:
-                    raise ValueError(f"{drafter} was not made for {model_path}: width or layers differ")
-        else:
-            self.model, self.kv = Transformer.from_gguf(str(model_path), max_context, realize=realize)
         drafting = self.mtp is not None or self.dflash is not None
         self.speculative = speculative if drafting else 0  # K, the drafts per cycle
         forward = self._prefill_mtp if self.mtp is not None else self._prefill_dflash if self.dflash else None
@@ -380,6 +385,8 @@ class UpstreamSession:
             "dflash": self.dflash is not None,
             "checkpoints": self.checkpoints,
         }
+        if yarn is not None:
+            settings["yarn"] = [yarn.mode, yarn.native]
         if self.kernels:  # weights made once: the small float layers' fp16 copies, the Q8_0 layers' repacked arrays
             tl_kernels.hook.keep_f16(self.model, self.mtp, self.dflash)
             tl_kernels.hook.keep_q8r(self.model, self.mtp, self.dflash)

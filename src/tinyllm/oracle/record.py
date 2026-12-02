@@ -63,7 +63,7 @@ class OracleRecord:
     model: dict[str, Any]
     device_kind: str  # "amd", "cpu", ...
     tinygrad_rev: str | None
-    config: dict[str, int]
+    config: dict[str, Any]  # decode, max_context, chunk, topk; yarn {mode, native} when captured with it
     prompts: list[PromptRecord] = field(default_factory=list)
     schema: int = SCHEMA
 

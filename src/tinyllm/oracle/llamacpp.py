@@ -32,7 +32,14 @@ def default_server() -> Path:
 class ReferenceServer:
     """Context manager around a `llama-server` process."""
 
-    def __init__(self, model: Path, binary: Path | None = None, context: int = 2048, threads: int = 16) -> None:
+    def __init__(
+        self,
+        model: Path,
+        binary: Path | None = None,
+        context: int = 2048,
+        threads: int = 16,
+        yarn: dict[str, Any] | None = None,
+    ) -> None:
         self.binary = binary or default_server()
         if not self.binary.exists():
             raise FileNotFoundError(f"{self.binary} not found; run tools/build_ref_llamacpp.sh or set {ENV_SERVER}")
@@ -41,6 +48,9 @@ class ReferenceServer:
             self.port = int(s.getsockname()[1])
         self.cmd = [str(self.binary), "-m", str(model), "--host", "127.0.0.1", "--port", str(self.port)]
         self.cmd += ["-c", str(context), "-t", str(threads), "-ngl", "0", "-np", "1"]
+        if yarn:  # a record captured with YaRN (tinyllm.tg.yarn): the same factor and original context
+            factor = context / int(yarn["native"])
+            self.cmd += ["--rope-scaling", "yarn", "--rope-scale", repr(factor), "--yarn-orig-ctx", str(yarn["native"])]
         self.proc: subprocess.Popen[bytes] | None = None
 
     def __enter__(self) -> ReferenceServer:

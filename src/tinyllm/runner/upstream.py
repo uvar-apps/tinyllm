@@ -42,9 +42,11 @@ class UpstreamRunner:
         copy: int = 0,
         programs: str | Path | None = None,
         extend: int = 0,
+        yarn: Any = None,
     ) -> None:
         # `programs`: a directory the compiled programs are kept in between starts (tinyllm.tg.programs); `extend`:
-        # drafts a chain of the MTP block continues by when its drafts are sure (tinyllm.tg.upstream.EXTEND_GATE)
+        # drafts a chain of the MTP block continues by when its drafts are sure (tinyllm.tg.upstream.EXTEND_GATE);
+        # `yarn`: a tinyllm.tg.yarn.Scaling for a context past the model's native one
         self.spec_trace: str | None = None  # a file each draft-and-verify cycle appends a JSON line to
         self.session = UpstreamSession(
             model_path,
@@ -59,6 +61,7 @@ class UpstreamRunner:
             copy=copy,
             programs=programs,
             extend=extend,
+            yarn=yarn,
         )
         # where a new prompt that departs from the held tokens can resume (0 slots: only exact extensions)
         self.checkpoints = Checkpoints(self.session.checkpoints)

@@ -118,7 +118,9 @@ def main(args: argparse.Namespace) -> int:
     from tinyllm.server.app import ServerConfig, create_app
     from tinyllm.server.client import EngineClient
     from tinyllm.tg import programs as tl_programs
+    from tinyllm.tg import yarn as tl_yarn
     from tinyllm.tg.tokenizer import GGUFTokenizer
+    from tinyllm.weights import gguf
 
     start = time.perf_counter()
     drafter = Path(args.draft_model).expanduser() if args.draft_model else None
@@ -132,9 +134,14 @@ def main(args: argparse.Namespace) -> int:
     k = args.speculative if args.speculative is not None else default
     copy = args.copy if args.copy is not None else ARCH_COPY.get(arch, 0)
     extend = args.extend if args.extend is not None else ARCH_EXTEND.get(arch, 0)
+    context = args.ctx or default_context(path)
+    try:  # a context past the model's native one only through YaRN (tinyllm.tg.yarn)
+        yarn = tl_yarn.check(gguf.read(path, header_only=True).kv, context, args.yarn)
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
     runner = UpstreamRunner(
         path,
-        args.ctx or default_context(path),
+        context,
         chunk=chunk,
         speculative=k,
         drafter=drafter if k else None,
@@ -143,6 +150,7 @@ def main(args: argparse.Namespace) -> int:
         copy=copy if k and mtp else 0,
         programs=None if args.program_cache == "0" else args.program_cache or tl_programs.directory(),
         extend=extend if k and mtp else 0,
+        yarn=yarn,
     )
     if args.extend_gate is not None and hasattr(runner.session, "extend_gate"):
         runner.session.extend_gate = None if args.extend_gate == "off" else float(args.extend_gate)
@@ -216,7 +224,8 @@ def main(args: argparse.Namespace) -> int:
     server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, log_level="warning", lifespan="off"))
     http = threading.Thread(target=server.run, name="http", daemon=True)
     http.start()
-    log.info("serving %s on http://%s:%d/v1 (context %d)", name, args.host, args.port, runner.max_context)
+    stretch = f", YaRN {yarn.mode} at {yarn.largest(runner.max_context):g} over {yarn.native}" if yarn else ""
+    log.info("serving %s on http://%s:%d/v1 (context %d%s)", name, args.host, args.port, runner.max_context, stretch)
     signal.signal(signal.SIGTERM, lambda *_: engine.stop())  # what service managers send; Ctrl-C raises below
     try:
         engine.run()  # tinygrad's devices and JIT stay on this thread
@@ -237,6 +246,13 @@ def add_parser(sub: Any) -> None:
         type=int,
         default=None,
         help=f"context tokens (default: {DEFAULT_CTX}; the model's own, 262,144, for Qwen3.8-Flash-Next)",
+    )
+    sp.add_argument(
+        "--yarn",
+        choices=("fixed",),
+        default=None,
+        help="hold --ctx tokens past the model's native context by YaRN: 'fixed' stretches every position by "
+        "ctx / native (as llama.cpp's --rope-scaling yarn), requests within the native context included",
     )
     sp.add_argument("--host", default="127.0.0.1", help="address to listen on (default: %(default)s)")
     sp.add_argument("--port", type=int, default=8000)

@@ -29,11 +29,19 @@ def capture_session(session: Any, model: Path, prompts: list[dict[str, str]], de
     if session.rows != 1 or not session.logits:
         raise ValueError("oracle capture needs a single-row session in logits mode")
     tokenizer = session.tokenizer()
+    config: dict[str, Any] = {
+        "decode": decode,
+        "max_context": session.max_context,
+        "chunk": session.chunk,
+        "topk": topk,
+    }
+    if (yarn := getattr(session, "yarn", None)) is not None:  # positions stretched (tinyllm.tg.yarn)
+        config["yarn"] = {"mode": yarn.mode, "native": yarn.native}
     record = OracleRecord(
         model={"file": model.name, "bytes": model.stat().st_size, "fingerprint": fingerprint(model)},
         device_kind=tg.default_device().split(":")[0].lower(),
         tinygrad_rev=tg.TINYGRAD_REV,
-        config={"decode": decode, "max_context": session.max_context, "chunk": session.chunk, "topk": topk},
+        config=config,
     )
     for prompt in prompts:
         ids = [int(t) for t in tokenizer.encode(prompt["text"])]
@@ -59,11 +67,15 @@ def capture(
     chunk: int = 32,
     topk: int = 8,
     device: str | None = None,
+    yarn: dict[str, Any] | None = None,
 ) -> OracleRecord:
+    """`yarn`: {"mode", "native"} of a record's config, a context past the model's native one (tinyllm.tg.yarn)."""
     from tinyllm import device as device_mod
 
     device_mod.configure(device)
+    from tinyllm.tg import yarn as tl_yarn
     from tinyllm.tg.upstream import UpstreamSession
 
-    session = UpstreamSession(model, max_context, rows=1, chunk=chunk, logits=True)
+    scaling = tl_yarn.Scaling(int(yarn["native"]), str(yarn["mode"])) if yarn else None
+    session = UpstreamSession(model, max_context, rows=1, chunk=chunk, logits=True, yarn=scaling)
     return capture_session(session, model, prompts, decode, topk)
