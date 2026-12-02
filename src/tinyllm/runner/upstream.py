@@ -314,11 +314,20 @@ class UpstreamRunner:
         programs = self.session.programs
         spent: dict[str, float] = {}  # seconds by stage, over both passes: which programs a start pays for
 
+        def free_buffers() -> None:
+            """Return the buffers tinygrad keeps for reuse after they are freed: its cache is emptied only when an
+            allocation fails, which on an APU (memory shared with the host) comes after the kernel's OOM killer.
+            The first prefill pass leaves 5.4 GiB there (Qwen3.8-Flash-Next) that no later stage reuses."""
+            from tinygrad import Device
+
+            Device[default_device()].allocator.free_cache()
+
         def stage(name: str, run: Any, *args: Any) -> None:
             t = time.perf_counter()
             run(*args)
             synchronize()
             spent[name] = spent.get(name, 0.0) + time.perf_counter() - t
+            free_buffers()
 
         sampler = [1.0, 20, 0.95, 0.0, 0.5]
         rows, block = [sampler] * self.speculative_rows, [0] * self.copy

@@ -28,6 +28,7 @@ from tinygrad.llm.gguf import gguf_parse, gguf_shard
 from tinygrad.llm.kernels.amd import Linear
 from tinygrad.llm.model import GatedResidual, GroupedRMSNorm, Transformer, TransformerBlock
 
+from tinyllm.tg.embedding import lookup
 from tinyllm.tg.kernels import hc as tl_hc
 
 EMBED_APART = 16  # calls of 2 up to this many tokens look each one up on its own (`embed`)
@@ -37,12 +38,13 @@ def embed(model: Any, tokens: Tensor) -> Tensor:
     """`model.token_embd(tokens)` for tokens (B, T). tinygrad's embedding is a masked sum over the vocabulary that
     its scheduler turns into a gather for one token but not for a few: 8 tokens of Qwen3.8-Flash-Next's 248,320-row
     table took 540 us, eight one-token lookups 97 us, with the same values. Calls of up to EMBED_APART tokens (the
-    MTP block's 8-row catch-up, a verify of 8 or 16 rows) take the lookups one by one."""
+    MTP block's 8-row catch-up, a verify of 8 or 16 rows) take the lookups one by one. Each goes through
+    `tinyllm.tg.embedding.lookup`, which decodes only the rows it reads of a codebook (IQ) table."""
     emb, T = model.token_embd, tokens.shape[1]
     tokens = tokens.to(emb.weight.device)
     if isinstance(T, int) and 1 < T <= EMBED_APART:
-        return Tensor.cat(*(emb(tokens[:, i : i + 1]) for i in range(T)), dim=1)
-    return emb(tokens)
+        return Tensor.cat(*(lookup(emb, tokens[:, i : i + 1]) for i in range(T)), dim=1)
+    return lookup(emb, tokens)
 
 
 def _row(t: Tensor, row: Any) -> Tensor:

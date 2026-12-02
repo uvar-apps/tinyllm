@@ -30,6 +30,7 @@ from tinygrad.llm.gguf import gguf_parse, gguf_shard
 from tinygrad.llm.kernels.amd import Linear, amd_custom_kernels_supported
 from tinygrad.llm.model import apply_rope, precompute_freqs_cis
 
+from tinyllm.tg.embedding import lookup
 from tinyllm.tg.kernels.topk import topk
 
 
@@ -194,7 +195,7 @@ class DFlash:
     def hidden(self, model: Any, tokens: Tensor, start: Any) -> Tensor:
         """The block's final hidden (1, T, dim) for `tokens` (1, T): the anchor, then masks, at start..start+T-1."""
         self._init_state(model.token_embd.weight.device)
-        x = model.token_embd(tokens).float()
+        x = lookup(model.token_embd, tokens).float()
         for i, layer in enumerate(self.blk):
             h = layer.attn_norm(x)
             dynamic = layer.attn_conv_proj(h)

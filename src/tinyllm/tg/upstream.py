@@ -40,6 +40,7 @@ from tinyllm.tg import (
     set_polling_wait,
     synchronize,
 )
+from tinyllm.tg import embedding as tl_embedding
 from tinyllm.tg import kernels as tl_kernels
 from tinyllm.tg import lowering as tl_lowering
 from tinyllm.tg import mtp as tl_mtp
@@ -112,7 +113,7 @@ class _LogitsTransformer(Transformer):  # type: ignore[misc]
     taps: Any = None  # (layer indices, inject) when a DFlash2 drafter reads the inputs of those layers
 
     def forward(self, tokens: Any, temperature: Any, *start_pos: Any) -> Any:
-        x = self.token_embd(t := tokens.to(self.token_embd.weight.device)).float()
+        x = tl_embedding.lookup(self.token_embd, t := tokens.to(self.token_embd.weight.device)).float()
         if (hc := self.config.hc) is not None:
             x = x.unsqueeze(2).expand(*x.shape[:2], hc.count, x.shape[-1]).contiguous()
         elif self.config.attn_res_block_size:
