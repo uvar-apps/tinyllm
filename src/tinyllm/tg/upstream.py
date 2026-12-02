@@ -69,9 +69,16 @@ PARTIAL_SIZES = (SMALL_CHUNK, 512)
 # list names other lengths.
 # Where the model drafts with an MTP block these programs also take calls that are padded (`_prefill_padded`): a
 # prompt's last stretch of more than 256 tokens runs as one call of the next of these lengths, with the checkpoint
-# taken inside it, 256 rows before its end. Before, that stretch was a call up to the checkpoint and a short one
-# after it, and the short one read most of the experts again: 0.37 to 0.49 s whatever its length
-STATIC_SIZES, STATIC_SIZES_ENV = (512, 768, 1024, 1280, 1536, 1792), "TINYLLM_STATIC_SIZES"
+# taken inside it at the grid's last position before its end (`checkpoint_row`). Before, that stretch was a call up
+# to the checkpoint and a short one after it, and the short one read most of the experts again: 0.37 to 0.49 s
+# whatever its length.
+# A program's cost follows its length more than its real rows: the dense layers, the mixers and tinygrad's kernels
+# compute every row. So 384, 640 and 896 take the last stretches that a multiple of 256 would pad by more than 128
+# rows: at position 24,576, 513 real rows take 629 ms in the 640-row program against about 725 in the 768-row one,
+# 257 take 447 against about 535, 769 take 829 against about 850. 24 of the 29 last stretches of the user's pi
+# session are at most 1,024 tokens. Each program holds about 0.47 MB a row of its own buffers (0.94 GB for the three)
+STATIC_SIZES = (384, 512, 640, 768, 896, 1024, 1280, 1536, 1792)
+STATIC_SIZES_ENV = "TINYLLM_STATIC_SIZES"
 # the head the MTP drafts with: "q4" (a Q4_0 copy, the default), "output" (the model's own) or "q4:<rows>" (a Q4_0
 # copy of the first rows only, for English and code); see tinyllm.tg.mtp.draft_head
 DRAFT_HEAD_ENV = "TINYLLM_DRAFT_HEAD"
@@ -143,19 +150,28 @@ def _mapped(n: int, dtype: Any = dtypes.float32) -> tuple[Any, Any]:
     return tensor, array
 
 
+def checkpoint_row(rows: int) -> int:
+    """The row of a call of `rows` rows, from a position on the checkpoint grid, at which the state is kept for the
+    next request's checkpoint: the grid's last position before the call's end. A padded call keeps it at the row
+    of its count of real rows: its program's length lies on the same side of the grid."""
+    return (rows - 1) // SMALL_CHUNK * SMALL_CHUNK
+
+
 def prefill_call(pos: int, end: int, chunk: int, tail: int, padded: tuple[int, ...], limit: int) -> tuple[int, int]:
     """The prefill call that starts at `pos` of a stretch that ends at `end`: its tokens, and the length it is
     padded to (0: not padded).
 
     Without padded programs (`padded` empty) calls take `chunk` tokens, cut at `tail`, the position of the
     checkpoint before the last call (0: none). With them the last call, when it has more than 256 tokens, runs
-    padded to the next multiple of 256 if a program of that length exists and its rows fit below `limit`; the calls
-    before it are whole chunks, and a last call of at most 256 tokens runs as it is."""
+    padded to the shortest program that takes it and keeps its state at the same row of the grid
+    (`checkpoint_row`), if its rows fit below `limit`; the calls before it are whole chunks, and a last call of at
+    most 256 tokens runs as it is."""
     n = min(chunk, end - pos)
     if padded and pos + n == end and n > SMALL_CHUNK:
-        length = -(-n // SMALL_CHUNK) * SMALL_CHUNK
-        if length in padded and pos + length <= limit:
-            return n, length
+        row = checkpoint_row(n)
+        fits = [m for m in padded if m >= n and checkpoint_row(m) == row and pos + m <= limit]
+        if fits:
+            return n, min(fits)
     elif padded:
         return n, 0
     return (min(n, tail - pos) if pos < tail else n), 0
@@ -671,9 +687,9 @@ class UpstreamSession:
         """`_prefill_mtp` for a call whose first `real` rows (a bound variable) are the prompt's and the others
         padding: the logits and the hidden kept for the first draft are the last real row's, and the DeltaNet
         blocks and the n-gram layer end in their state after that row (`spec.padded`). They also keep the state
-        at the start of the call's last 256 rows, where `prefill` has the caller take a checkpoint; with
-        `real` at the call's length this is a plain fixed-length call."""
-        mid = max(int(tokens.shape[1]) - SMALL_CHUNK, 0)
+        at the grid's last position before the call's end (`checkpoint_row`), where `prefill` has the caller take
+        a checkpoint; with `real` at the call's length this is a plain fixed-length call."""
+        mid = checkpoint_row(int(tokens.shape[1]))
         with spec.padded(self._rollback, real, mid):
             h = self._blocks(tokens, start_pos)
         last = h[:, real - 1 : real]
@@ -1178,7 +1194,7 @@ class UpstreamSession:
         `ends`: nothing the caller wants lies in the caches past these tokens. Where fixed-length programs take
         padding (`pads`), a last call of more than 256 tokens is then padded to the next of their lengths
         instead of being cut at the checkpoint's position: one call where there were two. Its padding rows write
-        cache entries up to `padded_end`. The state at the start of its last 256 rows is kept, and
+        cache entries up to `padded_end`. The state at the grid's last position before its end is kept, and
         `inside_last` is called with that position after the call is queued, in place of `before_last` (where the
         caller takes its checkpoint with `save_mid_state`).
 
@@ -1257,7 +1273,7 @@ class UpstreamSession:
             if length:
                 self.padded_end = at + length
                 if inside_last is not None:
-                    inside_last(at + length - SMALL_CHUNK)
+                    inside_last(at + checkpoint_row(length))
         if wait_each:
             return out
         result = self._read(out)

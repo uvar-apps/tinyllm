@@ -19,10 +19,10 @@ Each resumed request must give the same logits, bit for bit, as running the same
 detour, and request 2 the same tokens. Exits non-zero on any difference.
 
 Where the session pads a prompt's last call (Qwen3.8-Flash-Next with its MTP block, `--mtp`), request 2's
-checkpoint is the state that call kept inside it, 256 rows before its end. No sequence of calls ends in exactly
-that state, so request 2 is compared twice: bit for bit with resuming after a single decode step instead of
-request 1's reply (what ran in between must not matter), and up to rounding with calls that end at the checkpoint
-(the same top token, or a tie within the difference). The other requests stay bit for bit.
+checkpoint is the state that call kept inside it, at the grid's last position before its end. No sequence of calls
+ends in exactly that state, so request 2 is compared twice: bit for bit with resuming after a single decode step
+instead of request 1's reply (what ran in between must not matter), and up to rounding with calls that end at the
+checkpoint (the same top token, or a tie within the difference). The other requests stay bit for bit.
 """
 
 from __future__ import annotations

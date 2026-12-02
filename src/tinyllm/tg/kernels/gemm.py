@@ -53,8 +53,10 @@ MIN_ROWS = 128  # smaller calls keep the per-wave loop
 # Split-K until a call has this many workgroups. Calls of 256-row blocks: 2 per compute unit, which is how many
 # run at a time (local memory). On Qwen3.8-Flash-Next at 2,048 rows, 80 against 320: 1,166-1,173 against 1,147-1,149
 # tok/s, and the gated residual's down projection takes 0.46 ms in two splits, 0.54 unsplit, 0.58 in eight (the
-# sum of the splits included). Calls of 128-row blocks have half the waves per workgroup and keep 320, measured
-# on Qwen3.8-27B's 128-row calls.
+# sum of the splits included). Calls of one 128-row block have half the waves per workgroup and keep 320, measured
+# on Qwen3.8-27B's 128-row calls. Longer calls of 128-row blocks (Flash-Next's padded programs of 384 and 640 rows)
+# take 80 too: at 384 rows 320 splits the 2,560-output layers in eight, and the sums of the splits took 46 ms of a
+# 496-ms call at position 24,576; with 80 the call takes 447 ms (160: 460).
 MIN_WORKGROUPS = 80
 MIN_WORKGROUPS_SMALL = 320
 # Types that never split. Flash-Next's F32 router (2,560 -> 512: 32 workgroups at 2,048 rows) in the model's
@@ -521,7 +523,7 @@ def _run(layer: Any, raw: Tensor, ggml_type: int, xs: Tensor, tokens: int, rows:
     # workgroups to fill the machine
     BN = BN_WIDE if out_features % BN_WIDE == 0 else BN_NARROW
     splits, blocks, n_steps = 1, (tokens // _bm(tokens)) * (out_features // BN), in_features // 32
-    wanted = MIN_WORKGROUPS if _bm(tokens) == BM else MIN_WORKGROUPS_SMALL
+    wanted = MIN_WORKGROUPS if _bm(tokens) == BM or tokens > BM_SMALL else MIN_WORKGROUPS_SMALL
     narrow = False
     if ggml_type in UNSPLIT:
         wanted, narrow = 1, NARROW_UNSPLIT and out_features % BN_NARROW == 0

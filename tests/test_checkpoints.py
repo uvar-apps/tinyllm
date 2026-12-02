@@ -131,7 +131,7 @@ def test_plan_runs_only_what_the_caches_and_checkpoints_do_not_cover() -> None:
 
 
 def test_a_prompt_s_last_stretch_is_one_padded_call_where_programs_take_padding() -> None:
-    from tinyllm.tg.upstream import prefill_call
+    from tinyllm.tg.upstream import checkpoint_row, prefill_call
 
     def calls(pos: int, end: int, padded: tuple[int, ...], limit: int = 32768) -> list[tuple[int, int]]:
         tail, out = (end - 1) // 256 * 256, []  # the checkpoint before the last call, where calls are cut
@@ -159,6 +159,17 @@ def test_a_prompt_s_last_stretch_is_one_padded_call_where_programs_take_padding(
     # from a position off the grid (a checkpoint taken while decoding): a whole chunk instead of a cut at the grid
     assert calls(100, 2300, lengths) == [(2048, 0), (152, 0)]
     assert calls(100, 2300, ()) == [(1948, 0), (252, 0)]
+    # programs between the multiples of 256: the shortest that keeps the state at the same row of the grid
+    finer = (384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048)
+    assert [checkpoint_row(n) for n in (384, 512, 513, 640, 768, 2048)] == [256, 256, 512, 512, 512, 1792]
+    assert calls(0, 300, finer) == [(300, 384)]
+    assert calls(0, 512, finer) == [(512, 512)]
+    assert calls(0, 513, finer) == [(513, 640)]
+    assert calls(0, 641, finer) == [(641, 768)]
+    assert calls(0, 1100, finer) == [(1100, 1280)]  # no program of 1,152
+    assert calls(7168, 8755, finer) == [(1587, 1792)]
+    # a longer program would keep its state at another row: cut as without padding
+    assert calls(0, 600, (1024, 2048)) == [(512, 0), (88, 0)]
 
 
 def test_checkpoints_hold_the_n_gram_convolution_state() -> None:

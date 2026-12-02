@@ -490,8 +490,9 @@ def test_flash_next_fused_deltanet_prefill_matches_tinygrad_s() -> None:
 @pytest.mark.gpu
 def test_flash_next_padded_prefill_call_ends_in_and_keeps_the_right_state() -> None:
     """Qwen3.8-Flash-Next `UD-IQ4_XS` with its MTP block: a prefill call padded past the prompt's end leaves every
-    DeltaNet block and the n-gram layer in the state after its last real row, keeps the state 256 rows before its
-    end for the checkpoint, and its logits choose as plain calls' do (`tools/padded_call_check.py`)."""
+    DeltaNet block and the n-gram layer in the state after its last real row, keeps the state at the grid's last
+    position before its end for the checkpoint, and its logits choose as plain calls' do
+    (`tools/padded_call_check.py`). A 640-row program: its checkpoint row (512) is 128 rows before its end."""
     from tinyllm.server.serve import find_mtp
     from tinyllm.weights.resolve import find_model
 
@@ -501,8 +502,8 @@ def test_flash_next_padded_prefill_call_ends_in_and_keeps_the_right_state() -> N
         pytest.skip(str(e))
     if find_mtp(path) is None:
         pytest.skip(f"no MTP block next to {path.name}")
-    env = {**_gpu_env(), "TINYLLM_STATIC_SIZES": "768"}  # one padded program besides the full chunk's
-    cmd = [sys.executable, "tools/padded_call_check.py", str(path)]
+    env = {**_gpu_env(), "TINYLLM_STATIC_SIZES": "640"}  # one padded program besides the full chunk's
+    cmd = [sys.executable, "tools/padded_call_check.py", str(path), "--length", "640"]
     proc = subprocess.run(cmd, capture_output=True, text=True, cwd=REPO, timeout=2400, env=env)
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-2000:]
     assert "0 failure(s)" in proc.stdout and "FAIL" not in proc.stdout

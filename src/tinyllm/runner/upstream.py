@@ -197,7 +197,7 @@ class UpstreamRunner:
             logits = self.session.step(ids)
         else:
             # where the session pads (tinyllm.tg.upstream), the stretch that ends the prompt is one call, and the
-            # checkpoint is the state that call keeps 256 rows before its end
+            # checkpoint is the state that call keeps at the grid's last position before its end
             hook = functools.partial(self._checkpoint, True) if last else None
             logits = self.session.prefill(
                 ids, wait_each=False, following=following, before_last=hook, ends=final, inside_last=hook

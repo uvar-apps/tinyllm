@@ -4,9 +4,10 @@
     DEV=KFD+AMD TINYLLM_STATIC_SIZES=768 uv run python tools/padded_call_check.py <...-00001-of-00004.gguf>
 
 Where the model drafts with its MTP block, a prompt's last stretch runs as one call of a fixed length, its rows past
-the prompt's end padding, and the state for the next request's checkpoint is the one that call keeps 256 rows before
-its end (`tinyllm.tg.upstream.UpstreamSession._prefill_padded`). This tool runs the same tokens from position 0
-both ways and checks, for calls with no padding, some, and all but one row of the last 256:
+the prompt's end padding, and the state for the next request's checkpoint is the one that call keeps at the grid's
+last position before its end (`tinyllm.tg.upstream.UpstreamSession._prefill_padded`, `checkpoint_row`). This tool
+runs the same tokens from position 0 both ways and checks, for calls with no padding, some, and all but one row
+after that position:
 
 1. The call ends in the state after its last real row: every DeltaNet block's recurrent and convolution state and
    the n-gram layer's convolution state are far closer to the state plain calls reach at that position than the
@@ -44,14 +45,14 @@ def main() -> int:
 
     from tinyllm.server.serve import find_mtp
     from tinyllm.tg import synchronize  # chooses the device, before anything imports tinygrad
-    from tinyllm.tg.upstream import SMALL_CHUNK, UpstreamSession
+    from tinyllm.tg.upstream import UpstreamSession, checkpoint_row
 
     model_path = Path(args.model).expanduser()
     mtp = Path(args.mtp).expanduser() if args.mtp else find_mtp(model_path)
     if mtp is None:
         raise SystemExit(f"no MTP block found for {model_path.name}; pass --mtp")
     s = UpstreamSession(model_path, 8192, rows=1, chunk=2048, logits=True, speculative=4, mtp_path=mtp)
-    length, inside = args.length, args.length - SMALL_CHUNK
+    length, inside = args.length, checkpoint_row(args.length)
     if not s.pads or length not in s._static or inside <= 0:
         raise SystemExit(f"the session has no padded program of {length} tokens (it has {sorted(s._static)})")
     if args.text:
