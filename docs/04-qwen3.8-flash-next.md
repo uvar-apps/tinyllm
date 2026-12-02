@@ -1634,6 +1634,7 @@ The 384- and 640-row rows are with the split-K change below; before it they were
   - per request, the decode rate's median 56.4 → 57.1 and 56.1 → 52.1 tok/s, its token-weighted rate 58.4 → 52.2 and 55.8 → 52.7;
   - the token-weighted drop is request 2's reply: 5,726 → 7,739 tokens at 45.3 tok/s (seed 1000). Without request 2 the rate is 57.2 → 59.2 and 56.0 → 55.9;
   - acceptance per request, paired: +1.9 points on average for the requests that changed program and −3.4 for the others (standard deviation 10–14 points, 30 requests each). The new programs do not draft worse.
+- **A second run of the same code** (57086b5, both seeds) gave the same texts. Its first token: median 0.830 and 0.817 s (mean 1.070 and 1.057; baseline 0.833 and 0.825, mean 1.103 and 1.094). Decode, per request: median 57.6 and 52.9 tok/s, token-weighted 58.0 and 52.8. Request 2's same 7,739-token reply took 1,863 cycles (76 copied blocks) at 56.4 tok/s, against 2,471 cycles (36 copied blocks) at 45.3 in the first run. So the same code on the same text varies by 11 tok/s on that reply. Request 23 took 1.282 and 1.201 s against 1.224 and 1.211: the slowdown seen once did not repeat in seed 2000.
 
 **What is left of the padding:**
 - Up to 127 rows a call are still padding.
