@@ -95,6 +95,21 @@ def test_chat_streaming_with_usage(make_server) -> None:  # type: ignore[no-unty
     assert (reasoning, content, finish) == ("Plan.", "Answer.", "stop") and usage is not None
 
 
+def test_llama_server_timings(make_server) -> None:  # type: ignore[no-untyped-def]
+    """llama-swap reads a response's prompt and generation rates from llama-server's `timings`: in the whole
+    response, and in the streamed chunk that carries the finish reason (whether or not usage is asked for)."""
+    s = make_server(_script("Plan.</think>\n\nAnswer."))
+    r = s.sdk.chat.completions.create(model="m", messages=[{"role": "user", "content": "q"}])
+    t = r.model_extra["timings"]
+    assert t["predicted_n"] == r.usage.completion_tokens and t["prompt_n"] + t["cache_n"] == r.usage.prompt_tokens
+    assert t["prompt_ms"] > 0 and t["predicted_ms"] > 0 and t["prompt_per_second"] > 0 and t["predicted_per_second"] > 0
+    stream = s.sdk.chat.completions.create(model="m", messages=[{"role": "user", "content": "q"}], stream=True)
+    carried = [(c.choices[0].finish_reason, (c.model_extra or {}).get("timings")) for c in stream if c.choices]
+    assert [f for f, timings in carried if timings is not None] == ["stop"]
+    w = s.sdk.completions.create(model="m", prompt="q", max_tokens=4)
+    assert w.model_extra["timings"]["predicted_n"] == w.usage.completion_tokens
+
+
 def test_thinking_off(make_server) -> None:  # type: ignore[no-untyped-def]
     s = make_server(_script("Hello!"))
     r = s.sdk.chat.completions.create(

@@ -55,6 +55,11 @@ class FinishEvent:
     first_token_seconds: float | None = None  # arrival to first token
     prefill_tokens_per_second: float | None = None
     decode_tokens_per_second: float | None = None
+    prompt_fed: int = 0  # prompt tokens fed to the model (not reused), over `prefill_seconds`
+    prefill_seconds: float | None = None
+    decode_seconds: float | None = None  # first token to the last
+    drafted: int | None = None  # speculative decoding: the drafts verified and accepted
+    accepted: int | None = None
 
 
 Event = TokenEvent | FinishEvent
@@ -290,6 +295,11 @@ class Engine:
             first_token_seconds=a.first_token_at - r.arrival if a.first_token_at is not None else None,
             prefill_tokens_per_second=prompt_fed / a.prefill_seconds if a.prefill_seconds > 0 else None,
             decode_tokens_per_second=(a.generated - 1) / decode_seconds if a.generated > 1 and decode_seconds else None,
+            prompt_fed=prompt_fed,
+            prefill_seconds=a.prefill_seconds if prompt_fed > 0 else None,
+            decode_seconds=decode_seconds if a.first_token_at is not None else None,
+            drafted=a.drafted if a.cycles else None,
+            accepted=a.accepted if a.cycles else None,
         )
         self._active = None
         self._cancelled.discard(r.id)

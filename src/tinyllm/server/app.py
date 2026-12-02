@@ -95,6 +95,25 @@ class _Outcome:
     usage: dict[str, Any]
     calls: list[ToolCall]
     error: str | None = None
+    timings: dict[str, Any] | None = None  # llama-server's `timings` (`_timings`)
+
+
+def _timings(finish: FinishEvent) -> dict[str, Any]:
+    """llama-server's `timings` object for a finished request: llama-swap takes its prompt and generation rates (and
+    the draft acceptance) from it, and shows them as unknown without it. Rates tinyllm could not measure (a prompt
+    entirely reused, a single token) are 0."""
+    timings: dict[str, Any] = {
+        "cache_n": finish.cached_tokens,
+        "prompt_n": finish.prompt_fed,
+        "prompt_ms": 1e3 * (finish.prefill_seconds or 0.0),
+        "prompt_per_second": finish.prefill_tokens_per_second or 0.0,
+        "predicted_n": finish.completion_tokens,
+        "predicted_ms": 1e3 * (finish.decode_seconds or 0.0),
+        "predicted_per_second": finish.decode_tokens_per_second or 0.0,  # tinyllm's own: tokens after the first
+    }
+    if finish.drafted is not None:
+        timings["draft_n"], timings["draft_n_accepted"] = finish.drafted, finish.accepted
+    return timings
 
 
 def create_app(
@@ -194,7 +213,7 @@ def create_app(
             "total_tokens": len(request.prompt) + (finish.completion_tokens if finish is not None else completion),
             "prompt_tokens_details": {"cached_tokens": finish.cached_tokens if finish is not None else 0},
         }
-        yield _Outcome(reason, usage, calls, error)
+        yield _Outcome(reason, usage, calls, error, _timings(finish) if isinstance(finish, FinishEvent) else None)
 
     async def until_disconnect(request: Request, work: Awaitable[Any]) -> Any:
         """Await `work`, cancelling it if the client goes away (non-streaming responses)."""
@@ -289,7 +308,8 @@ def create_app(
                     raise APIError(500, item.error, "server_error", "generation_failed")
                 if item.calls:
                     yield choice({"tool_calls": [{"index": i, **_call(c)} for i, c in enumerate(item.calls)]})
-                yield choice({}, item.reason)
+                last = choice({}, item.reason)
+                yield {**last, "timings": item.timings} if item.timings else last
                 if include_usage:
                     yield {**chunk, "choices": [], "usage": item.usage}
 
@@ -310,7 +330,8 @@ def create_app(
                 message["tool_calls"] = [_call(c) for c in item.calls]
             choice = {"index": 0, "message": message, "logprobs": {"content": logprobs} if logprobs else None,
                       "finish_reason": item.reason}  # fmt: skip
-            return {**base, "object": "chat.completion", "choices": [choice], "usage": item.usage}
+            whole = {**base, "object": "chat.completion", "choices": [choice], "usage": item.usage}
+            return {**whole, "timings": item.timings} if item.timings else whole
         raise APIError(500, "generation ended without a result", "server_error")
 
     # ---- text completions -------------------------------------------------------------------------------------
@@ -354,7 +375,8 @@ def create_app(
             else:
                 if item.error:
                     raise APIError(500, item.error, "server_error", "generation_failed")
-                yield {**chunk, "choices": [{"index": 0, "text": "", "logprobs": None, "finish_reason": item.reason}]}
+                last = {**chunk, "choices": [{"index": 0, "text": "", "logprobs": None, "finish_reason": item.reason}]}
+                yield {**last, "timings": item.timings} if item.timings else last
                 if include_usage:
                     yield {**chunk, "choices": [], "usage": item.usage}
 
@@ -369,7 +391,8 @@ def create_app(
                 raise APIError(500, item.error, "server_error", "generation_failed")
             choice = {"index": 0, "text": "".join(text), "finish_reason": item.reason,
                       "logprobs": _legacy_logprobs(logprobs, 0) if logprobs else None}  # fmt: skip
-            return {**base, "object": "text_completion", "choices": [choice], "usage": item.usage}
+            whole = {**base, "object": "text_completion", "choices": [choice], "usage": item.usage}
+            return {**whole, "timings": item.timings} if item.timings else whole
         raise APIError(500, "generation ended without a result", "server_error")
 
     return app
