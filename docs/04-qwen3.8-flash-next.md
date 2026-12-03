@@ -1787,7 +1787,8 @@ The native records agree at 96 / 96, 0.014 (0.8B) and 108–110 / 112, about 0.0
 - **Flash-Next:** on these prompts the comparison cannot see YaRN. It moves Flash-Next's log-probabilities by 0.03–0.05 in either engine, even with the native context lowered to 1,024. That is the size of the two engines' own difference on this model. Position by position the shifts do not correlate (0.07–0.22).
   - **Not the context:** changing the context alone (4,096 or 8,192 against 1,048,576, native rotation) changes no number in either engine.
   - **Probably the router:** it picks 10 of 512 experts, and small differences change that pick, so a small change lands differently in each engine. A session's first run of a prompt already differs from its later runs by KL 1.7e-2 (below).
-  - **What that leaves:** Flash-Next uses the same table as the 0.8B, and its kernels read it as any other input. With YaRN its records agree with llama.cpp's at the level of its native records (109–111 / 112). A mismatch could hide only below the two engines' own difference on this model.
+  - **Unexplained:** llama.cpp's shift is about 1.5 times tinyllm's in all three Flash-Next runs (0.040 against 0.028, 0.038 against 0.025, 0.047 against 0.030), while on the 0.8B the two are level.
+  - **What that leaves:** Flash-Next uses the same table as the 0.8B, and its kernels take it as any other input. That rests on reading the code: the keys and block keys are checked against keys rotated directly (above), but the query kernel's rotation with a stretched table has no check of its own. With YaRN its records agree with llama.cpp's at the level of its native records (109–111 / 112). A mismatch could hide only below the two engines' own difference on this model.
   - **Still to do:** a comparison at depth, where YaRN matters: a prompt past 262,144 against llama.cpp with and without it. On the CPU each of those prefills takes about 35–50 minutes.
 
 **Needles past the native context** (`tools/yarn_needle.py`; source code of llama.cpp with passphrases planted in comments; greedy, thinking off; Flash-Next `UD-IQ4_XS`):
@@ -1810,9 +1811,9 @@ The native records agree at 96 / 96, 0.014 (0.8B) and 108–110 / 112, about 0.0
 
 The dip after 262,144 comes with the text, a stretch the server without a factor change drafts worse still. Dynamic drafting after the change is level with or above fixed drafting in every window.
 
-**With `--yarn` off,** nothing changes: the stored AMD records of the 0.8B (`Q8_0`, `UD-Q4_K_XL`) and of `UD-IQ4_XS` come back bit for bit (`tinyllm oracle check`, largest logit difference 0). A dynamic capture at 1,048,576 positions, factor 1, reproduced the stored `UD-IQ4_XS` record (captured at a 4,096 context) at every one of its 112 positions.
+**With `--yarn` off,** nothing changes: `tinyllm oracle check` of the stored AMD records of the 0.8B (`Q8_0`, `UD-Q4_K_XL`) and of `UD-IQ4_XS` reports a largest logit difference of 0.0000. A dynamic capture at 1,048,576 positions, factor 1, reproduced the stored `UD-IQ4_XS` record (captured at a 4,096 context) at every one of its 112 positions.
 
-**A session's first run differs** (found here, YaRN aside). On Flash-Next, a session's first run of a prompt differs from its later runs of the same prompt: mean KL 1.7e-2 over 17 positions, largest logit difference 3.9, factor 1 throughout. The later runs are equal bit for bit, and on the 0.8B the first run is too. A server's warm-up makes those first calls, so served requests are always later runs. The stored records' first prompt is a session's first run. Which of the two is closer to llama.cpp is not established.
+**A session's first run differs** (found here, YaRN aside). On Flash-Next, a session's first run of a prompt differs from its later runs of the same prompt: mean KL 1.7e-2 over 17 positions, largest logit difference 3.9, factor 1 throughout. The later runs are equal bit for bit, and on the 0.8B the first run is too. A server's warm-up makes those first calls, so served requests should always be later runs (not checked). The stored records' first prompt is a session's first run. Which of the two is closer to llama.cpp is not established.
 
 ### Speed and memory
 
@@ -1832,3 +1833,5 @@ The dip after 262,144 comes with the text, a stretch the server without a factor
 
 - **One factor at a time.** The server holds one conversation, so it has one factor. A short side request between the turns of a conversation past 262,144 turns it back to 1 and the next turn to 2, each change taking the time above and rounding the cached keys once more. Gufo runs sessions at different factors side by side.
 - **Tables past about 1,046,528 positions.** Their table is more than the 256 MiB the program file keeps a buffer's contents for, so such a server would build its programs at every start. Not tried; Flash-Next does not fit there.
+- **A DFlash2 drafter** (the 27B) builds its own rotary table, long enough for a raised context but native: past 262,144 it drafts at the native rotation while the model verifies at the stretched one. The output is the model's either way. What that does to its acceptance was not measured.
+- **Not run:** the 27B with `--yarn` (it takes tinygrad's attention, as the 0.8B does); Flash-Next `UD-Q4_K_XL` with `--yarn`; the GPU tests of the suite on this branch; a short side request between two turns of a conversation past 262,144, through the server; the comparison with llama.cpp at depth.
