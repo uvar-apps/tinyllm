@@ -107,7 +107,10 @@ print(reply.choices[0].message.content)
   decode one token at a time. `/metrics` counts drafts and accepted drafts.
 - Qwen3.8-Flash-Next (`UD-Q4_K_XL` and `UD-IQ4_XS`, pass the first of the four shards) serves with its chat template
   and tool calls, at its own 262,144-token context unless `--ctx` gives another (the full cache takes about 7 GiB
-  more than 32,768). Its sparse attention runs on tinyllm's kernels (`qsa`): each token reads at most 2,051 positions,
+  more than 32,768). A `--ctx` past 262,144 takes `--yarn dynamic` (the native rotation while a conversation fits,
+  then the smallest whole YaRN factor that covers it, as Gufo) or `--yarn fixed` (one factor for everything, as
+  llama.cpp's `--rope-scaling yarn`): `UD-IQ4_XS` serves 524,288 with 20.7 GiB left, about 44 KiB a position
+  (docs/04-qwen3.8-flash-next.md, section 17). Its sparse attention runs on tinyllm's kernels (`qsa`): each token reads at most 2,051 positions,
   so decode does not slow with the context. In an agent's conversation on `UD-Q4_K_XL` (32k context, 4k to 20k
   tokens) it decodes at 25–27 tok/s. It prefilled at 560–650 tok/s there before the grouped sparse attention and the
   fused residual mix; 16,384 tokens of code now prefill at about 1,260 tok/s. Prefill runs in passes of 2,048 tokens, with

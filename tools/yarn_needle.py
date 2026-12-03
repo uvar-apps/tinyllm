@@ -9,7 +9,7 @@ from the saved programs alike.
 
 Two turns of one conversation, greedy, thinking off:
 
-1. A user message of source files (sorted, each headed by its path) with two passphrases planted in comments at
+1. A user message of source files (sorted, each headed by its name) with two passphrases planted in comments at
    10% and 70% of it, sized to stay under the native context (262,144 for Qwen3.8), and a question for both. The
    session holds it at factor 1, the native rotation.
 2. The first turn, its answer and a second message of more source with a third passphrase at its middle, sized so

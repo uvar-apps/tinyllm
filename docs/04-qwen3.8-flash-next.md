@@ -4,7 +4,8 @@ Status: research 2026-11-24; step F1 (correct and served) done the same day, wit
 in section 11. Step F5 (prompt reuse) done 2026-11-25, section 12. F2's sparse attention done the same day,
 section 13. F3 (prefill) in progress since the same day, section 14: about 650–800 tok/s, against the 1,500 target.
 F4 (speculative decoding: the MTP block, DFlash2, copied blocks) done 2026-11-27, section 15. The rest of F2 is
-not started. Start-up: the compiled programs are kept between starts since 2026-11-27, section 16.
+not started. Start-up: the compiled programs are kept between starts since 2026-11-27, section 16. Past the native
+context with YaRN (`--yarn dynamic` or `fixed`) since 2026-12-03, section 17.
 
 Sources:
 - the local GGUF files (unsloth `UD-IQ4_XS` and `UD-Q4_K_XL`);
@@ -41,6 +42,8 @@ After F5 (section 12) an agent's next step resumes from a checkpoint, as on the 
 After F2's sparse attention (section 13) each query reads at most 2,051 positions through four kernels. In the agent benchmark decode holds 25–27 tok/s from 4k to 20k positions, and prefill runs at about 140 tok/s. The weights now take 77% of a decode step. What limits it next: expert prefill (F3), then the small kernels and host time of decode, then speculative decoding (F4).
 
 After F4's MTP drafting (section 15) `UD-Q4_K_XL` decodes code at 52–55 tok/s and prose at 34–35, against 26–28 plain. The model's DFlash2 drafter runs too and is slower here. What is left of F4: output identical to plain decoding, and drafts copied from earlier text.
+
+Past the native 262,144 positions (section 17), YaRN stretches the rotary positions, in Gufo's dynamic way or llama.cpp's fixed one. `UD-IQ4_XS` serves 524,288 with 20.7 GiB of memory left. It recalled three passphrases planted in source code across a 341,139-token conversation whose second turn moved the factor from 1 to 2. Turn 2 prefilled at 885 tok/s.
 
 ## 2. Architecture
 
@@ -1731,3 +1734,101 @@ Tried, not kept:
 - **The model's load time varies.** It is 40 s when the previous large job has just released its memory, which is the case of a server stopped and started again. Twice it took 146 and 249 s, both right after the CPU test suite had run; I have not established why (tinygrad reads the file directly, so the suspect is the kernel finding 85 GB of memory for the GPU when free memory is fragmented).
 - **Loading the model is most of a start:** about 40 s of the 65 for Flash-Next's 85 GB.
 - **`tinyllm bench` and the check tools** build their programs at every run; only the server and `tools/program_cache_check.py` use the program directory.
+
+## 17. Past the native context: YaRN (2026-12-03)
+
+`tinyllm serve` takes a `--ctx` above the model's own context (262,144, the file's `context_length`) with `--yarn dynamic` or `--yarn fixed`, as llama.cpp (`--rope-scaling yarn`), Gufo (`--enable-yarn`) and the other engines on this machine do. Without `--yarn` such a `--ctx` is refused with that hint. Code: `tinyllm/tg/yarn.py`; checks: `tools/yarn_check.py`, `tools/yarn_needle.py`, `tests/test_yarn.py`.
+
+### What was built
+
+- **The rotation.** YaRN (Peng et al., 2023) stretches rotary positions by a factor s. For Qwen3.8 (64 rotary dimensions of 256, base 10,000,000, native 262,144):
+  - pairs 0–13 keep their frequency, 14–22 blend, 23–31 turn s times slower;
+  - cos and sin grow by 0.1 ln s + 1, so q·k grows by its square.
+
+  tinygrad's `precompute_freqs_cis` computes that table from a `YaRNConfig` as Hugging Face does, and llama.cpp and Gufo compute the same. Every rotation of the model reads that one table: attention's queries and keys, the sparse attention's indexer (its queries and block keys) and the MTP block.
+- **`fixed`** (llama.cpp's way): one factor, context / 262,144, for every position of every request. Qwen3.8's files carry no `rope.scaling` keys, and tinygrad caps the context at the file's, so `yarn.loading` amends the keys as tinygrad reads them. The original context is pinned to the native one; left alone, tinygrad would take the raised context for it.
+- **`dynamic`** (Gufo's way since October 30, 2026):
+  - **The factor:** a conversation keeps the native rotation while it fits 262,144 positions, then takes the smallest whole factor that covers it (2 up to 524,288), at most context / 262,144.
+  - **When it changes:** the runner sets the reach to the prompt's length before running it, so a long prompt runs at its factor from its first call. Decoding past 262,144 changes the factor in the middle of the answer.
+  - **A change** (`yarn.Rotation`) computes the table again and writes it over the old one in place. The compiled programs keep reading the same buffer, so one set of saved programs serves every factor. Then every cached key is rotated again: each attention layer's keys (half), the indexer's block keys (float32) and the MTP block's keys, over the whole cache, because the runner may resume from cache positions past the session's.
+  - **What a change leaves:** whatever the old factor computed from those keys stays as it was: values, the later layers' inputs, the DeltaNet state. Gufo does the same. Each change rounds the cached keys to half once more.
+  - **Going back:** a conversation back under 262,144 (another request) returns to factor 1, and the native table comes back bit for bit.
+- **Programs:** the mode and the native context are part of the saved programs' key. A server at a new context builds its programs once (at 524,288: 1,261 s dynamic, 1,082 s fixed), then loads them (ready in 155 s, 19 s of it the programs).
+- **Oracle:** `tinyllm oracle capture --yarn fixed|dynamic`. `oracle reference` gives llama.cpp the same factor for a fixed record. A dynamic record of prompts within 262,144 is compared with llama.cpp at the native rotation; past that there is no llama.cpp counterpart, since llama.cpp keeps one factor for the whole server.
+
+### Correctness
+
+**The mechanism** (`tools/yarn_check.py`, the native context lowered to 1,024 so that short prompts cross it; P is 2,969 tokens of tinyllm's source, A is `fixed` at factor 3, B is `dynamic` at the same context):
+
+| Check | 0.8B `Q8_0` | Flash-Next `UD-IQ4_XS` |
+|---|---|---|
+| B runs P in one call at factor 3: logits against A's, end of P and 16 steps | bit for bit | bit for bit |
+| B runs 896 tokens at factor 1, then the rest: first attention layer's keys against those written at factor 3 | 1.00 last place | 1.00 last place |
+| the same: the indexer's block keys | (no indexer) | 1.4e-7 of the largest |
+| the same: mean KL against A, keys rotated again / left as they were | 1.13e-3 / 4.99e-3 | 9.93e-3 / 1.41e-2 |
+| a 200-token prompt again after six factor changes | bit for bit, factor 1 | bit for bit, factor 1 |
+| time per factor change (context 3,072) | 38 ms | 271 ms |
+
+The rotation of the cached keys is exact. The logits after a factor change stay away from A's by what the first 896 tokens computed at factor 1 apart from the keys' rotation. That residue is larger on Flash-Next; its DeltaNet layers (three in four) carrying state computed at factor 1 is the likely reason, not measured.
+
+**Against llama.cpp b12675 on the CPU** (golden prompts, 16 greedy steps each; `fixed`; llama.cpp with `--rope-scaling yarn --rope-scale s --yarn-orig-ctx` the native context):
+
+| Record | Positions | Same top token, llama.cpp with YaRN | Mean / max log-prob difference | Same top token, llama.cpp without | Mean / max |
+|---|---|---|---|---|---|
+| 0.8B `Q8_0`, factor 4 (context 1,048,576) | 96 | 96 | 0.015 / 0.14 | 95 | 0.042 / 1.08 |
+| 0.8B, factor 4 over a native context lowered to 1,024 | 112 | 111 | 0.014 / 0.10 | 109 | 0.054 / 1.12 |
+| Flash-Next `UD-IQ4_XS`, factor 2 (524,288) | 112 | 109 | 0.034 / 0.41 | 110 | 0.034 / 0.21 |
+| Flash-Next, factor 4 (1,048,576) | 112 | 111 | 0.045 / 0.47 | 109 | 0.038 / 0.41 |
+| Flash-Next, factor 4 over 1,024 | 112 | 110 | 0.035 / 0.39 | 111 | 0.039 / 0.37 |
+
+The native records agree at 96 / 96, 0.014 (0.8B) and 108–110 / 112, about 0.04 (Flash-Next).
+
+- **The 0.8B:** its YaRN agrees with llama.cpp's as its native records do, and clearly better than with llama.cpp's native rotation. Position by position, what YaRN changes in the two engines matches: YaRN shifts each token's log-probability by 0.035–0.044 on average in each, those shifts correlate at 0.96, and they differ by 0.015–0.017.
+- **Flash-Next:** on these prompts the comparison cannot see YaRN. It moves Flash-Next's log-probabilities by 0.03–0.05 in either engine, even with the native context lowered to 1,024. That is the size of the two engines' own difference on this model. Position by position the shifts do not correlate (0.07–0.22).
+  - **Not the context:** changing the context alone (4,096 or 8,192 against 1,048,576, native rotation) changes no number in either engine.
+  - **Probably the router:** it picks 10 of 512 experts, and small differences change that pick, so a small change lands differently in each engine. A session's first run of a prompt already differs from its later runs by KL 1.7e-2 (below).
+  - **What that leaves:** Flash-Next uses the same table as the 0.8B, and its kernels read it as any other input. With YaRN its records agree with llama.cpp's at the level of its native records (109–111 / 112). A mismatch could hide only below the two engines' own difference on this model.
+  - **Still to do:** a comparison at depth, where YaRN matters: a prompt past 262,144 against llama.cpp with and without it. On the CPU each of those prefills takes about 35–50 minutes.
+
+**Needles past the native context** (`tools/yarn_needle.py`; source code of llama.cpp with passphrases planted in comments; greedy, thinking off; Flash-Next `UD-IQ4_XS`):
+
+| Server | Turn 1 (two passphrases) | Turn 2 (adds a third; reuses turn 1) |
+|---|---|---|
+| `--ctx 524288 --yarn dynamic`, programs built | 162,771 tokens, factor 1: both, in order | 341,139 tokens (162,560 reused), factor 1 → 2: all three, in order |
+| the same, programs loaded | the same answer | the same answer, the same cycles |
+| `--ctx 524288 --yarn fixed`, programs built | the same, factor 2 | the same, factor 2 |
+
+**Decoding across 262,144** (a 262,048-token prompt, 247,296 of it reused, then 700 greedy tokens with MTP drafts). On the dynamic server the factor changed after about 96 tokens of the answer, and the 13 layers' keys, the MTP block's among them, were rotated again in 1.75 s. The fixed server runs the same request at factor 2 throughout, so it shows what the text alone does to the drafts. Both answers walk through the same file and stay on topic to the end. MTP drafts accepted:
+
+| Window (positions past 262,144) | Dynamic: accepted | Fixed, factor 2 throughout |
+|---|---|---|
+| −94 to −19 | 62 / 75 (83%) | 62 / 78 (79%) |
+| −3 to +48 | 25 / 55 (45%) | 23 / 66 (35%) |
+| +55 to +315 | 183 / 279 (66%) | 199 / 320 (62%) |
+| +323 to +618 | 160 / 215 (74%) | 203 / 275 (74%) |
+| tokens a cycle, before / after | 5.13 / 5.09 | 5.13 / 4.42 |
+
+The dip after 262,144 comes with the text, a stretch the server without a factor change drafts worse still. Dynamic drafting after the change is level with or above fixed drafting in every window.
+
+**With `--yarn` off,** nothing changes: the stored AMD records of the 0.8B (`Q8_0`, `UD-Q4_K_XL`) and of `UD-IQ4_XS` come back bit for bit (`tinyllm oracle check`, largest logit difference 0). A dynamic capture at 1,048,576 positions, factor 1, reproduced the stored `UD-IQ4_XS` record (captured at a 4,096 context) at every one of its 112 positions.
+
+**A session's first run differs** (found here, YaRN aside). On Flash-Next, a session's first run of a prompt differs from its later runs of the same prompt: mean KL 1.7e-2 over 17 positions, largest logit difference 3.9, factor 1 throughout. The later runs are equal bit for bit, and on the 0.8B the first run is too. A server's warm-up makes those first calls, so served requests are always later runs. The stored records' first prompt is a session's first run. Which of the two is closer to llama.cpp is not established.
+
+### Speed and memory
+
+| Flash-Next `UD-IQ4_XS`, programs loaded | GPU memory (GTT) | Memory left of 123 GB |
+|---|---|---|
+| native 262,144 (section 4) | 82.5 GiB | 32.5 GiB |
+| `--ctx 524288 --yarn dynamic` | 93.4 GiB | 20.7 GiB (19.7 lowest, serving the needles) |
+| `--ctx 524288 --yarn fixed`, programs built | 93.4 GiB | 16.1 GiB (dynamic, programs built: 16.5) |
+
+- **Per position:** 43.6 KiB of GPU memory. The caches take about 30.5 KiB: K/V of 13 layers (the MTP block's included) 26 KiB, the indexer's raw keys 3 KiB, its block keys 1.5 KiB. The rest is probably the buffers the programs size by the context, such as each prefill program's indexer scores (rows × context / 4 floats: 1 GiB for the 2,048-row program at 524,288). That is an estimate, not measured. Gufo measured 27.5 KiB.
+- **What fits:** `UD-IQ4_XS` serves 524,288 (factor 2). At 786,432 it would leave about 10 GiB with its programs loaded and under 6 while building them, below the 10 GiB floor its first starts are guarded with. `UD-Q4_K_XL`, with 11.7 GiB left at 262,144 after its build, has no room past the native context. Neither was tried.
+- **Prefill:** turn 1 of the needles, 162,771 tokens from position 0, at 1,153–1,165 tok/s (dynamic at factor 1, fixed at 2). Turn 2, 178,579 tokens from position 162,560 to 341,139, at 882–894 tok/s, the dynamic server's factor change included. Gufo: 1,137 tok/s over a 309,326-token prompt (dynamic, `UD-Q4_K_XL`); 493 tok/s over 585,454 tokens at a fixed 2.5.
+- **Decode:** over the 700 tokens across 262,144, 48.0 tok/s on the dynamic server and 50.6 on the fixed one. One run each, on answers that are alike but not identical. The needles' answers (18 and 27 tokens) are too short to compare.
+- **A factor change:** 0.7–1.9 s at 524,288, once for each conversation that crosses 262,144 and once each time the session goes back under it.
+
+### Limits
+
+- **One factor at a time.** The server holds one conversation, so it has one factor. A short side request between the turns of a conversation past 262,144 turns it back to 1 and the next turn to 2, each change taking the time above and rounding the cached keys once more. Gufo runs sessions at different factors side by side.
+- **Tables past about 1,046,528 positions.** Their table is more than the 256 MiB the program file keeps a buffer's contents for, so such a server would build its programs at every start. Not tried; Flash-Next does not fit there.
