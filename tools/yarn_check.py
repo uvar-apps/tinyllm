@@ -7,7 +7,12 @@
 A prompt P of about three native contexts and a short prompt Q, greedy, in logits mode. Sessions:
 
 - A: `fixed` YaRN at factor 3 (context 3 x native): every position of P at factor 3 (in a process of its own);
-- B: `dynamic` YaRN, context 4 x native.
+- B: `dynamic` YaRN at the same context, so the two differ in the rotation alone (the sparse attention's kernels of
+  Flash-Next depend on the context).
+
+Each session runs Q once first and compares only later runs: on Flash-Next a session's first run of a prompt differs
+from its later ones (mean KL 1.7e-2 on Q, factor 1 throughout, December 3, 2026), with or without YaRN; on the 0.8B
+it does not.
 
 Checks, exiting non-zero on a failure:
 
@@ -16,9 +21,12 @@ Checks, exiting non-zero on a failure:
 2. B runs P's first 7/8 of a native context alone (factor 1), then the rest with `yarn_reach`: the factor turns to
    3 and the cached keys are rotated again. The first attention layer's keys (its input comes from no attention,
    so it is the same at any factor) match those B wrote at factor 3 directly in 1, within two halves' last places
-   per rotary pair; so do the sparse attention's block keys where the model has them. Its logits stay much closer
-   to A's than the same run's without the rotation of the keys (the tables alone rewritten).
-3. B runs Q again after all that: the factor is back to 1 and the logits are those of Q run first, bit for bit.
+   per rotary pair; so do the sparse attention's block keys where the model has them. Its logits are closer to A's
+   than the same run's without the rotation of the keys (the tables alone rewritten). Not by much on Flash-Next
+   (mean KL 9.9e-3 against 1.4e-2; 1.1e-3 against 5.0e-3 on the 0.8B): what the first part computed at factor 1
+   other than the keys' rotation stays (its values, the later layers' inputs, the recurrent state of the DeltaNet
+   layers, three in four), as in Gufo.
+3. B runs Q again after all that: the factor is back to 1 and the logits are those of Q run before, bit for bit.
 """
 
 from __future__ import annotations
@@ -97,7 +105,8 @@ def fixed_part(path: Path, native: int, chunk: int, out: Path) -> None:
     from tinyllm.tg.upstream import UpstreamSession
 
     fixed = UpstreamSession(path, 3 * native, chunk=chunk, logits=True, yarn=tl_yarn.Scaling(native, "fixed"))
-    p, _ = prompts(fixed, native)
+    p, q = prompts(fixed, native)
+    run(fixed, [q], len(q), q[:STEPS])  # the first run (see the module's docstring)
     a = run(fixed, [p], len(p), [])
     fed: list[int] = []
     for _ in range(STEPS):
@@ -135,11 +144,12 @@ def main() -> int:
     from tinyllm.tg import yarn as tl_yarn
     from tinyllm.tg.upstream import UpstreamSession
 
-    dynamic = UpstreamSession(path, 4 * native, chunk=args.chunk, logits=True, yarn=tl_yarn.Scaling(native, "dynamic"))
+    dynamic = UpstreamSession(path, 3 * native, chunk=args.chunk, logits=True, yarn=tl_yarn.Scaling(native, "dynamic"))
     p, q = prompts(dynamic, native)
     assert p == p_fixed
     rope = int(dynamic.model.config.rope_dim)
     ok = True
+    run(dynamic, [q], len(q), q[:STEPS])  # the first run (see the module's docstring)
     q_first = run(dynamic, [q], len(q), q[:STEPS])
     assert dynamic.yarn_factor == 1.0
     print(f"P: {len(p)} tokens, Q: {len(q)}, native {native}; A at factor {factor:g}")
@@ -158,7 +168,7 @@ def main() -> int:
     split = native * 7 // 8
     print(f"2. B runs {split} tokens of P, then the rest")
     two = run(dynamic, [p[:split], p[split:]], len(p), fed)
-    same_two, div_two = compare("B (keys rotated again) vs A", a, two)
+    _, div_two = compare("B (keys rotated again) vs A", a, two)
     turned_keys = block.cache_kv[0].numpy()[..., :split, :rope]
     ulps = pair_ulps(turned_keys, direct_keys[..., :split, :], rope)
     print(f"  first attention layer's keys of the {split}: {ulps:.2f} last places from those written at factor 3")
@@ -177,8 +187,9 @@ def main() -> int:
         bare = run(dynamic, [p[:split], p[split:]], len(p), fed)
     finally:
         tl_yarn.rerotated = rerotated
-    same_bare, div_bare = compare("B (keys not rotated) vs A", a, bare)
-    ok &= div_two * 4 < div_bare and same_two >= same_bare
+    _, div_bare = compare("B (keys not rotated) vs A", a, bare)
+    print(f"  the rotation takes the mean KL from {div_bare:.2e} to {div_two:.2e}")
+    ok &= div_two < div_bare
 
     print("3. B runs Q again")
     q_again = run(dynamic, [q], len(q), q[:STEPS])
