@@ -363,6 +363,7 @@ def test_unknown_kernel_names_are_rejected() -> None:
         ["tools/moe_rows_check.py"],
         ["tools/linear_rows_check.py", "--no-timing"],
         ["tools/q8_repack_check.py", "--no-timing"],
+        ["tools/small_float_check.py"],
     ],
     ids=[
         "bf16",
@@ -409,6 +410,7 @@ def test_unknown_kernel_names_are_rejected() -> None:
         "moe-rows",
         "linear-rows",
         "q8-repack",
+        "small-float",
     ],
 )
 def test_kernel_on_the_gpu(check: list[str]) -> None:
@@ -446,6 +448,24 @@ def test_flash_next_resumes_from_checkpoints_past_the_sparse_attention_bound() -
     proc = subprocess.run(cmd, capture_output=True, text=True, cwd=REPO, timeout=1200, env=_gpu_env())
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-2000:]
     assert "all identical" in proc.stdout and "FAIL" not in proc.stdout
+
+
+@pytest.mark.gpu
+def test_flash_next_first_run_of_a_prompt_equals_later_runs() -> None:
+    """Qwen3.8-Flash-Next `UD-IQ4_XS` in 128-token calls (`tools/first_run_check.py`): a session's first run of a
+    prompt, which makes every program's first call, gives the logits of the capture and of a replay bit for bit, and
+    no layer has tinygrad's fp16 kernel turned off. The first symbolic call used to turn it off for the DeltaNet
+    alpha/beta projections, and the later runs then rounded them to fp16."""
+    from tinyllm.weights.resolve import find_model
+
+    try:
+        path = find_model("Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf")
+    except FileNotFoundError as e:
+        pytest.skip(str(e))
+    cmd = [sys.executable, "tools/first_run_check.py", str(path), "--chunk", "128"]
+    proc = subprocess.run(cmd, capture_output=True, text=True, cwd=REPO, timeout=1800, env=_gpu_env())
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-2000:]
+    assert "0 failure(s)" in proc.stdout and "FAIL" not in proc.stdout
 
 
 @pytest.mark.gpu

@@ -18,6 +18,17 @@ residual normalises its streams and computes its gates in one kernel in prefill 
 routers, stored in F32, its inject gates and DeltaNet alpha/beta projections) the fp16 copy of their weights that
 kernel reads, made once: tinygrad rebuilt it from the file's bytes on every call, 19 us a router, about 0.9 ms of
 every decoding pass. The values are the same, so the outputs are.
+
+Those layers' calls of more than 32 rows (`F16_ROWS`) run as a float32 product here (`_small_float`) instead of in
+tinygrad. tinygrad takes a fixed row count or a symbolic one of at most 32 rows on its kernel; a symbolic count of
+more than 32 falls through to its generic product, and on the way it sets `use_custom_quant = False` on the layer for
+good, so every later call took the generic product as well (`Linear.__call__`, pinned commit). With fp16 activations,
+as Flash-Next feeds its DeltaNet alpha/beta projections, that product returns fp16: alpha and beta rounded to half,
+2.4e-4 to 3.7e-4 of their largest value off float64 against 1.4e-7 on the kernel. A session's first symbolic prefill
+call switched the layers over, so a session's first prompt ran on the kernel and later ones did not (mean KL 1.7e-2
+over a prompt and 16 tokens), and every served request ran on the rounded product: the warm-up's first stage makes
+such a call before any program is captured, and the saved programs kept the setting
+(docs/04-qwen3.8-flash-next.md, "A session's first prompt").
 """
 
 from __future__ import annotations
@@ -64,6 +75,28 @@ _PREFILL: dict[str, tuple[Callable[[Any], Any], Run]] = {
     "q8": (q8.find_q8, q8.q8_linear),
 }
 _enabled: set[str] = set()
+# the most rows tinygrad's fp16 matrix-vector kernel takes in a call of symbolic length (`amd.Linear.__call__`);
+# larger calls of the layers it serves run `_small_float`
+F16_ROWS = 32
+
+
+def _small_float(layer: Any, x: Tensor) -> Tensor:
+    """A layer with an fp16 copy (`keep_f16`), more than F16_ROWS rows: the product of its fp16 weights with x in
+    float32, float32 out, as the fp16 kernel computes it (the products are exact, the sums in another order)."""
+    out = x.float().linear(layer._tinyllm_f16.float().transpose())
+    return out if layer.bias is None else out + amd._view_back(layer.bias).float()
+
+
+def _tinygrad(original: Callable[[Any, Tensor], Tensor]) -> Callable[[Any, Tensor], Tensor]:
+    """tinygrad's `Linear.__call__` (`original`), with the calls of more than F16_ROWS rows of a layer that has an
+    fp16 copy taken by `_small_float`: tinygrad would turn its fp16 kernel off for that layer for good."""
+
+    def call(layer: Any, x: Tensor) -> Tensor:
+        if "_tinyllm_f16" in layer.__dict__ and int(prod(x.max_shape[:-1])) > F16_ROWS:
+            return _small_float(layer, x)
+        return original(layer, x)
+
+    return call
 
 
 def _dense(layer: Any, x: Tensor, fallback: Callable[[Any, Tensor], Tensor]) -> Tensor:
@@ -210,19 +243,20 @@ def install(names: Iterable[str] = KERNELS) -> None:
     original = amd.Linear.__call__
     if getattr(original, "_tinyllm_hook", False):
         return
+    tinygrad = _tinygrad(original)
 
     def __call__(self: Any, x: Tensor) -> Tensor:
         kernel = kernel_of(self)
         if kernel is None:
-            return original(self, x)
-        run = _RUN[kernel]  # rows a kernel does not serve go to tinygrad's own path (`original`)
+            return tinygrad(self, x)
+        run = _RUN[kernel]  # rows a kernel does not serve go to tinygrad's own path (`tinygrad`)
         if isinstance(x.numel(), int):
-            return run(self, x, original)
+            return run(self, x, tinygrad)
         # symbolic token count: run on the padded maximum and slice the garbage rows off; with one sequence the
         # valid rows come first, and the matrix-core kernels skip the token blocks past them
         rows = prod(x.shape[:-1]) if int(prod(x.max_shape[:-2])) == 1 else None
         with wmma.padded_rows(rows):
-            out = run(self, x.pad_to(x.max_shape), original)
+            out = run(self, x.pad_to(x.max_shape), tinygrad)
         return out.shrink(tuple((0, s) for s in (*x.shape[:-1], self.out_features)))
 
     __call__._tinyllm_hook = True  # type: ignore[attr-defined]
