@@ -1646,6 +1646,58 @@ The 384- and 640-row rows are with the split-K change below; before it they were
 - Skipping them needs kernels that stop at the real rows. The dense kernels can skip only whole row blocks, and tinygrad's generic kernels cannot skip at all.
 - The 1,280-row program is slow for its length: its dense layers take 340–365 ms against 290–300 at 1,152 rows. Five 256-row blocks give 100 workgroups of a 2,560-output layer, two rounds of the machine. 128-row blocks there might save about 30 ms.
 
+### A session's first prompt (2026-12-03)
+
+**What was seen.** While YaRN was being checked, a session's first run of a prompt gave other logits than its later runs. The setup: `UD-IQ4_XS`, 128-token calls, a 200-token prompt, then 16 tokens fed after it. Run 2 against run 1: mean KL 1.7e-2 over the 17 rows, largest logit difference 3.9, the same top token at each. Run 3 equalled run 2 bit for bit. The 0.8B showed no difference.
+
+**Where.** First, how a program runs was ruled out. Each program was reset in turn to its uncaptured state ("decode", "prefill", "prefill 128"), and each one's uncaptured call gave the replays' logits bit for bit. In a fresh session, the 128-row program's first call, its capture and its replays all gave run 1's logits. They changed only after the symbolic program (the 72-token rest of the prompt) had run once. Listing the attributes each call sets on the model's objects pointed to one: that call sets `use_custom_quant = False` on the 72 DeltaNet `ssm_alpha` and `ssm_beta` layers. Setting it by hand, with nothing else run, turns run 1's logits into the later runs' bit for bit, and removing it brings run 1's back.
+
+**The cause.** These layers are small float layers: F32 in the file, fp16 in tinygrad, 48 outputs. At the pinned commit, tinygrad's `Linear.__call__` treats them as follows:
+- a fixed row count, or a symbolic one of at most 32 rows: its fp16 matrix-vector kernel (on the copy `keep_f16` keeps);
+- a symbolic count of more than 32 rows: its generic product, after setting `use_custom_quant = False` on the layer for good. Every later call, decoding included, then takes the generic product too.
+
+The model feeds these layers fp16 activations, and with them the generic product returns fp16. The same activations through both paths, against float64 (blocks 0 to 2):
+
+| Path | Alpha and beta off float64, of the largest value | Output |
+|---|---|---|
+| tinygrad's fp16 kernel | 1.2e-7 to 1.4e-7 | float32 |
+| the generic product | 2.4e-4 to 3.7e-4 | fp16 |
+
+The weights are the same fp16 values on both paths (`_view_back` strips only exact widening casts). So the first run was the accurate one.
+
+**Served requests were all on the rounded product.** The warm-up's first stage feeds a chunk and 3 tokens. The 3 tokens run on the short-call program (symbolic, up to 256 rows) before any program is captured, and the saved programs keep the setting. Both Flash-Next sets in the program cache hold it; neither 27B set does. The golden records (32-row calls) never set it.
+
+**llama.cpp b12675 cannot separate the two runs at this scale.** Both runs have the same top token as llama.cpp at all 17 positions:
+
+| Run | Log-probability difference at llama.cpp's top token, mean | KL over its top 8 | Mean difference over its top 8 |
+|---|---|---|---|
+| 1 (its first 128 tokens on the kernel, the rest after the switch) | 0.036 | 1.5e-2 | 0.487 |
+| 2 to 6 | 0.030 | 8.6e-3 | 0.504 |
+
+**The fix** (`tinyllm.tg.kernels.hook`, 77385c5). The hook routes these layers' calls itself:
+- more than 32 rows, fixed or symbolic: the kept fp16 copy times the activations in float32, float32 out (`_small_float`). This is within 7e-6 of float64 at 128 rows; the generic product's longer sums are less exact than the kernel's tree of lanes.
+- at most 32 rows: tinygrad's kernel, as before.
+- `use_custom_quant` is never set.
+
+What this changes:
+- served prefill keeps its kind of kernel, now with float32 output;
+- served decode and verify go back to the fp16 kernel `keep_f16` was made for;
+- the golden records' calls do not change.
+
+**Checks:**
+- `tools/first_run_check.py` (GPU test): three runs of a prompt at 128-token calls, all 17 rows bit for bit, and no layer with the flag.
+- `tools/small_float_check.py` (GPU test `small-float`): calls of 1 to 128 rows, fixed and symbolic, in an order that used to set the flag. Float32 out, each call equal to the same call on a fresh layer. `--baseline` shows the old failure.
+- The 11 AMD golden records pass.
+
+**Speed** (one run each, in the warm-up's order with the server's BEAM 2):
+
+| | 2,048-token prefill | Decode (no MTP) |
+|---|---|---|
+| Before | 1,281.5 ms (1,598 tok/s) | 31.52 ms a step |
+| After | 1,279.4 ms (1,601 tok/s) | 31.41 ms a step |
+
+**Not re-captured:** the golden records. Their calls never reach 33 rows, so they were captured on the kernel throughout, the first prompt included, and the fix leaves them as they were.
+
 ## 16. Start-up: programs kept between starts (2026-11-27)
 
 A start of the server compiled for 22 minutes with every kernel's binary and every tuning result already in tinygrad's caches. The programs are now saved after that and loaded at the next start: the server is ready 65 s after it is launched, of which 40 s load the model. Nothing about the programs changes, and the outputs are the same bit for bit. It applies to every model the server runs, not only this one.
