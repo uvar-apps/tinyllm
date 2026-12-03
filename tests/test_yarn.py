@@ -120,6 +120,8 @@ def test_reference_llama_cpp_takes_the_record_yarn() -> None:
     at = server.cmd.index("--rope-scaling")
     assert server.cmd[at : at + 6] == ["--rope-scaling", "yarn", "--rope-scale", "2.0", "--yarn-orig-ctx", "262144"]
     assert server.cmd[server.cmd.index("-c") + 1] == "524288"
+    dynamic = ReferenceServer(Path("m.gguf"), Path(sys.executable), 524_288, yarn={"mode": "dynamic", "native": NATIVE})
+    assert "--rope-scaling" not in dynamic.cmd  # its prompts within the native context: the native rotation
 
 
 # ---- dynamic ----

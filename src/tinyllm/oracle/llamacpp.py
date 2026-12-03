@@ -48,7 +48,9 @@ class ReferenceServer:
             self.port = int(s.getsockname()[1])
         self.cmd = [str(self.binary), "-m", str(model), "--host", "127.0.0.1", "--port", str(self.port)]
         self.cmd += ["-c", str(context), "-t", str(threads), "-ngl", "0", "-np", "1"]
-        if yarn:  # a record captured with YaRN (tinyllm.tg.yarn): the same factor and original context
+        # a record captured with fixed YaRN (tinyllm.tg.yarn): the same factor and original context. A dynamic record
+        # holds the native rotation while a prompt fits the native context, as llama.cpp without YaRN does
+        if yarn and yarn.get("mode", "fixed") == "fixed":
             factor = context / int(yarn["native"])
             self.cmd += ["--rope-scaling", "yarn", "--rope-scale", repr(factor), "--yarn-orig-ctx", str(yarn["native"])]
         self.proc: subprocess.Popen[bytes] | None = None

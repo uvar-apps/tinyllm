@@ -68,7 +68,14 @@ def _reference(args: argparse.Namespace) -> int:
     model = find_model(args.model or golden.model["file"])
     binary = Path(args.server).expanduser() if args.server else None
     cfg = golden.config
-    with llamacpp.ReferenceServer(model, binary, cfg["max_context"], args.threads, cfg.get("yarn")) as server:
+    yarn = cfg.get("yarn")
+    if (
+        yarn
+        and yarn["mode"] == "dynamic"
+        and any(len(p.prompt_ids) + len(p.gen_ids) > int(yarn["native"]) for p in golden.prompts)
+    ):  # llama.cpp keeps one factor for a whole server
+        raise SystemExit("a dynamic YaRN record's prompts past the native context have no llama.cpp reference")
+    with llamacpp.ReferenceServer(model, binary, cfg["max_context"], args.threads, yarn) as server:
         report = llamacpp.compare(golden, server, golden.config["topk"])
     print(f"{Path(args.golden).name} ({golden.device_kind} record)")
     print(report.summary())
