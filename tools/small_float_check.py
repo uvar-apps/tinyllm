@@ -37,6 +37,9 @@ def main() -> int:
     args = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
 
+    from tinyllm import device
+
+    device.configure("amd")  # before tinygrad is imported
     from tinygrad import Tensor, dtypes
     from tinygrad.device import Buffer
     from tinygrad.llm.kernels import amd

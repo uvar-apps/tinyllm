@@ -1656,7 +1656,7 @@ The 384- and 640-row rows are with the split-K change below; before it they were
 - a fixed row count, or a symbolic one of at most 32 rows: its fp16 matrix-vector kernel (on the copy `keep_f16` keeps);
 - a symbolic count of more than 32 rows: its generic product, after setting `use_custom_quant = False` on the layer for good. Every later call, decoding included, then takes the generic product too.
 
-The model feeds these layers fp16 activations, and with them the generic product returns fp16. The same activations through both paths, against float64 (blocks 0 to 2):
+The model feeds these layers fp16 activations: in decoding, in the 32-row prefill calls and in symbolic ones. With them the generic product returns fp16. The same activations through both paths, against float64 (the layers of blocks 0 to 2, random fp16 activations of 128 rows):
 
 | Path | Alpha and beta off float64, of the largest value | Output |
 |---|---|---|
@@ -1682,14 +1682,21 @@ The weights are the same fp16 values on both paths (`_view_back` strips only exa
 What this changes:
 - served prefill keeps its kind of kernel, now with float32 output;
 - served decode and verify go back to the fp16 kernel `keep_f16` was made for;
-- the golden records' calls do not change.
+- the golden records' calls do not change;
+- with `TINYLLM_KERNELS=none` no hook is installed, so tinygrad's switch is still there in that comparison mode.
 
 **Checks:**
 - `tools/first_run_check.py` (GPU test): three runs of a prompt at 128-token calls, all 17 rows bit for bit, and no layer with the flag.
 - `tools/small_float_check.py` (GPU test `small-float`): calls of 1 to 128 rows, fixed and symbolic, in an order that used to set the flag. Float32 out, each call equal to the same call on a fresh layer. `--baseline` shows the old failure.
-- The 11 AMD golden records pass.
+- The 11 AMD golden records pass, as do the fixed-length chunk test, the checkpoint test inside a padded call (MTP block), and the kernel list's tools. Two of the list's entries fail before and after this change: the harness passes `--quick` to `linear_rows_check.py` and `q8_repack_check.py`, which do not take it. Run without it, both pass.
+- `tools/verify_rows_check.py --copy 15` (the GPU test): one check fails after the change. Block 3's attention sublayer, 1 row against 5 from the state after the 2,300-token prompt, differs by 2.07e-5 of its largest output against a limit of 1e-5. Before the change it was 2.5e-7.
+  - Both calls attend to the same keys: row 0's 513 selected blocks are the same list.
+  - So the difference is the attention's own rounding (fp16 probabilities, keys split differently for 1 and for 5 rows) on this prompt's state, which the float32 alpha/beta of the prefill changed.
+  - With the change and a 2,296-token prompt every check passes, that one at 2.5e-7. Every other check passes at 2,300: rows bit for bit or within rounding, the rollbacks, the continued chains.
+  - The limit has not been changed.
+- Not run: the other Flash-Next model tests (checkpoints past the sparse attention's bound, the fused DeltaNet prefill, the padded prefill call), `tests/test_serve_gpu.py` and `tests/test_programs.py`.
 
-**Speed** (one run each, in the warm-up's order with the server's BEAM 2):
+**Speed** (a plain session without the MTP block, one run each, in the warm-up's order with the server's BEAM 2; the speculative cycle's rate and the drafts' acceptance were not measured):
 
 | | 2,048-token prefill | Decode (no MTP) |
 |---|---|---|
