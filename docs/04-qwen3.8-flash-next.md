@@ -1708,12 +1708,27 @@ What this changes:
   - **The limit.** The attention sublayers' check now allows 1e-4 of the row's largest output; the DeltaNet sublayers, the expert layers, the feed-forward and the mixers keep 1e-5. With it the GPU test passes.
 - The other GPU tests, run on the change one part after another: the Flash-Next model tests (checkpoints past the sparse attention's bound, the fused DeltaNet prefill, the padded prefill call, the checkpoint inside a padded call, the first run of a prompt), `tests/test_serve_gpu.py` and `tests/test_programs.py` pass.
 
-**Speed** (a plain session without the MTP block, one run each, in the warm-up's order with the server's BEAM 2; the speculative cycle's rate and the drafts' acceptance were not measured):
+**Speed** (a plain session without the MTP block, one run each, in the warm-up's order with the server's BEAM 2; served with the MTP block below):
 
 | | 2,048-token prefill | Decode (no MTP) |
 |---|---|---|
 | Before | 1,281.5 ms (1,598 tok/s) | 31.52 ms a step |
 | After | 1,279.4 ms (1,601 tok/s) | 31.41 ms a step |
+
+**Served, with the MTP block** (`tools/pi_replay.py`, the user's pi session, 30 requests; llama-swap's command: `UD-Q4_K_XL`, `--draft-temperature 1`, 262,144; c18eae9 against the fix, each from its own saved programs, one server start a run, the two alternated):
+
+| | Median tok/s | Mean | Range | Token-weighted | Accepted | Per request (median) | Tokens a cycle | Cycle | Per token |
+|---|---|---|---|---|---|---|---|---|---|
+| Before, seed 1000 | 56.4 | 56.4 | 43.1–76.3 | 51.9 | 56.9% | 63.1% | 3.78 | 72.6 ms | 19.2 ms |
+| After, seed 1000 | 55.8 | 56.2 | 41.9–69.8 | 55.8 | 60.6% | 62.6% | 4.18 | 74.8 ms | 17.9 ms |
+| Before, seed 2000 | 52.2 | 53.7 | 38.9–75.5 | 52.2 | 57.4% | 58.3% | 3.83 | 73.2 ms | 19.1 ms |
+| After, seed 2000 | 56.1 | 55.5 | 42.2–73.2 | 55.9 | 61.2% | 61.7% | 4.15 | 74.2 ms | 17.9 ms |
+
+- The fix resamples the replies: 10 and 11 of the 30 requests kept their length.
+- Paired request by request over both seeds' 60 (after minus before, mean and 90% interval): acceptance +0.2 points (-2.1 to +2.4), the cycle +0.45 ms (-0.6 to +1.5), the decode rate +3.0% (-0.4 to +6.5). Without request 2: -0.2 points, +0.34 ms, +2.5% (-1.0 to +6.0).
+- So no difference beyond about 2.5 points of acceptance or 1.5 ms a cycle. The replay cannot show a change of 1 point.
+- The token-weighted rate's +7% comes mostly from request 2, the longest reply (7,739 and 4,005 tokens before). Its acceptance rose 11 points in both seeds, but that request alone ranges from 47% to 70% by seed ("Less glue in a pass"), so two seeds do not establish it.
+- Greedy (temperature 0, a trace line per cycle): the texts part within a few tokens of most replies' start, 865 of 17,442 tokens shared. On the shared text 69.0% against 68.4% of about 860 drafts; overall 64.7% against 65.2%. Of the 14 cycles that started at the same token and accepted differently, 5 favoured the code before and 7 the fix.
 
 **Not re-captured:** the golden records. Their calls never reach 33 rows, so they were captured on the kernel throughout, the first prompt included, and the fix leaves them as they were.
 
