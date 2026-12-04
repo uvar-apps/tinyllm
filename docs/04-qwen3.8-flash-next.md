@@ -1693,7 +1693,7 @@ What this changes:
   - Both calls attend to the same keys: row 0's 513 selected blocks are the same list.
   - So the difference is the attention's own rounding (fp16 probabilities, keys split differently for 1 and for 5 rows) on this prompt's state, which the float32 alpha/beta of the prefill changed.
   - With the change and a 2,296-token prompt every check passes, that one at 2.5e-7. Every other check passes at 2,300: rows bit for bit or within rounding, the rollbacks, the continued chains.
-  - **Across prompt lengths.** The same check with and without the change (`UD-IQ4_XS`, the test's settings, the 76 source files as the text), block 3's attention sublayer, 1 row against 5 and against 8:
+  - **Across prompt lengths.** The same check with and without the change (`UD-IQ4_XS` as in the test, without its `--copy 15`, which only adds a rollback after this check; all 76 source files as the text, the test's 40 at its start), block 3's attention sublayer, 1 row against 5 and against 8:
 
     | Prompt | With the change | Without |
     |---|---|---|
