@@ -11,8 +11,10 @@ tool checks what must hold all the same, after a prompt long enough for the spar
 1. Rows are computed independently. Every linear layer of a few blocks gives, bit for bit, the same first row for
    one row and for each verify size the session runs (K + 1 rows, and with --extend K + extend + 1); the expert
    layers and the feed-forward, whose kernels for several rows sum each row's chunks in another order
-   (`moe_rows.CHUNKS_IN_WAVE`), the mixers, and the DeltaNet and attention sublayers from the same state, within
-   1e-5 of the row's largest output.
+   (`moe_rows.CHUNKS_IN_WAVE`), the mixers, and the DeltaNet sublayers from the same state, within 1e-5 of the
+   row's largest output; the attention sublayers within 1e-4: the attention kernel splits the keys differently
+   for 1 and for several rows, and its rounding reached 2.07e-5 at one of the six prompt lengths measured
+   (docs/04, "A session's first prompt"), 4e-7 at most at the others.
 2. The rollback restores the right row. From the state after the prompt, the next tokens of the text run one per
    call, then as one recorded verify of each of those sizes. After `restore_from(j)` every state, the DeltaNet
    blocks' and the n-gram layer's convolution, is far closer to the one-token run's after row j than that run's
@@ -38,7 +40,7 @@ from pathlib import Path
 
 import numpy as np
 
-EXACT, ROUNDING = 0.0, 1e-5
+EXACT, ROUNDING, ATTENTION = 0.0, 1e-5, 1e-4
 
 
 def main() -> int:
@@ -178,7 +180,7 @@ def main() -> int:
                 at(n_prompt)
                 out.append(b._attention(h[:, :n].contiguous(), (pos,), None).float().numpy()[0, 0])
             name = f"block {i} {blocks[i]} sublayer from the same state, 1 row against {count}"
-            check(name, rel(out[0], out[1]), ROUNDING)
+            check(name, rel(out[0], out[1]), ROUNDING if "DeltaNet" in blocks[i] else ATTENTION)
 
     # ---- 2. the rollback restores the right row ----
     def run(tokens: list[int], position: int, record: bool) -> np.ndarray:

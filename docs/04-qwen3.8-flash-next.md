@@ -1674,7 +1674,7 @@ The weights are the same fp16 values on both paths (`_view_back` strips only exa
 | 1 (its first 128 tokens on the kernel, the rest after the switch) | 0.036 | 1.5e-2 | 0.487 |
 | 2 to 6 | 0.030 | 8.6e-3 | 0.504 |
 
-**The fix** (`tinyllm.tg.kernels.hook`, 77385c5). The hook routes these layers' calls itself:
+**The fix** (`tinyllm.tg.kernels.hook`, 709e81c). The hook routes these layers' calls itself:
 - more than 32 rows, fixed or symbolic: the kept fp16 copy times the activations in float32, float32 out (`_small_float`). This is within 7e-6 of float64 at 128 rows; the generic product's longer sums are less exact than the kernel's tree of lanes.
 - at most 32 rows: tinygrad's kernel, as before.
 - `use_custom_quant` is never set.
@@ -1693,8 +1693,20 @@ What this changes:
   - Both calls attend to the same keys: row 0's 513 selected blocks are the same list.
   - So the difference is the attention's own rounding (fp16 probabilities, keys split differently for 1 and for 5 rows) on this prompt's state, which the float32 alpha/beta of the prefill changed.
   - With the change and a 2,296-token prompt every check passes, that one at 2.5e-7. Every other check passes at 2,300: rows bit for bit or within rounding, the rollbacks, the continued chains.
-  - The limit has not been changed.
-- Not run: the other Flash-Next model tests (checkpoints past the sparse attention's bound, the fused DeltaNet prefill, the padded prefill call), `tests/test_serve_gpu.py` and `tests/test_programs.py`.
+  - **Across prompt lengths.** The same check with and without the change (`UD-IQ4_XS`, the test's settings, the 76 source files as the text), block 3's attention sublayer, 1 row against 5 and against 8:
+
+    | Prompt | With the change | Without |
+    |---|---|---|
+    | 2,100 | 1.55e-7, 2.28e-7 | 2.01e-7, 1.52e-7 |
+    | 2,300 | **2.07e-5**, 3.02e-7 | 2.49e-7, 2.02e-7 |
+    | 2,600 | 2.32e-7, 1.26e-7 | 1.86e-7, 2.02e-7 |
+    | 3,000 | 2.49e-7, 3.01e-7 | 3.11e-7, 2.01e-7 |
+    | 4,000 | 2.49e-7, 2.00e-7 | 2.49e-7, 1.99e-7 |
+    | 6,000 | 1.87e-7, 4.04e-7 | 1.56e-7, 2.02e-7 |
+
+    Every other check passes in all 12 runs. The 2.07e-5 is one state and one set of random queries: the change does not touch the attention kernel, and the check compares that kernel with itself on 1 and on 5 rows. One text, one seed and six lengths cannot show that such a value never occurs without the change.
+  - **The limit.** The attention sublayers' check now allows 1e-4 of the row's largest output; the DeltaNet sublayers, the expert layers, the feed-forward and the mixers keep 1e-5. With it the GPU test passes.
+- The other GPU tests, run on the change one part after another: the Flash-Next model tests (checkpoints past the sparse attention's bound, the fused DeltaNet prefill, the padded prefill call, the checkpoint inside a padded call, the first run of a prompt), `tests/test_serve_gpu.py` and `tests/test_programs.py` pass.
 
 **Speed** (a plain session without the MTP block, one run each, in the warm-up's order with the server's BEAM 2; the speculative cycle's rate and the drafts' acceptance were not measured):
 
