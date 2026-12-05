@@ -509,6 +509,45 @@ copied blocks of 15, chains continued by 3, the native 1,048,576 context):
   resumes from a state checkpoint before the end of what it held (section 2).
 
 
+**tinyllm, Flash-Next `UD-Q4_K_XL`** (same day, same code, the llama-swap entry's settings: 4 MTP drafts from the
+block's own Q8_0 file, chains continued by 3, copied blocks of 15, `--draft-temperature 1`, the native 262,144
+context):
+
+| Users | Later turns: decode median | Later turns: first token median (p90) | Their prompts reused | Side requests: first token median | Total tok/s |
+|---|---|---|---|---|---|
+| 1 | 50.1 | 6.16 s (6.41) | 76% | 0.55 s | 35.9 |
+| 2 | 46.8 | 30.07 s (43.33) | 0% | 17.26 s | 22.6 |
+| 4 | 47.9 | 63.50 s (88.06) | 0% | 53.44 s | 26.9 |
+| 8 | 47.3 | 129.92 s (173.69) | 0% | 117.74 s | 27.4 |
+
+The same pattern as Qwen4's, slower: each turn's whole prompt runs again from 2 users on, at about 1,300 tok/s.
+
+**Gufo 0.38.1, Flash-Next `UD-Q4_K_XL`** (the llama-swap entry's container and MTP file, with `--sessions 8`).
+At the native context it refused to load: "8 sessions at 262144-token context need ... 9.6 GiB each, but only ...
+36.7 GiB of device memory is available; at most 3 sessions fit". It claims every session's full context when it
+loads. It ran with `--context 65536`, as its own benchmark does (section 5); the bench's conversations stay under
+21,000 tokens.
+
+| Users | Later turns: decode median | Later turns: first token median (p90) | Their prompts reused | Side requests: first token median | Total tok/s |
+|---|---|---|---|---|---|
+| 1 | 40.4 | 2.47 s (3.18) | 80% | 0.01 s | 42.0 |
+| 2 | 28.0 | 1.70 s (2.71) | 91% | 0.09 s | 65.2 |
+| 4 | 17.5 | 0.46 s (2.81) | 92% | 0.11 s | 74.2 |
+| 8 | 10.5 | 10.96 s (18.76) | 85% | 7.02 s | 74.1 |
+
+- **Each session keeps its conversation:** 85–92% of a later turn's prompt is reused at every user count, and up
+  to 4 users a turn starts within about 3 s. At 8 users the side requests find no session of their own (3% reused) and
+  the turns wait 11 s.
+- **The rate is shared:** each request decodes at 28 tok/s with 2 users, 17.5 with 4 and 10.5 with 8. The total
+  stops at about 74 tok/s from 4 users on.
+- **Against tinyllm:** at 8 users Gufo's total is 2.7 times tinyllm's (74.1 against 27.4), and a turn's first token
+  comes 12 times sooner (11 s against 130 s). tinyllm's requests decode 4.5 times faster once they start (47.3
+  against 10.5).
+- Alone, Gufo's turns start sooner (2.5 s against 6.2 s, and side requests at once: their prompts are cached), but
+  decode slower (40.4 against 50.1).
+- Each user count reruns the same conversations, so the first turns of 2 users and more find the earlier runs'
+  prompts (Gufo reused 85–87%, tinyllm 0–48%). The later turns' figures do not depend on that.
+
 ### 13.5 Milliseconds against rows, and invariance (Qwen4)
 
 `tools/rows_probe.py` builds Qwen4 `UD-Q4_K_XL` as `tinyllm serve` does and splits a decode step in two:
