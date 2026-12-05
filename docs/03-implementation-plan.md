@@ -283,6 +283,7 @@ Work
 - **4f. Long context.** 8-bit KV cache option; attention kernel behaviour beyond 100k tokens.
 - **4g. Qwen3.8-Flash-Next.** The `qwen4exp` architecture (512-expert MoE, indexer, compressed attention, host-mapped n-gram embeddings) on the slot engine. Research and the step plan (F1 to F5): [04-qwen3.8-flash-next.md](04-qwen3.8-flash-next.md). F1 (both files correct and served) done 2026-11-24; F5 (prompt reuse) and F2's sparse attention done 2026-11-25; F3 (prefill) in progress: about 650–800 tok/s against the 1,500 target.
 - **4h. Accuracy audit.** Perplexity and logit divergence of the integer-activation decode path against a float reference, per quantization type.
+- **4i. Qwen4-35B-A3B.** The same `qwen4exp` architecture as Flash-Next at half its size (width 2,048 against 2,560, 256 experts against 512, 1,048,576 positions), `UD-Q4_K_XL` and `UD-Q8_K_XL`, on code of its own (`tinyllm.qwen4`) so that no code another model runs changes. Research, the step plan (Q0 to Q7) and its results: [05-qwen4-35b-a3b.md](05-qwen4-35b-a3b.md); the separate code and its proof: [06-qwen4-own-code.md](06-qwen4-own-code.md). Q0 to Q7 done 2026-12-05.
 
 Exit criteria
 
