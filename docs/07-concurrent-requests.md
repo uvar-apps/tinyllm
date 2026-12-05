@@ -166,7 +166,8 @@ That is 76 ms plus 3.7 ms a row, the same 6× at 8 rows as Gufo's plain table.
 - **Taking turns with drafting can beat batched plain decoding.** Sessions taking turns with drafting total about
   one stream's rate: on Flash-Next medians of 47–54 tok/s on the user's pi replays (2026-11-29 and 2026-11-30), on
   Qwen4 `UD-Q4_K_XL` a median of 83.0 on the agent bench (README). Gufo's batched plain decoding on Flash-Next totals 50.66 tok/s at 2 users
-  and 86.01 at 4. So below a few sessions turns with drafting win; C0 measures the crossover for each model.
+  and 86.01 at 4. So below a few sessions turns with drafting win; C0 measures the crossover for each model
+  (Qwen4: from 4 sessions, section 13.5).
 - **Each request runs slower than alone.** The plan reports per-request medians beside every total.
 - **docs/03's phase 2 targets do not carry over.** Its 40 and 68 tok/s at 4 and 8 streams came from the probe
   above (plain decoding, same position, before drafting existed). Step C0 measures milliseconds against rows for
@@ -326,7 +327,9 @@ So if the row count follows the occupancy, a request's greedy output depends on 
   plain-decoding request may be slower;
 - **(c)** write kernels that give a row the same result for any count. The cost is unknown.
 
-Decision 3 asks which one. It is needed before the first batched step, C3.
+Decision 3 asks which one. It is needed before the first batched step, C3. C0's answers for Qwen4 are in
+section 13.5: no family is exact across counts, but at a fixed count a row's result does not depend on the rows
+beside it.
 
 ## 9. Plan
 
@@ -364,7 +367,8 @@ Decision 3 asks which one. It is needed before the first batched step, C3.
    this plan's route: today's sessions, extended per model in new modules.
 2. **First model.** Qwen4 (recommended, section 10) or Flash-Next.
 3. **Exactness on Flash-Next and Qwen4** (section 8): (a) document it, (b) fixed kernel family when `--sessions`
-   is above 1, or (c) kernels exact for any row count.
+   is above 1, or (c) kernels exact for any row count. C0 (section 13.5): (b) holds only as a fixed, padded row
+   count.
 4. **Memory.** One pool, the first session's native context included, the oldest session first (recommended,
    section 5), or Gufo's equal sessions with a smaller `--context` each. On Flash-Next `UD-Q4_K_XL`: sessions
    sharing the first session's positions, or sessions without batching.
@@ -474,3 +478,118 @@ space, and backs only eight 2 MiB pieces around five runs of 8 positions: sessio
 - State as arguments would do for C1's turns (0.5 ms of host time per call), but not for batched calls (4 ms at
   eight sessions).
 
+### 13.4 Baselines: several users today
+
+`tools/concurrent_bench.py` runs N users of one server at once:
+- each user holds a conversation that grows turn by turn at agent lengths: a coding agent (agent_bench.py's 4,000
+  token system prompt and tools, one Rust or Python module a turn), or, one user in four, a writer editing a
+  report one section at a time;
+- after every turn the user's client sends its side request (a title: 472–473 prompt tokens here against the
+  client's 479, at most 128 out), and the next turn 0.1 s later;
+- greedy, replies of at most 512 tokens, 6 turns per user, users starting 0.5 s apart.
+
+It reports per-request medians of the decode rate and of the first token (queue included), and every token
+generated over the wall time. Runs: one server start each, programs restored from a copy, port 8011.
+
+**tinyllm, Qwen4 `UD-Q4_K_XL`** (2026-12-06, main at 95e74e0's code, `tinyllm serve` defaults: 2 MTP drafts,
+copied blocks of 15, chains continued by 3, the native 1,048,576 context):
+
+| Users | Later turns: decode median | Later turns: first token median (p90) | Their prompts reused | Side requests: first token median | Total tok/s |
+|---|---|---|---|---|---|
+| 1 | 81.9 | 2.73 s (2.85) | 78% | 0.25 s | 52.0 |
+| 2 | 76.1 | 18.67 s (25.84) | 3% | 10.27 s | 33.3 |
+| 4 | 79.0 | 36.74 s (46.87) | 0% | 29.76 s | 40.8 |
+| 8 | 79.2 | 73.54 s (101.09) | 0% | 67.28 s | 40.8 |
+
+- Every request ran at the single-stream rate once it started (77–87 tok/s): the cost of more users is all in the
+  wait.
+- From 2 users on, nothing is reused: each turn finds another conversation's tokens in the one session and runs its
+  whole prompt again (11,000–15,000 tokens a turn). That, not decoding, holds the total near 41 tok/s.
+- Even alone, a later turn reuses only 78%: the side request between turns takes the one session, and the turn
+  resumes from a state checkpoint before the end of what it held (section 2).
+
+
+### 13.5 Milliseconds against rows, and invariance (Qwen4)
+
+`tools/rows_probe.py` builds Qwen4 `UD-Q4_K_XL` as `tinyllm serve` does and splits a decode step in two:
+- **The shared part,** which batched decoding (C3) would run once for B rows, one row per session. It covers the
+  455 projections that one decode step makes through its layers' calls (recorded from an uncaptured step; the head
+  is one of them) and the 40 feed-forwards, as two captured programs at each row count.
+  - The inputs are random-normal values.
+  - The experts are not random: row i takes the choices that the last token of snippet i made in a real prefill
+    (64 snippets of Python, Rust and prose).
+- **The rest, per session:** the decode step (one session, plain, greedy) at three depths, minus the shared part at
+  one row.
+
+Each time is the median of 100 calls with polling waits, after 3 s of running the program (the shared part) or 20
+s of decoding (the steps). The decode step at 4,096 positions took 18.84 ms, 53 tok/s, the README's plain-decoding
+rate, so the session ran normally after the recording.
+
+| Rows | 1 | 2 | 4 | 8 | 15 | 16 | 32 | 33 | 64 |
+|---|---|---|---|---|---|---|---|---|---|
+| Experts read per block (of 256) | 8 | 15 | 24 | 45 | 63 | 65 | 84 | 84 | 96 |
+| Projections, ms | 10.22 | 10.34 | 10.83 | 11.59 | 135.54 | 11.61 | 12.53 | 299.60 | 15.80 |
+| Feed-forwards, ms | 4.25 | 7.11 | 11.45 | 21.91 | 40.32 | 30.51 | 40.04 | 56.20 | 47.32 |
+| Shared part, ms | 14.47 | 17.46 | 22.28 | 33.50 | 175.86 | 42.12 | 52.57 | 355.80 | 63.12 |
+
+- **The projections hardly grow** (10.2 to 15.8 ms from 1 to 64 rows): their weights are read once for all the rows.
+- **The experts grow with the experts read** (8 to 96 per block, 4.3 to 47.3 ms). They are the cost of batching on
+  this model.
+- **15 and 33 rows are off the fast paths:** the projections take 136 and 300 ms.
+  - At 33 rows most give one-row decoding's values (81 of 455 differ, by 2e-6), so most seem to run tinygrad's own
+    kernel.
+  - At 15 rows they give 8 rows' values; the cause is not identified.
+  - Only these two counts were tried outside 1, 2, 4, 8, 16, 32 and 64, so batched programs should pad to one of
+    those.
+
+**The rest of a step,** per session:
+
+| Depth | 4,096 | 32,768 | 131,072 |
+|---|---|---|---|
+| Decode step, ms | 18.84 | 19.59 | 20.28 |
+| Minus the shared part at one row, ms | 4.37 | 5.12 | 5.81 |
+
+The rest includes what a step runs once however many rows it has (launches, the sampler's fixed work). Attention
+for B sessions is counted as B times one session's, not measured. So B × the rest over-counts: the step times below
+are upper bounds, and the totals lower bounds.
+
+| Sessions | Step at 4k, ms | Total tok/s | Step at 32k | Total | Step at 128k | Total |
+|---|---|---|---|---|---|---|
+| 1 | 18.8 | 53.1 | 19.6 | 51.0 | 20.3 | 49.3 |
+| 2 | 26.2 | 76.4 | 27.7 | 72.2 | 29.1 | 68.8 |
+| 4 | 39.8 | 100.6 | 42.8 | 93.5 | 45.5 | 87.9 |
+| 8 | 68.4 | 116.9 | 74.5 | 107.4 | 80.0 | 100.0 |
+| 16 | 112.0 | 142.9 | 124.1 | 128.9 | 135.1 | 118.5 |
+| 32 | 192.3 | 166.4 | 216.5 | 147.8 | 238.4 | 134.2 |
+| 64 | 342.6 | 186.8 | 391.0 | 163.7 | 434.9 | 147.2 |
+
+- **The crossover with taking turns.** Sessions taking turns with drafting total about one session's rate: 81.9
+  tok/s, 13.4's decode median. Even at this bound, batched plain decoding beats that from 4 sessions (100.6 at 4k
+  positions, 87.9 at 128k), but not at 2 (76.4).
+- **Each request runs slower:** about 25 tok/s each at 4 sessions at this bound, against 81.9 alone. Drafting
+  inside batched steps (C4) is what lifts that.
+- C3's criterion ("within 90% of C0's prediction") is set against these bounds.
+
+**Invariance** (section 8). Row 0's outputs, from the same inputs and experts, were compared between every pair of
+row counts. At 2, 8, 16 and 64 rows they were also compared with the same programs run with other rows and other
+experts beside row 0.
+- **At a fixed count, the neighbours do not matter.** With every other row and its experts changed, row 0's 455
+  projections and 40 feed-forwards came back bit-identical at 2, 8, 16 and 64 rows.
+- **Across counts, nothing is exact:**
+  - **1 to 15 rows:** the projections are bit-identical at 1, 2, 4 and 8 rows; one differs at 15, by 1.3e-7. The
+    feed-forwards differ from one row's at every count, and among 2 to 15 rows in 13–24 of 40, by at most 3.1e-7 of
+    the row's largest value.
+  - **16 to 64 rows (matrix cores, fp16 activations):** 16 and 32 give the same projections. 64 changes 90 of them
+    by 2.3e-3, because the BF16 and F16 layers take matrix cores from 64 rows (`densemm.DENSE_ROWS`). The
+    feed-forwards differ in 14–17 of 40, by at most 1.4e-7.
+  - **Between the two families:** 365 of 455 projections differ by 1.1e-2, and every feed-forward by 1.9e-2.
+- The inputs are random-normal, not a model's activations, so these magnitudes are only indicative.
+
+**For decision 3,** option (b) as section 8 words it fails: no family gives a row the same result for every count
+from 2 up. One form of it holds: **a fixed row count, padded whatever the occupancy.**
+- A request's output is then the same whatever runs beside it, though not `--sessions 1`'s.
+- The cost is a step of that count with one session in it. At 8 rows a lone session's step is at most 33.5 + 4.4 =
+  37.9 ms, against 18.8.
+- Most of that is the padded rows' experts: the projections cost 11.6 ms at 8 rows against 10.2 at one. Padded
+  rows that skip their experts would bring the step close to one row's. Whether skipping them leaves row 0 the same
+  is not measured. The neighbour check suggests so.
