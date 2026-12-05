@@ -102,6 +102,10 @@ def main(args: argparse.Namespace) -> int:
     from tinyllm.weights.resolve import find_model
 
     path = find_model(args.model)
+    from tinyllm import qwen4
+
+    if qwen4.handles(path):  # Qwen4-35B-A3B runs on code of its own (tinyllm.qwen4); every other model on this
+        return qwen4.run(args, path)
     arch = architecture(path)
     chunk = args.chunk or ARCH_CHUNK.get(arch, DEFAULT_CHUNK)
     beam = args.beam if args.beam is not None else ARCH_BEAM.get(arch, 0)
