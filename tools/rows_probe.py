@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Milliseconds against rows: what one decode step for B sessions at once would cost (docs/07, C0, probe 3).
 
-    DEV=KFD+AMD uv run python tools/rows_probe.py <Qwen4-35B-A3B-...-00001-of-00002.gguf> --programs DIR
+    DEV=KFD+AMD uv run python tools/rows_probe.py <first shard of Qwen4-35B-A3B or Flash-Next> --programs DIR
 
 Batched decoding (docs/07, C3) runs the shared part of a step once for B rows, one row per session: every
 projection, the experts and the head. The rest runs per session: attention over the session's cache, the DeltaNet
@@ -27,7 +27,7 @@ Invariance (docs/07 section 8): every input is made once at the most rows and a 
 so row 0 is the same row at every count; its outputs are compared across every pair of counts, and, at the
 --neighbours counts, against the same programs run again with other rows and other experts beside row 0.
 
-The runner is built as `tinyllm serve` builds Qwen4's, so a saved program set loads: pass --programs a directory
+The runner is built as `tinyllm serve` builds the model's, so a saved program set loads: pass --programs a directory
 holding a copy of one, never the directory the server uses. Each time is the median of --repeat calls, each timed
 to its end with polling waits, after --warm-shared seconds of running the program, and after --warm seconds of
 decoding at each depth (the CPU clock drops under load).
@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import functools
+import gc
 import importlib
 import os
 import statistics
@@ -52,7 +53,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_bench
 import concurrent_bench
 
-SNIPPETS, SNIPPET = 64, 32  # snippets in the recording prompt, tokens each: one chunk of 2,048
+SNIPPETS = 64  # snippets in the recording prompt (--snippet tokens each: 32, one chunk of 2,048)
 
 
 def texts() -> list[str]:
@@ -67,12 +68,13 @@ def texts() -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("model", type=Path, help="the first shard of Qwen4-35B-A3B")
+    ap.add_argument("model", type=Path, help="the first shard of Qwen4-35B-A3B or Qwen3.8-Flash-Next")
     ap.add_argument("--programs", type=Path, default=None, help="a directory of saved programs (a copy)")
     ap.add_argument("--rows", default="1,2,4,8,15,16,32,33,64", help="row counts (at most 64)")
     ap.add_argument(
         "--depths", default="4096,32768,131072", help="positions the per-session part is timed at ('': none)"
     )
+    ap.add_argument("--snippet", type=int, default=32, help="tokens a snippet of the recording prompt (64 snippets)")
     ap.add_argument("--repeat", type=int, default=100)
     ap.add_argument("--neighbours", default="2,8,16,64", help="row counts where row 0 is run beside other rows too")
     ap.add_argument("--warm-shared", type=float, default=3.0, help="seconds each shared program runs before timing")
@@ -82,24 +84,33 @@ def main() -> int:
     rows = [int(r) for r in args.rows.split(",")]
     depths = [int(d) for d in args.depths.split(",") if d]
     neighbours = {int(r) for r in args.neighbours.split(",") if r}
+    snippet = args.snippet
     assert max(rows) <= SNIPPETS
 
-    from tinyllm.qwen4 import serve as q4_serve
+    from tinyllm import qwen4
+    from tinyllm.server import serve as tl_serve
 
-    os.environ.setdefault("JITBEAM", str(q4_serve.BEAM))  # as the server sets it, for the programs' key
+    is_qwen4 = qwen4.handles(args.model)  # Qwen4-35B-A3B on its own code; Flash-Next as `tinyllm serve` runs it
+    arch = tl_serve.architecture(args.model)
+    if is_qwen4:
+        from tinyllm.qwen4 import serve as q4_serve
+
+        beam = q4_serve.BEAM
+    else:
+        beam = tl_serve.ARCH_BEAM.get(arch, 0)
+    if beam:
+        os.environ.setdefault("JITBEAM", str(beam))  # as the server sets it, for the programs' key
     from tinyllm import device
 
     device.configure("amd")
     import numpy as np
-    from tinygrad import Tensor, TinyJit
+    from tinygrad import Device, Tensor, TinyJit
 
     tg_function = importlib.import_module("tinygrad.function")  # the module: `tinygrad.function` is the decorator
     from tinygrad.helpers import Context
     from tinygrad.llm import model as llm_model
     from tinygrad.llm.kernels import amd
 
-    from tinyllm.qwen4.runner import Qwen4Runner
-    from tinyllm.qwen4.tg.tokenizer import Qwen4Tokenizer
     from tinyllm.runner.checkpoints import CHECKPOINTS
     from tinyllm.tg import set_wait, synchronize
     from tinyllm.tg.kernels import hc as tg_hc
@@ -107,24 +118,54 @@ def main() -> int:
     from tinyllm.weights import gguf
 
     kv = gguf.read(args.model, header_only=True).kv
-    context = int(kv[f"{kv['general.architecture']}.context_length"])
     start = time.perf_counter()
-    runner = Qwen4Runner(
-        args.model,
-        context,
-        chunk=q4_serve.CHUNK,
-        speculative=q4_serve.DRAFTS,
-        checkpoints=CHECKPOINTS,
-        copy=q4_serve.COPY,
-        programs=args.programs,
-        extend=q4_serve.EXTEND,
-    )
+    runner: Any
+    if is_qwen4:
+        from tinyllm.qwen4.runner import Qwen4Runner
+        from tinyllm.qwen4.tg.tokenizer import Qwen4Tokenizer
+
+        runner = Qwen4Runner(
+            args.model,
+            int(kv[f"{arch}.context_length"]),
+            chunk=q4_serve.CHUNK,
+            speculative=q4_serve.DRAFTS,
+            checkpoints=CHECKPOINTS,
+            copy=q4_serve.COPY,
+            programs=args.programs,
+            extend=q4_serve.EXTEND,
+        )
+        make_tokenizer: Any = Qwen4Tokenizer
+    else:  # `tinyllm.server.serve.main`'s runner with its defaults: MTP drafting from the block's own file
+        from tinyllm.runner.upstream import UpstreamRunner
+        from tinyllm.tg import yarn as tl_yarn
+        from tinyllm.tg.tokenizer import GGUFTokenizer
+
+        mtp = None if tl_serve.has_mtp(args.model) else tl_serve.find_mtp(args.model)
+        drafts = tl_serve.ARCH_DRAFTS.get(arch, (tl_serve.DEFAULT_DRAFTS, tl_serve.DFLASH_DRAFTS))[0]
+        k = drafts if mtp or tl_serve.has_mtp(args.model) else 0
+        context = tl_serve.default_context(args.model)
+        runner = UpstreamRunner(
+            args.model,
+            context,
+            chunk=tl_serve.ARCH_CHUNK.get(arch, tl_serve.DEFAULT_CHUNK),
+            speculative=k,
+            drafter=None,
+            checkpoints=CHECKPOINTS,
+            mtp_path=mtp if k else None,
+            copy=tl_serve.ARCH_COPY.get(arch, 0) if k and mtp else 0,
+            programs=args.programs,
+            extend=tl_serve.ARCH_EXTEND.get(arch, 0) if k and mtp else 0,
+            yarn=tl_yarn.check(kv, context, None),
+        )
+        if hasattr(runner.session, "draft_temperature"):
+            runner.session.draft_temperature = float(tl_serve.DRAFT_TEMPERATURE)
+        make_tokenizer = GGUFTokenizer
     session, model = runner.session, runner.session.model
     saved = session.programs
     print(f"loaded in {time.perf_counter() - start:.1f}s; programs: {'loaded' if saved.restored else saved.note}")
     runner.warmup()
     print(f"warm-up {runner.warmup_seconds:.1f}s")
-    tokenizer = Qwen4Tokenizer(runner.kv)
+    tokenizer = make_tokenizer(runner.kv)
 
     # ---- the model's objects: the feed-forward blocks, the projections, the MTP block's (left out) ----
     leaves = (Tensor, str, bytes, int, float, bool, np.ndarray, type, types.FunctionType, types.MethodType,
@@ -157,8 +198,8 @@ def main() -> int:
 
     # ---- recording and forcing, by class: a block's feed-forward and every projection ----
     state: dict[str, Any] = {"block": None, "record": False, "force": None, "depth": 0}
-    # block -> the selections its feed-forward made, in call order, copied to the host when made: a tensor kept alive
-    # through the uncaptured forward is written out with what it depends on (about 30 GiB more on Qwen4)
+    # block -> the selections its feed-forward made, in call order, copied to the host when made (no live tensors:
+    # one still referenced when tinygrad schedules is written out with what it depends on)
     chosen: dict[int, list[Any]] = {}
     ffn_input: dict[int, tuple[tuple[int, ...], Any]] = {}
     calls: list[tuple[Any, tuple[int, ...], Any]] = []  # projections outside the feed-forward, as called
@@ -244,16 +285,16 @@ def main() -> int:
     ids: list[int] = []
     for text in texts():
         tok = tokenizer.encode(text)
-        mid = max(0, len(tok) // 2 - SNIPPET)
-        ids += tok[mid : mid + SNIPPET]
-    assert len(ids) == SNIPPETS * SNIPPET, len(ids)
+        mid = max(0, len(tok) // 2 - snippet)
+        ids += tok[mid : mid + snippet]
+    assert len(ids) == SNIPPETS * snippet, len(ids)
     session.reset()
     t0 = time.perf_counter()
     with uncaptured():
         session.prefill(ids)
     prefill_calls = len(calls)
     print(f"recorded one prefill call of {len(ids)} tokens in {time.perf_counter() - t0:.1f}s")
-    picks = [SNIPPET * i + SNIPPET - 1 for i in range(SNIPPETS)]  # each snippet's last token
+    picks = [snippet * i + snippet - 1 for i in range(SNIPPETS)]  # each snippet's last token
     selections: dict[int, np.ndarray] = {}
     for b in blocks:
         got = chosen.get(id(b), [])
@@ -372,7 +413,9 @@ def main() -> int:
             f"shared part at {B:2d} rows: {proj_ms[B] + ffn_ms[B]:7.2f} ms = projections {proj_ms[B]:6.2f}"
             f" + feed-forwards {ffn_ms[B]:7.2f} (programs built in {build:.0f}s)"
         )
-        del p_prog, f_prog
+        del p_prog, f_prog, inputs, ffn_x, forced, projections, experts
+        gc.collect()
+        Device[Device.DEFAULT].allocator.free_cache()  # one count's buffers at a time (Flash-Next has ~16 GiB spare)
     shared = {B: proj_ms[B] + ffn_ms[B] for B in rows}
 
     # ---- invariance: row 0's outputs at each row count against every other count, and beside other rows ----

@@ -2,13 +2,13 @@
 
 Status: plan, 2026-12-05. Nothing that serves is built. Sections 1–8 are the research, section 9 the steps (C0–C7),
 section 11 the decisions wanted. If it is accepted, it replaces the route of docs/03's phase 2 (decision 1). Step C0
-is under way: its results so far are in section 13.
+is done (section 13), except Qwen4's Gufo baseline, which needs a Gufo image of 0.40.0 or later (none is local).
 
 Scope: Qwen3.8-Flash-Next and Qwen4-35B-A3B only. Qwen3.8-27B is out of scope since 2026-12-05 (the user: Qwen4
 supersedes it in everything), so no step is planned for it. Its figures in section 4 are kept for comparison.
 
 Gufo figures here are read from its documents on branch `gufo-org` (816c2f8a, 2026-12-04), not measured on this
-machine by tinyllm. Each one carries its date, context and prompt set.
+machine by tinyllm, except section 13.4's. Each one carries its date, context and prompt set.
 
 ## 1. Summary
 
@@ -632,3 +632,74 @@ from 2 up. One form of it holds: **a fixed row count, padded whatever the occupa
 - Most of that is the padded rows' experts: the projections cost 11.6 ms at 8 rows against 10.2 at one. Padded
   rows that skip their experts would bring the step close to one row's. Whether skipping them leaves row 0 the same
   is not measured. The neighbour check suggests so.
+
+### 13.6 Milliseconds against rows, and invariance (Flash-Next)
+
+The same probe on Flash-Next `UD-Q4_K_XL`, built as `tinyllm serve` builds it (MTP block from its own file, the
+native 262,144 context):
+- A decode step makes 545 projections through its layers' calls (a prefill call, 209) and 48 feed-forwards.
+- Rows 15 and 33 were left out. A first run measured 15 rows at 365.8 ms (projections 265.9). That run was stopped
+  by the memory watchdog while building the 32-row programs. The second run releases each row count's buffers
+  before the next, and its lowest available memory was 11.2 GiB.
+- The decode step at 4,096 positions took 34.23 ms (29.2 tok/s), within docs/04's 26–28 for plain decoding.
+
+| Rows | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|---|---|
+| Experts read per block (of 512) | 10 | 19 | 31 | 62 | 96 | 127 | 144 |
+| Projections, ms | 19.32 | 19.75 | 20.46 | 22.47 | 21.12 | 22.70 | 31.21 |
+| Feed-forwards, ms | 9.03 | 15.79 | 24.54 | 51.07 | 75.23 | 100.54 | 119.22 |
+| Shared part, ms | 28.35 | 35.54 | 45.00 | 73.55 | 96.34 | 123.24 | 150.43 |
+
+| Depth | 4,096 | 32,768 | 131,072 |
+|---|---|---|---|
+| Decode step, ms | 34.23 | 35.10 | 38.25 |
+| Minus the shared part at one row, ms | 5.88 | 6.75 | 9.90 |
+
+| Sessions | Step at 4k, ms | Total tok/s | Step at 32k | Total | Step at 128k | Total |
+|---|---|---|---|---|---|---|
+| 1 | 34.2 | 29.2 | 35.1 | 28.5 | 38.2 | 26.1 |
+| 2 | 47.3 | 42.3 | 49.0 | 40.8 | 55.3 | 36.1 |
+| 4 | 68.5 | 58.4 | 72.0 | 55.5 | 84.6 | 47.3 |
+| 8 | 120.6 | 66.4 | 127.6 | 62.7 | 152.7 | 52.4 |
+| 16 | 190.4 | 84.0 | 204.4 | 78.3 | 254.7 | 62.8 |
+| 32 | 311.3 | 102.8 | 339.3 | 94.3 | 440.0 | 72.7 |
+| 64 | 526.6 | 121.5 | 582.6 | 109.9 | 784.0 | 81.6 |
+
+As for Qwen4, the step times are upper bounds and the totals lower bounds.
+- **The crossover with taking turns.** Turns with drafting total 50.1 tok/s (13.4). Batched plain decoding beats
+  that from 4 sessions at 4k and 32k positions (58.4, 55.5), and from 8 at 128k (52.4).
+- **The experts cost more here than on Qwen4.** They grow from 9.0 ms to 51.1 at 8 rows, against 4.3 to 21.9:
+  there are twice as many experts per block (512), 10 chosen per token instead of 8, in 48 blocks.
+- **Gufo batches these rows faster.** Its own plain table (section 4: 125.48 tok/s summed over 8 users, prose,
+  4,096 positions per user) implies about 64 ms a step at 8 rows. That is less than this shared part alone (73.6
+  ms, 51.1 of it the experts at 8 rows on `moe_rows`). Its one-user rate, 28.24, matches tinyllm's 29.2. C5's
+  expert kernels for 2–15 rows have to close that gap. This is Gufo's published figure, not re-measured here.
+- Against Gufo's measured baseline (13.4): with drafting, Gufo totals 74.2 tok/s at 4 users and 74.1 at 8.
+
+**Invariance,** the same checks as 13.5:
+- **At a fixed count, the neighbours do not matter.** Row 0 came back bit-identical with other rows and experts
+  beside it at 2, 8, 16 and 64 rows.
+- **1 to 8 rows:** the projections are bit-identical at 1, 2 and 8 rows. At 4 rows, 48 of 545 differ, by 1.7e-7.
+  The feed-forwards differ from one row's at every count (all 48, by at most 7.0e-7), and among 2 to 8 rows in
+  14–20 of 48, by at most 2.0e-7.
+- **16 to 64 rows:** the projections are the same at 16 and 32 rows. At 64 rows 180 of them differ, by 1.8e-3. The
+  feed-forwards are the same at 32 and 64 rows, and differ from 16 rows' in 18 of 48, by 1.5e-7.
+- **Between the two families:** 365 projections differ by 1.3e-2 (all 545 at 64 rows), and every feed-forward by
+  2.8e-2 to 2.9e-2.
+
+So decision 3 reads the same on both models. Only a fixed, padded row count makes a request's output independent
+of its neighbours.
+
+### 13.7 What the next steps take from C0
+
+- **Sessions first.** From 2 users on, every turn today runs its whole prompt again (13.4). That, not decoding,
+  costs the users their time: later turns wait 18–130 s for a first token against Gufo's 0.5–11 s. C1 and C2
+  remove it without batching.
+- **Memory:** demand-backed regions with a session index bound per call (13.2, 13.3).
+- **Row buckets:** 1, 2, 4, 8, 16, 32 and 64. Both models fall off their fast paths at 15 rows, and Qwen4 at 33
+  rows (13.5, 13.6).
+- **Batching or turns:** batched plain decoding beats turns with drafting from 4 sessions on Qwen4, and from 4 to 8
+  on Flash-Next, even at the bounds. C3's scheduler chooses by these tables.
+- **Exactness (decision 3):** only a fixed, padded row count makes a request's output independent of its
+  neighbours. Its cost depends on padded rows skipping their experts, which C3 has to measure.
+- **Kernels:** on Flash-Next the experts for 2–15 rows are slower than Gufo's batched step implies (13.6).
