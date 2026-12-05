@@ -100,13 +100,14 @@ logged count: prompt, cached, output and copied tokens, cycles and accepted draf
 
 A saved set loads only when its key matches, so other models' program keys are unchanged.
 
-**Qwen4 runs its own code, never the originals.** `tools/qwen4_route_check.py` ran UD-Q4_K_XL at 1,048,576 positions:
+**Qwen4 runs its own code, never the originals.** `tools/qwen4_route_check.py` ran both files at 1,048,576 positions:
 
 - the warm-up, which builds every program: prefill chunks, partial and fixed-length calls, decode, draft-and-verify,
   longer chains, the copied block, restores and padded calls;
 - then a 6,963-token prompt, 8 decoded tokens, 8 cycles and a copied block.
 
-Main's originals of what Qwen4 copied were made to raise if called, and none was reached. Every copy was called:
+Main's originals of what Qwen4 copied were made to raise if called, and none was reached. Every copy was called
+(UD-Q4_K_XL; UD-Q8_K_XL the same but `hook._dense` 7,517 and `gemm.blocked_linear` 1,342):
 
 | Copy | Calls |
 |---|---|
@@ -135,6 +136,9 @@ second (loads them, serves 25 s after launch). All four runs give request lines 
 |---|---|---|---|
 | UD-Q4_K_XL | 2,164 tok/s | 83.0 tok/s | 2,191 / 83.1 |
 | UD-Q8_K_XL | 1,939 tok/s | 55.6 tok/s | 1,928 / 55.1 |
+
+On UD-Q4_K_XL the full SDK check (`tools/openai_sdk_check.py`: stream, reasoning, stop, seed, tools, concurrent,
+speed) passes as on the old branch: the chat prompts reach the engine as the encoder's tokens (`Prompt`).
 
 Qwen4's golden records pass on its own session (`python -m tinyllm.qwen4.oracle check`). So do its kernel checks:
 
