@@ -24,8 +24,10 @@ rows in one launch. Totals are B / prediction; "turns" is the rate one session r
 sessions taking turns share (docs/07, C1).
 
 Invariance (docs/07 section 8): every input is made once at the most rows and a call of B rows takes its first B,
-so row 0 is the same row at every count; its outputs are compared across every pair of counts, and, at the
---neighbours counts, against the same programs run again with other rows and other experts beside row 0.
+so row 0 is the same row at every count; its outputs are compared across every pair of counts. At the
+--neighbours counts the same captured programs run again with their inputs rewritten in place: row 0 beside other
+rows and other experts, and row 0's data in the last slot. Two controls show the rewrites reach the programs: row 1
+changes with its inputs, and row 0's feed-forwards change with its experts; a failed control fails the run.
 
 The runner is built as `tinyllm serve` builds the model's, so a saved program set loads: pass --programs a directory
 holding a copy of one, never the directory the server uses. Each time is the median of --repeat calls, each timed
@@ -197,7 +199,7 @@ def main() -> int:
     print(f"model: {len(model.blk)} blocks, {len(blocks)} with experts, {len(linears)} projections")
 
     # ---- recording and forcing, by class: a block's feed-forward and every projection ----
-    state: dict[str, Any] = {"block": None, "record": False, "force": None, "depth": 0}
+    state: dict[str, Any] = {"block": None, "record": False, "force": None, "depth": 0, "forced": set()}
     # block -> the selections its feed-forward made, in call order, copied to the host when made (no live tensors:
     # one still referenced when tinygrad schedules is written out with what it depends on)
     chosen: dict[int, list[Any]] = {}
@@ -228,6 +230,7 @@ def main() -> int:
         if block is not None and state["record"] and id(block) not in in_mtp:
             chosen.setdefault(id(block), []).append(sel.numpy())  # on the host now: no live tensor
         if block is not None and state["force"] is not None and id(block) in state["force"]:
+            state["forced"].add(id(block))
             return vals, state["force"][id(block)]
         return vals, sel
 
@@ -240,6 +243,7 @@ def main() -> int:
         if block is not None and state["record"] and id(block) not in in_mtp:
             chosen.setdefault(id(block), []).append(sel.numpy())  # on the host now: no live tensor
         if block is not None and state["force"] is not None and id(block) in state["force"]:
+            state["forced"].add(id(block))
             return state["force"][id(block)], probs
         return sel, probs
 
@@ -369,10 +373,14 @@ def main() -> int:
     def row_0(outs: list[Tensor]) -> list[np.ndarray]:
         return [o.numpy()[:, :1] for o in outs]
 
+    def rows_at(outs: list[np.ndarray], i: int) -> list[np.ndarray]:
+        return [o[:, i : i + 1] for o in outs]
+
     proj_ms: dict[int, float] = {}
     ffn_ms: dict[int, float] = {}
     row0: dict[int, tuple[list[np.ndarray], list[np.ndarray]]] = {}  # per row count: the projections', the experts'
-    swapped: dict[int, tuple[list[np.ndarray], list[np.ndarray]]] = {}
+    checks: dict[int, dict[str, tuple[list[np.ndarray], list[np.ndarray]]]] = {}  # the neighbour checks' rows
+    failed: list[str] = []
     for B in rows:
         inputs = {key: first_rows(full_in[key], B, key[1]) for key in proj_keys}
         ffn_x = {id(b): first_rows(full_ffn[id(b)], B, ffn_input[id(b)][1]) for b in blocks}
@@ -394,21 +402,53 @@ def main() -> int:
 
         t0 = time.perf_counter()
         p_prog, f_prog = TinyJit(projections), TinyJit(experts)
+        state["forced"] = set()
         for _ in range(2):
             p_prog()
             f_prog()
         build = time.perf_counter() - t0
+        # every block took the forced choices (`moe_select.select` calls `pairwise_topk` too: both wrappers return them)
+        if len(state["forced"]) != len(blocks):
+            failed.append(f"{B} rows: {len(state['forced'])} of {len(blocks)} blocks took the forced choices")
         proj_ms[B], ffn_ms[B] = timed(p_prog, args.repeat), timed(f_prog, args.repeat)
         row0[B] = (row_0(p_prog()), row_0(f_prog()))
-        if B in neighbours:
-            for key in proj_keys:
-                inputs[key].assign(first_rows(alt_in[key], B, key[1])).realize()
-            for b in blocks:
-                ffn_x[id(b)].assign(first_rows(alt_ffn[id(b)], B, ffn_input[id(b)][1])).realize()
-                s = selections[id(b)]
-                alt_sel = np.concatenate([s[:1], s[::-1][: B - 1]])  # other snippets' choices beside row 0
-                forced[id(b)].assign(Tensor(alt_sel.reshape(1, B, k).astype(np.int32))).realize()
-            swapped[B] = (row_0(p_prog()), row_0(f_prog()))
+        if B in neighbours:  # the same captured programs, their inputs rewritten in place
+
+            def put(
+                proj: dict,
+                ffn: dict,
+                sel: dict,
+                B: int = B,
+                inputs: dict = inputs,
+                ffn_x: dict = ffn_x,
+                forced: dict = forced,
+                p_prog: Any = p_prog,
+                f_prog: Any = f_prog,
+            ) -> tuple[list, list]:
+                """Write these rows into the programs' inputs, run both, and return every output whole."""
+                for key in proj_keys:
+                    inputs[key].assign(Tensor(np.ascontiguousarray(proj[key])).cast(key[1])).realize()
+                for b in blocks:
+                    ffn_x[id(b)].assign(Tensor(np.ascontiguousarray(ffn[id(b)])).cast(ffn_input[id(b)][1])).realize()
+                    forced[id(b)].assign(Tensor(sel[id(b)].reshape(1, B, k).astype(np.int32))).realize()
+                return [o.numpy() for o in p_prog()], [o.numpy() for o in f_prog()]
+
+            base = ({q: full_in[q][:, :B] for q in proj_keys}, {i: f[:, :B] for i, f in full_ffn.items()},
+                    {i: s[:B] for i, s in selections.items()})  # fmt: skip
+            other = ({q: alt_in[q][:, :B] for q in proj_keys}, {i: f[:, :B] for i, f in alt_ffn.items()},
+                     {i: np.concatenate([s[:1], s[::-1][: B - 1]]) for i, s in selections.items()})  # fmt: skip
+            # row 0's inputs and choices in the last slot, other rows before it
+            moved = tuple({i: np.roll(a, -1, axis=0 if n == 2 else 1) for i, a in part.items()}
+                          for n, part in enumerate(other))  # fmt: skip
+            # row 0 with another snippet's experts: its feed-forwards must change if the choices are used
+            experts_0 = (base[0], base[1], {i: np.concatenate([s[-1:], s[1:B]]) for i, s in selections.items()})
+            got = {name: put(*data) for name, data in
+                   (("base", base), ("other", other), ("moved", moved), ("experts", experts_0))}  # fmt: skip
+            slot = {"moved": B - 1}  # where row 0's data sits
+            checks[B] = {name: (rows_at(p, slot.get(name, 0)), rows_at(f, slot.get(name, 0)))
+                         for name, (p, f) in got.items()}  # fmt: skip
+            checks[B]["base 1"] = (rows_at(got["base"][0], 1), rows_at(got["base"][1], 1))
+            checks[B]["other 1"] = (rows_at(got["other"][0], 1), rows_at(got["other"][1], 1))
         print(
             f"shared part at {B:2d} rows: {proj_ms[B] + ffn_ms[B]:7.2f} ms = projections {proj_ms[B]:6.2f}"
             f" + feed-forwards {ffn_ms[B]:7.2f} (programs built in {build:.0f}s)"
@@ -440,12 +480,33 @@ def main() -> int:
                 differ, worst = compare(row0[B][part], row0[ref][part]) if ref != B else (0, 0.0)
                 cells.append(f"{differ:4d} {worst:7.1e}" if ref != B else f"{'-':>12s}")
             print(f"{B:4d} " + " ".join(cells))
-    for B in sorted(swapped):
-        cells = []
-        for part, name in ((0, "projections"), (1, "feed-forwards")):
-            differ, worst = compare(swapped[B][part], row0[B][part])
-            cells.append(f"{name} {differ} of {len(row0[B][part])} differ ({worst:.1e})")
-        print(f"row 0 beside other rows at {B:2d} rows: " + ", ".join(cells))
+
+    def line(a: tuple[list, list], b: tuple[list, list]) -> str:
+        (pd, pw), (fd, fw) = compare(a[0], b[0]), compare(a[1], b[1])
+        return f"projections {pd} of {len(a[0])} differ ({pw:.1e}), feed-forwards {fd} of {len(a[1])} ({fw:.1e})"
+
+    for B in sorted(checks):
+        c = checks[B]
+        print(f"at {B} rows, row 0 against row 0 of the timed runs:")
+        print(f"  rewritten as it was:                {line(c['base'], row0[B])}")
+        print(f"  beside other rows and experts:      {line(c['other'], row0[B])}")
+        print(f"  in the last slot, beside others:    {line(c['moved'], row0[B])}")
+        print(f"  controls: row 1 after the rewrite:  {line(c['other 1'], c['base 1'])}")
+        print(f"  controls: row 0 with other experts: {line(c['experts'], row0[B])}")
+        if compare(c["base"][0], row0[B][0])[0] or compare(c["base"][1], row0[B][1])[0]:
+            failed.append(f"{B} rows: rewriting the same inputs changed row 0")
+        if compare(c["other 1"][0], c["base 1"][0])[0] < len(c["base 1"][0]):
+            failed.append(f"{B} rows: row 1's projections did not all change with its inputs")
+        if compare(c["other 1"][1], c["base 1"][1])[0] < len(blocks):
+            failed.append(f"{B} rows: row 1's feed-forwards did not all change with its inputs")
+        # blocks where snippet 63's choices are not snippet 0's: each of their feed-forwards must change
+        other_set = sum(set(s[0].tolist()) != set(s[-1].tolist()) for s in selections.values())
+        if compare(c["experts"][1], row0[B][1])[0] < other_set:
+            failed.append(f"{B} rows: row 0's feed-forwards changed in fewer than the {other_set} blocks it changed")
+    for f in failed:
+        print(f"CONTROL FAILED: {f}")
+    if failed:
+        return 1
     if not depths:
         return 0
 

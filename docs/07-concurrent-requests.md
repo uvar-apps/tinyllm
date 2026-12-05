@@ -166,7 +166,8 @@ That is 76 ms plus 3.7 ms a row, the same 6× at 8 rows as Gufo's plain table.
 - **Taking turns with drafting can beat batched plain decoding.** Sessions taking turns with drafting total about
   one stream's rate: on Flash-Next medians of 47–54 tok/s on the user's pi replays (2026-11-29 and 2026-11-30), on
   Qwen4 `UD-Q4_K_XL` a median of 83.0 on the agent bench (README). Gufo's batched plain decoding on Flash-Next totals 50.66 tok/s at 2 users
-  and 86.01 at 4. So below a few sessions turns with drafting win; C0 measures the crossover for each model
+  and 86.01 at 4, though with one prose prompt for every user ("Same pp2048 prose prompt"), whose rows may share
+  their experts. So below a few sessions turns with drafting win; C0 measures the crossover for each model
   (Qwen4: from 4 sessions, section 13.5).
 - **Each request runs slower than alone.** The plan reports per-request medians beside every total.
 - **docs/03's phase 2 targets do not carry over.** Its 40 and 68 tok/s at 4 and 8 streams came from the probe
@@ -526,27 +527,29 @@ The same pattern as Qwen4's, slower: each turn's whole prompt runs again from 2 
 At the native context it refused to load: "8 sessions at 262144-token context need ... 9.6 GiB each, but only ...
 36.7 GiB of device memory is available; at most 3 sessions fit". It claims every session's full context when it
 loads. It ran with `--context 65536`, as its own benchmark does (section 5); the bench's conversations stay under
-21,000 tokens.
+21,000 tokens. Each user count had a server start of its own, so no count found an earlier one's conversations in
+its cache. A first run of all four counts on one start found them (the same greedy conversations again) and
+overstated Gufo by up to 21% in total and 5.7 times in a turn's first token.
 
 | Users | Later turns: decode median | Later turns: first token median (p90) | Their prompts reused | Side requests: first token median | Total tok/s |
 |---|---|---|---|---|---|
-| 1 | 40.4 | 2.47 s (3.18) | 80% | 0.01 s | 42.0 |
-| 2 | 28.0 | 1.70 s (2.71) | 91% | 0.09 s | 65.2 |
-| 4 | 17.5 | 0.46 s (2.81) | 92% | 0.11 s | 74.2 |
-| 8 | 10.5 | 10.96 s (18.76) | 85% | 7.02 s | 74.1 |
+| 1 | 42.3 | 2.50 s (2.80) | 80% | 0.01 s | 44.9 |
+| 2 | 22.1 | 2.42 s (2.76) | 81% | 0.07 s | 54.0 |
+| 4 | 15.7 | 2.64 s (3.12) | 80% | 0.10 s | 62.4 |
+| 8 | 9.8 | 13.20 s (18.24) | 79% | 8.28 s | 69.7 |
 
-- **Each session keeps its conversation:** 85–92% of a later turn's prompt is reused at every user count, and up
-  to 4 users a turn starts within about 3 s. At 8 users the side requests find no session of their own (3% reused) and
-  the turns wait 11 s.
-- **The rate is shared:** each request decodes at 28 tok/s with 2 users, 17.5 with 4 and 10.5 with 8. The total
-  stops at about 74 tok/s from 4 users on.
-- **Against tinyllm:** at 8 users Gufo's total is 2.7 times tinyllm's (74.1 against 27.4), and a turn's first token
-  comes 12 times sooner (11 s against 130 s). tinyllm's requests decode 4.5 times faster once they start (47.3
-  against 10.5).
-- Alone, Gufo's turns start sooner (2.5 s against 6.2 s, and side requests at once: their prompts are cached), but
-  decode slower (40.4 against 50.1).
-- Each user count reruns the same conversations, so the first turns of 2 users and more find the earlier runs'
-  prompts (Gufo reused 85–87%, tinyllm 0–48%). The later turns' figures do not depend on that.
+- **Each session keeps its conversation:** about 80% of a later turn's prompt is reused at every user count. Up to
+  4 users a turn starts within about 3 s. At 8 users the side requests find fewer sessions to reuse (39% of their
+  prompts) and the turns wait 13 s.
+- **The rate is shared:** each request decodes at 22.1 tok/s with 2 users, 15.7 with 4 and 9.8 with 8. The total
+  grows from 44.9 to 69.7 tok/s.
+- **Against tinyllm at 8 users:** Gufo's total is 2.5 times tinyllm's (69.7 against 27.4). A turn's first token
+  comes 10 times sooner (13 s against 130 s). tinyllm's requests decode 4.8 times faster once they start (47.3
+  against 9.8).
+- **Alone:** Gufo's turns start sooner (2.5 s against 6.2 s; its side requests start at once, their prompts
+  cached), but decode slower (42.3 against 50.1).
+- tinyllm's four counts ran on one start. Its later turns reuse nothing from 2 users on, so their figures do not
+  depend on that.
 
 ### 13.5 Milliseconds against rows, and invariance (Qwen4)
 
@@ -557,6 +560,9 @@ loads. It ran with `--context 65536`, as its own benchmark does (section 5); the
   - The inputs are random-normal values.
   - The experts are not random: row i takes the choices that the last token of snippet i made in a real prefill
     (64 snippets of Python, Rust and prose).
+  - The first 24 snippets are all Python from tinyllm's own sources. So up to 24 rows are one codebase's tokens,
+    which may share more experts than users mixing code and prose would. The small counts' feed-forward times
+    may be low.
 - **The rest, per session:** the decode step (one session, plain, greedy) at three depths, minus the shared part at
   one row.
 
@@ -610,17 +616,22 @@ are upper bounds, and the totals lower bounds.
 - C3's criterion ("within 90% of C0's prediction") is set against these bounds.
 
 **Invariance** (section 8). Row 0's outputs, from the same inputs and experts, were compared between every pair of
-row counts. At 2, 8, 16 and 64 rows they were also compared with the same programs run with other rows and other
-experts beside row 0.
-- **At a fixed count, the neighbours do not matter.** With every other row and its experts changed, row 0's 455
-  projections and 40 feed-forwards came back bit-identical at 2, 8, 16 and 64 rows.
+row counts. At 2, 8, 16 and 64 rows, the same captured programs were also run again with their inputs rewritten in
+place:
+- **At a fixed count, the neighbours and the slot do not matter.** With every other row and its experts changed,
+  row 0's 455 projections and 40 feed-forwards came back bit-identical at 2, 8, 16 and 64 rows. They also came
+  back bit-identical with row 0's data moved to the last slot.
+- **The controls show the rewrites reached the programs:**
+  - row 1 changed in all 455 projections and all 40 feed-forwards;
+  - row 0 with another snippet's experts changed in all 40 feed-forwards (and in no projection);
+  - every block took the forced choices.
 - **Across counts, nothing is exact:**
   - **1 to 15 rows:** the projections are bit-identical at 1, 2, 4 and 8 rows; one differs at 15, by 1.3e-7. The
-    feed-forwards differ from one row's at every count, and among 2 to 15 rows in 13–24 of 40, by at most 3.1e-7 of
-    the row's largest value.
+    feed-forwards differ from one row's at every count, and among 2 to 15 rows in 13–24 of 40, by up to 3.1e-7 of
+    the row's largest value in this draw of inputs.
   - **16 to 64 rows (matrix cores, fp16 activations):** 16 and 32 give the same projections. 64 changes 90 of them
     by 2.3e-3, because the BF16 and F16 layers take matrix cores from 64 rows (`densemm.DENSE_ROWS`). The
-    feed-forwards differ in 14–17 of 40, by at most 1.4e-7.
+    feed-forwards differ in 14–17 of 40, by up to 1.4e-7 in this draw.
   - **Between the two families:** 365 of 455 projections differ by 1.1e-2, and every feed-forward by 1.9e-2.
 - The inputs are random-normal, not a model's activations, so these magnitudes are only indicative. They also
   depend on the values: a later check at 1 and 2 rows, whose inputs are drawn at 2 rows, found the two counts'
@@ -629,7 +640,8 @@ experts beside row 0.
 
 **For decision 3,** option (b) as section 8 words it fails: no family gives a row the same result for every count
 from 2 up. One form of it holds: **a fixed row count, padded whatever the occupancy.**
-- A request's output is then the same whatever runs beside it, though not `--sessions 1`'s.
+- A request's shared part is then the same whatever runs beside it, though not `--sessions 1`'s. The per-session
+  kernels for several sessions do not exist yet: C3 checks them the same way.
 - The cost is a step of that count with one session in it. At 8 rows a lone session's step is at most 33.5 + 4.4 =
   37.9 ms, against 18.8.
 - Most of that is the padded rows' experts: the projections cost 11.6 ms at 8 rows against 10.2 at one. Padded
@@ -673,18 +685,22 @@ As for Qwen4, the step times are upper bounds and the totals lower bounds.
   that from 4 sessions at 4k and 32k positions (58.4, 55.5), and from 8 at 128k (52.4).
 - **The experts cost more here than on Qwen4.** They grow from 9.0 ms to 51.1 at 8 rows, against 4.3 to 21.9:
   there are twice as many experts per block (512), 10 chosen per token instead of 8, in 48 blocks.
-- **Gufo batches these rows faster.** Its own plain table (section 4: 125.48 tok/s summed over 8 users, prose,
-  4,096 positions per user) implies about 64 ms a step at 8 rows. That is less than this shared part alone (73.6
-  ms, 51.1 of it the experts at 8 rows on `moe_rows`). Its one-user rate, 28.24, matches tinyllm's 29.2. C5's
-  expert kernels for 2–15 rows have to close that gap. This is Gufo's published figure, not re-measured here.
-- Against Gufo's measured baseline (13.4): with drafting, Gufo totals 74.2 tok/s at 4 users and 74.1 at 8.
+- **Gufo's plain table is no measure of these rows.** Its 125.48 tok/s summed over 8 users (section 4) would mean
+  about 64 ms a step, less than this shared part alone (73.6 ms). But every user there runs the same prose prompt,
+  so its rows may share most of their experts. A comparison needs Gufo at 8 rows with different experts, which
+  nothing here measured.
+- The crossover at 4 sessions is thin (58.4 and 55.5 against 50.1), and the small counts' rows are one codebase's
+  Python (13.5): rows of mixed users may cost more there.
+- Against Gufo's measured baseline (13.4): with drafting, Gufo totals 62.4 tok/s at 4 users and 69.7 at 8.
 
 **Invariance,** the same checks as 13.5:
-- **At a fixed count, the neighbours do not matter.** Row 0 came back bit-identical with other rows and experts
-  beside it at 2, 8, 16 and 64 rows.
+- **At a fixed count, the neighbours and the slot do not matter.** At 2, 8, 16 and 64 rows, row 0 came back
+  bit-identical with other rows and experts beside it, and from the last slot.
+- **The controls passed:** row 1 changed in all 545 projections and all 48 feed-forwards. Row 0 with another
+  snippet's experts changed in all 48 feed-forwards. Every block took the forced choices.
 - **1 to 8 rows:** the projections are bit-identical at 1, 2 and 8 rows. At 4 rows, 48 of 545 differ, by 1.7e-7.
-  The feed-forwards differ from one row's at every count (all 48, by at most 7.0e-7), and among 2 to 8 rows in
-  14–20 of 48, by at most 2.0e-7.
+  The feed-forwards differ from one row's at every count (all 48, by up to 7.0e-7 in this draw), and among 2 to 8
+  rows in 14–20 of 48, by up to 2.0e-7.
 - **16 to 64 rows:** the projections are the same at 16 and 32 rows. At 64 rows 180 of them differ, by 1.8e-3. The
   feed-forwards are the same at 32 and 64 rows, and differ from 16 rows' in 18 of 48, by 1.5e-7.
 - **Between the two families:** 365 projections differ by 1.3e-2 (all 545 at 64 rows), and every feed-forward by
@@ -697,13 +713,13 @@ of its neighbours.
 ### 13.7 What the next steps take from C0
 
 - **Sessions first.** From 2 users on, every turn today runs its whole prompt again (13.4). That, not decoding,
-  costs the users their time: later turns wait 18–130 s for a first token against Gufo's 0.5–11 s. C1 and C2
+  costs the users their time: later turns wait 18–130 s for a first token against Gufo's 2.4–13 s. C1 and C2
   remove it without batching.
 - **Memory:** demand-backed regions with a session index bound per call (13.2, 13.3).
 - **Row buckets:** 1, 2, 4, 8, 16, 32 and 64. Both models fall off their fast paths at 15 rows, and Qwen4 at 33
   rows (13.5, 13.6).
 - **Batching or turns:** batched plain decoding beats turns with drafting from 4 sessions on Qwen4, and from 4 to 8
   on Flash-Next, even at the bounds. C3's scheduler chooses by these tables.
-- **Exactness (decision 3):** only a fixed, padded row count makes a request's output independent of its
-  neighbours. Its cost depends on padded rows skipping their experts, which C3 has to measure.
-- **Kernels:** on Flash-Next the experts for 2–15 rows are slower than Gufo's batched step implies (13.6).
+- **Exactness (decision 3):** only a fixed, padded row count makes a request's shared part independent of its
+  neighbours and its slot. Its cost depends on padded rows skipping their experts, which C3 has to measure, with
+  the per-session kernels.
