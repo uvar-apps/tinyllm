@@ -450,8 +450,23 @@ against a copy kept on the host:
   bound offset costs nothing, but session rows of a bound length must be read by tinyllm's kernels, as attention
   already is.
 - **Host time of tinygrad's argument handling** (`_prepare_jit_inputs`): 0.51 ms at 95 tensors, 4.0 ms at 760
-  (5.3 µs a tensor). The same after 15 s of GPU load. 95 is about one Qwen4 session's state and caches; 760 is
-  eight sessions.
+  (5.3 µs a tensor). 95 is about one Qwen4 session's state and caches; 760 is eight sessions. After 15 s of
+  matrix products it was unchanged, but nothing showed that load had lowered the CPU clock (not checked), so the
+  figure under a server's sustained load may be about 3 times as high.
+
+**At the real size** (`tools/session_offset_probe.py`). The region above is 512 MiB, so every offset fits in 32
+bits. A pool at Qwen4's native context does not: 8 sessions × 1,048,576 positions × 1,216 half values (about one
+attention layer's keys and values a position) is 10.2 billion elements. The probe reserves that, 19 GiB of address
+space, and backs only eight 2 MiB pieces around five runs of 8 positions: session 0's first, rows on either side of
+2^31, 2^32 and 2^33 elements, and the last session's last.
+- The compiled source was read before any call went past session 0's first positions. tinygrad commits an index
+  to int32 only when its bounds fit (`commit_int`), so the session's term of the address is computed in 64 bits:
+  `((long)(data2_))*1275068416l`. The position's term, at most 1.3 billion, stays in 32.
+- All 40 rows came back right through the kernel, and each one sat at its exact address when read from the host.
+- The program saved (35 KiB) and restored in a new process ran the same, on a new, partly backed region.
+- An index that tinygrad cannot prove non-negative gets a Python-style wrap: a 64-bit modulo by the buffer's size
+  on every address. The probe's read, `where(k <= pos, pos - k, 0)`, has one. Real kernels should clamp the index
+  instead (`maximum(0)`) or use a gated index (`valid`), as `qsa` does.
 
 **Chosen: mechanism 1 with a session index.**
 - Each kind of per-session buffer is one demand-backed region, held by the session from construction.
