@@ -5,15 +5,16 @@ code another model runs was changed for it.
 
 ## 1. Why
 
-The first port (branch `qwen4`) changed files that every model runs. Two of those changes moved Qwen3.8-Flash-Next's
-output, and its golden records did not show it, because they do not run those paths:
+The first port (branch `qwen4`) changed files that every model runs, and Qwen3.8-Flash-Next's output moved. Its golden
+records did not show it, because they do not run those paths. Two of the changes reached paths Flash-Next runs:
 
 - **BF16 and F16 layers on the tiled prefill kernel (`0ad395d`).** Only Qwen4's layers were meant to take it.
 - **The sparse attention's two-level selection (`78da2f6`).** Calls of a few rows (decode, drafts, the verify) took it
   whenever the block-key buffer held more than 8,192 blocks. That buffer is sized by the configured context, so
   Flash-Next at 262,144 positions took it too.
 
-So the agent bench's greedy requests on Flash-Next differed from main's (docs/05 on branch `qwen4`, `acfe565`).
+The agent bench's greedy requests on Flash-Next differed from main's (docs/05 section 16). The draft head's special
+rows and the MTP settings had changed too, and which change moved the output was not narrowed to one commit.
 
 The rule since: each model is separate. Code that works is reused but never changed. Where Qwen4 needs something
 else, it gets its own copy under its own path.
