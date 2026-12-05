@@ -3,6 +3,9 @@
 Status: 2026-12-05. Qwen4-35B-A3B's support (docs/05, steps Q0–Q7) rebuilt on a new branch from main, so that no
 code another model runs was changed for it.
 
+Branch `qwen4`, the first port, was deleted on 2026-12-05 (last commit `411fff8`, never pushed): the commits this
+document and docs/05 cite from it are on no branch any more and go when git prunes unreachable commits.
+
 ## 1. Why
 
 The first port (branch `qwen4`) changed files that every model runs, and Qwen3.8-Flash-Next's output moved. Its golden
