@@ -15,6 +15,7 @@ harness that checks outputs against tinygrad's own engine and against llama.cpp.
 - [docs/04-qwen3.8-flash-next.md](docs/04-qwen3.8-flash-next.md): Qwen3.8-Flash-Next, research, plan and results
 - [docs/05-qwen4-35b-a3b.md](docs/05-qwen4-35b-a3b.md): Qwen4-35B-A3B, research, plan and results
 - [docs/06-qwen4-own-code.md](docs/06-qwen4-own-code.md): how Qwen4-35B-A3B runs on code of its own, and the proof
+- [docs/07-concurrent-requests.md](docs/07-concurrent-requests.md): serving several requests at once, research and plan (not built)
   that no other model changed
 
 ## Setup

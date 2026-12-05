@@ -202,6 +202,9 @@ stop strings, reasoning and tool-call routing), `UpstreamRunner` (`runner/`), `/
 
 Purpose: the core of the product. Several independent requests share each pass over the weights.
 
+**2026-12-05:** a plan for concurrent requests on today's models, research and steps C0 to C7, which would replace
+2a to 2c (not decided): [07-concurrent-requests.md](07-concurrent-requests.md).
+
 Work
 
 - **2a. Model graph.** `qwen35` written against `ops` with explicit state (design 4.6), running on the `generic` pack. Oracle test against upstream on the small model (CPU) and on the 27B (AMD).
