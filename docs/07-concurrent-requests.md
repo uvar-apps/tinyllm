@@ -622,7 +622,10 @@ experts beside row 0.
     by 2.3e-3, because the BF16 and F16 layers take matrix cores from 64 rows (`densemm.DENSE_ROWS`). The
     feed-forwards differ in 14–17 of 40, by at most 1.4e-7.
   - **Between the two families:** 365 of 455 projections differ by 1.1e-2, and every feed-forward by 1.9e-2.
-- The inputs are random-normal, not a model's activations, so these magnitudes are only indicative.
+- The inputs are random-normal, not a model's activations, so these magnitudes are only indicative. They also
+  depend on the values: a later check at 1 and 2 rows, whose inputs are drawn at 2 rows, found the two counts'
+  feed-forwards 4.7e-4 apart, not 3.1e-7. One rounding that flips, probably in decoding's 8-bit activations
+  (section 8), moves a row much further than the figures above.
 
 **For decision 3,** option (b) as section 8 words it fails: no family gives a row the same result for every count
 from 2 up. One form of it holds: **a fixed row count, padded whatever the occupancy.**
@@ -686,6 +689,7 @@ As for Qwen4, the step times are upper bounds and the totals lower bounds.
   feed-forwards are the same at 32 and 64 rows, and differ from 16 rows' in 18 of 48, by 1.5e-7.
 - **Between the two families:** 365 projections differ by 1.3e-2 (all 545 at 64 rows), and every feed-forward by
   2.8e-2 to 2.9e-2.
+- As on Qwen4, other input values can put the small differences much higher (13.5).
 
 So decision 3 reads the same on both models. Only a fixed, padded row count makes a request's output independent
 of its neighbours.
