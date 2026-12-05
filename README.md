@@ -12,6 +12,10 @@ harness that checks outputs against tinygrad's own engine and against llama.cpp.
 - [docs/01-research-findings.md](docs/01-research-findings.md): what was measured and why the design looks the way it does
 - [docs/02-design.md](docs/02-design.md): architecture and decisions
 - [docs/03-implementation-plan.md](docs/03-implementation-plan.md): phases, exit criteria and status
+- [docs/04-qwen3.8-flash-next.md](docs/04-qwen3.8-flash-next.md): Qwen3.8-Flash-Next, research, plan and results
+- [docs/05-qwen4-35b-a3b.md](docs/05-qwen4-35b-a3b.md): Qwen4-35B-A3B, research, plan and results
+- [docs/06-qwen4-own-code.md](docs/06-qwen4-own-code.md): how Qwen4-35B-A3B runs on code of its own, and the proof
+  that no other model changed
 
 ## Setup
 
@@ -130,6 +134,31 @@ print(reply.choices[0].message.content)
   drafts what followed there, the next 15 tokens are verified in one pass. A reply that repeats a file with a small
   change decodes at about 110 tok/s, against 62 with MTP drafts alone and 28 plain.
 
+- Qwen4-35B-A3B (`UD-Q4_K_XL` and `UD-Q8_K_XL` from `unsloth/Qwen4-35B-A3B-GGUF`, pass the first of the two shards)
+  has Flash-Next's `qwen4exp` architecture at half its size, and runs on code of its own (`src/tinyllm/qwen4`):
+  `tinyllm serve` hands a Qwen4 file to it, and nothing other models run was changed for it (docs/06-qwen4-own-code.md).
+  It serves at its native 1,048,576-token context unless `--ctx` gives another. On an agent's Python and Rust
+  session (8 greedy steps, 4k to 21k tokens of prompt), per-request medians: `UD-Q4_K_XL` prefills at 2,164 tok/s and
+  decodes at 83.0 tok/s (Gufo 0.40.0 with MTP: 82.1), `UD-Q8_K_XL` at 1,939 and 55.6; plain decoding is about 53 and
+  36 tok/s. At 1M positions `UD-Q4_K_XL` decodes at 36.5 tok/s plain and 71.6 with drafts and prefills at about
+  825 tok/s, and it recalled all three passphrases planted in a 1,036,178-token prompt. At the full context the server
+  uses about 76 GiB with `UD-Q4_K_XL` and about 93 GiB with `UD-Q8_K_XL` (28 GiB left available). See
+  docs/05-qwen4-35b-a3b.md, sections 11 to 16.
+- Its chat prompts come from a port of the model's official encoder (`encoding_qwen4.py`), not from the GGUF's Jinja
+  template, which gives other token ids where message text spells a control token (such as `<think>`) or a tool
+  result ends in a newline. `reasoning_effort` takes `xhigh`, `high` (the default), `low` and `off`, with OpenAI's
+  `none`, `minimal`, `medium` and `max` mapped to them; `chat_template_kwargs` `{"enable_thinking": false}` turns
+  reasoning off as on Qwen3.8.
+- It drafts with the MTP block inside its own file (`--mtp` and `--draft-model` are refused): 2 drafts a cycle
+  (`--speculative`, at least 2), chains continued by 3 more when the drafts are sure (`--extend`), and copied blocks
+  of 15 (`--copy`). Its block is right far less often past its first draft than Flash-Next's, in llama.cpp too, so
+  more drafts are slower (docs/05-qwen4-35b-a3b.md, section 13). As on Flash-Next the verify computes what one-token
+  decoding computes up to rounding, not bit for bit. `UD-Q8_K_XL`'s MTP block is BF16: its experts are re-encoded as
+  Q8_0 at load, which changes only which drafts are kept.
+- `tinyllm bench`, `tinyllm inspect`, `tinyllm oracle check`, and `tools/profile_step.py`, `context_bench.py`,
+  `spec_check.py` and `verify_rows_check.py` run the other models' code: on a Qwen4 file they do not run Qwen4's.
+  Measure it through its server, and check its records as in Commands below.
+
 - Start-up: the server keeps its compiled programs between starts, for every model. The first start with a model,
   with other settings, or after a change to tinygrad or to tinyllm's `tg` sources compiles them (about 15 minutes for
   Flash-Next, 2 to 3 for the 27B) and saves them; later starts load them and are ready about 65 s after launch on
@@ -137,6 +166,10 @@ print(reply.choices[0].message.content)
   (`tools/program_cache_check.py`). They live under `~/.cache/tinyllm/programs` (`--program-cache DIR` or
   `TINYLLM_PROGRAM_CACHE`; `0` compiles at every start), about 55 MB for Flash-Next, the four most recently used
   sessions kept. See docs/04-qwen3.8-flash-next.md, section 16.
+- Qwen4-35B-A3B keeps its programs apart, so they never evict other models': in `programs-qwen4` beside that
+  directory (`--program-cache DIR` names its directory directly), about 44 MB a file. Its first start compiles them in
+  about 13 minutes, also after a change under `src/tinyllm/qwen4` (which recompiles only Qwen4's); later starts load
+  them and serve about 25 s after launch.
 
 `tools/openai_sdk_check.py --base-url ...` runs the phase 1 checks against a running server; `tools/spec_check.py`
 compares speculative and plain decoding on a model.
@@ -165,6 +198,22 @@ Compare a stored record with llama.cpp running the same file on the CPU:
 
 ```bash
 uv run tinyllm oracle reference tests/golden/qwen35-0.8b-q8_0.amd.json
+```
+
+Qwen4-35B-A3B's records are checked on its own code, not with `tinyllm oracle check`:
+
+```bash
+uv run python -m tinyllm.qwen4.oracle check tests/golden/qwen4/qwen4-35b-a3b-ud-q4_k_xl.amd.json --device amd
+```
+
+Its reference is a newer llama.cpp (v1.1.1), since the default build refuses its `qwen4` pre-tokenizer:
+
+```bash
+TINYLLM_REF_DIR=.ref/v1.1.1 LLAMACPP_TAG=v1.1.1 tools/build_ref_llamacpp.sh
+```
+
+```bash
+uv run tinyllm oracle reference tests/golden/qwen4/qwen4-35b-a3b-ud-q4_k_xl.amd.json --server .ref/v1.1.1/llama.cpp/build/bin/llama-server
 ```
 
 A model argument is a path, or a bare file name searched for under `~/.cache/models`
@@ -203,6 +252,13 @@ comparison. `tools/dense_kernel_check.py`, `tools/q4_kernel_check.py`, `tools/pr
 `tools/moe_kernel_check.py`, `tools/moe_mm_check.py`, `tools/moe_route_check.py`, `tools/moe_rows_check.py`, `tools/qsa_check.py`,
 `tools/delta_scan_check.py`, `tools/deltanet_check.py` and `tools/tile_layout_check.py` check them on the GPU; `tools/profile_step.py --set` compares kernel settings inside the model.
 
+Qwen4-35B-A3B runs its own copies where it needs something else (`src/tinyllm/qwen4/tg/kernels/`): the tiled kernel
+with BF16 and F16 weights (its `UD-Q8_K_XL` prefills at 2,231 tok/s instead of 1,344), `moe_mm` with Q6_K experts
+(`UD-Q4_K_XL` prefill 1,070 → 2,420 tok/s), and `qsa` with wider loads and a two-level selection for few-row
+calls deep in its context (a decode step at 1M positions 50.1 → 27.4 ms). `tools/qwen4_prefill_kernel_check.py`,
+`tools/qwen4_moe_mm_check.py` and `tools/qwen4_qsa_check.py` check them; `tools/qwen4_route_check.py` checks that the
+model reaches the copies and never the originals.
+
 Large prefill calls of Q8_0 and Q6_K layers run on a tiled kernel (`gemm.py`). For layers with many inputs and few
 outputs, the kernels that produce the layer's activations write them tile by tile, as that kernel reads them:
 Flash-Next's dense Q8_0 layers take 427 ms of a 2,048-token pass instead of 553 (docs/04-qwen3.8-flash-next.md,
@@ -234,14 +290,22 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pyt
 ```
 
 ```bash
-uv run pytest -m gpu
+uv run pytest -m gpu --ignore=tests/test_qwen4_gpu.py
+```
+
+```bash
+uv run pytest -m gpu tests/test_qwen4_gpu.py
 ```
 
 The first runs on the CPU: unit tests, plus the development model through tinygrad's engine and against
 llama.cpp when those are installed (skipped otherwise); the server's tests drive it through the OpenAI SDK with a
 scripted model. The second re-checks the stored GPU records, checks the kernels, and serves the development model
-through the SDK; it needs the AMD GPU and the models the records were captured from.
+through the SDK; it needs the AMD GPU and the models the records were captured from. The third checks
+Qwen4-35B-A3B in a run of its own: its kernels at full prefill size, its records on its own code, and that
+`UD-Q4_K_XL`, through every program the server builds at 1M positions, reaches its copies and never the originals
+(`tools/qwen4_route_check.py`, which takes the other file as an argument); it needs both Qwen4 files.
 
-Layout: `src/tinyllm` (the package: `server`, `frontend`, `engine`, `runner`, `models`, `weights`, and `tg`, the only
-part that imports tinygrad), `tests` (with reference records in `tests/golden`), `bench/baselines` (recorded
-performance), `tools` (checks, build, fetch and one-off measurement scripts).
+Layout: `src/tinyllm` (the package: `server`, `frontend`, `engine`, `runner`, `models`, `weights`, `tg`, the only
+part of the other models' code that imports tinygrad, and `qwen4`, Qwen4-35B-A3B's own code, reached from
+`server/serve.py`), `tests` (with reference records in `tests/golden`, Qwen4's in `tests/golden/qwen4`),
+`bench/baselines` (recorded performance), `tools` (checks, build, fetch and one-off measurement scripts).
