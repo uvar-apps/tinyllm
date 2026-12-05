@@ -1,7 +1,8 @@
 # Concurrent requests
 
-Status: plan, 2026-12-05. Nothing is built. Sections 1–8 are the research, section 9 the steps (C0–C7), section 11
-the decisions wanted. If it is accepted, it replaces the route of docs/03's phase 2 (decision 1).
+Status: plan, 2026-12-05. Nothing that serves is built. Sections 1–8 are the research, section 9 the steps (C0–C7),
+section 11 the decisions wanted. If it is accepted, it replaces the route of docs/03's phase 2 (decision 1). Step C0
+is under way: its results so far are in section 13.
 
 Scope: Qwen3.8-Flash-Next and Qwen4-35B-A3B only. Qwen3.8-27B is out of scope since 2026-12-05 (the user: Qwen4
 supersedes it in everything), so no step is planned for it. Its figures in section 4 are kept for comparison.
@@ -206,7 +207,7 @@ session's positions (two at about 130,000 each, say), or that file gets sessions
 programs. Decision 4 asks which.
 
 How a kernel reaches a session's positions decides the cost. C0 settles which mechanism works under tinygrad on
-KFD, in this order of preference:
+KFD, in this order of preference (the first works: section 13):
 1. **Demand-backed regions, as Gufo:** one virtual buffer per layer holding every session's full context, with
    physical memory mapped as positions are written and released when a session ends. Kernels change only by a
    session index. It needs tinygrad's KFD allocator to back one virtual range with memory on demand. Unknown.
@@ -376,9 +377,9 @@ Decision 3 asks which one. It is needed before the first batched step, C3.
 
 ## 12. Risks and open questions
 
-- **tinygrad.** Whether a session index bound per call works in captured programs and survives the program
-  cache. The upstream attention takes per-row positions only on its generic path; the AMD flash attention runs
-  only when `len(start_pos) == 1`.
+- **tinygrad.** A session index bound per call works in captured programs and survives the program cache
+  (section 13.3). The upstream attention takes per-row positions only on its generic path; the AMD flash attention
+  runs only when `len(start_pos) == 1`.
 - **Buffers of 2 GiB and more.** A shared pool makes them common: a Qwen4 layer's K for 2 million positions is
   2 GiB. Int32 offsets were already a risk at 1M (docs/05, section 10).
 - **Host cost per session.** Sampling, acceptance, n-gram hashing and the copy source run on the host for each
@@ -391,3 +392,70 @@ Decision 3 asks which one. It is needed before the first batched step, C3.
 - **Cancellation** mid-batch must leave the other rows' arithmetic unchanged, as Gufo keeps a cancelled row's
   place.
 - **Testing.** One job at a time on this machine still holds. A concurrency test is one server and N clients.
+
+## 13. Step C0's results
+
+Measured on this machine, one job at a time, with the tools named. Each run's log is summarised; the tools print
+everything quoted here.
+
+### 13.1 A session's state copied out and back (Qwen4)
+
+`tools/state_swap_bench.py` builds Qwen4 `UD-Q4_K_XL` as `tinyllm serve` does (programs restored from a copy of the
+saved set), runs a 3,000-token prompt, then times the existing checkpoint copies (`save_state`, `load_state`), 20
+times each with polling waits:
+
+- the state: 61 tensors, 63.1 MiB (30 DeltaNet recurrent and convolution states, and the n-gram convolution);
+- save 1.59 ms, load 1.61 ms (median): about 3.2 ms to switch from one sequence to another, at 42 GB/s, because
+  the copies are 61 small kernels.
+
+Turns that copy the state in and out are cheap between a long prompt's calls, but 3.2 ms at every decode round of
+sessions that alternate is too much. The attention caches cannot be copied at all at these sizes.
+
+### 13.2 Memory backed on demand under KFD
+
+`tools/ondemand_memory_probe.py` reserves 4 GiB of address space as tinygrad's KFD allocator does (an anonymous
+`PROT_NONE` mapping), backs 256 MiB pieces of it with `AMDKFD_IOC_ALLOC_MEMORY_OF_GPU` at fixed addresses, and wraps
+the whole range in one tinygrad buffer (an external pointer, which tinygrad never frees). Every check passed:
+
+- backing a piece took 3.1–3.4 ms, and the GTT counter rose by 0.25 GiB each time;
+- releasing one took 0.5–1.9 ms: the counter fell back, and the range stayed reserved for the next backing;
+- kernels writing and reading across the pieces' boundaries gave the right values, before and after a piece in the
+  middle was released and backed again;
+- 13 of the 16 pieces were never backed and never touched.
+
+This is Gufo's mechanism (section 5, mechanism 1). Two rules come with it:
+- no kernel may reach an unbacked page: the fault is on the GPU that drives the display;
+- nothing may touch a whole region. That rules out `Tensor.zeros(...).realize()` at creation, and the program
+  cache's treatment of buffers made after construction, which come back zeroed. A region the session holds from
+  construction is bound by its place instead (13.3).
+
+### 13.3 A session index bound per call, and state as arguments
+
+`tools/session_index_probe.py` makes one demand-backed region of 8 sessions × 131,072 positions × 256 half values
+(512 MiB, every session backed), held by the session object, and 61 state tensors per session in Qwen4's shapes
+(63 MiB). Three programs run with five sessions taking turns, at positions from 0 to 131,024, each result checked
+against a copy kept on the host:
+
+| Program | What it does | Results | Kernels | Time per call |
+|---|---|---|---|---|
+| index, custom kernels | writes a row at (session, position) and reads that session's last 4 rows; the kernels get the whole region and the bound session and position, as `qsa` gets its first row | right | 2, no copy of the region | 124 µs |
+| index, tinygrad's operations | the same write into a view shrunk at the bound values (`_update_cache`'s way), then the sum of the session's rows up to the position | right | 2, no copy | 124 µs at position 16; 41–44 ms at 131,024 |
+| state as arguments | one session's 61 state tensors as the program's arguments, each updated in place | right, read from the session's own tensors; no staging copies (`CapturedJit._linears` holds only `()`) | 61 | 1.57 ms (84 GB/s) |
+
+- **Through the program cache:** the first run saved the three programs (530 KiB). A second run, in a new process
+  whose region lay at another address, restored all three and gave the same results.
+- **124 µs** is the floor of a program call here (launch, completion and the polling wait). Nothing in the
+  index programs scales with the region: a copy of it would add about 6.3 ms.
+- **tinygrad's generic sum over a bound length** read 63 MiB in 41–44 ms (1.5 GB/s). A view of fixed size at a
+  bound offset costs nothing, but session rows of a bound length must be read by tinyllm's kernels, as attention
+  already is.
+- **Host time of tinygrad's argument handling** (`_prepare_jit_inputs`): 0.51 ms at 95 tensors, 4.0 ms at 760
+  (5.3 µs a tensor). The same after 15 s of GPU load. 95 is about one Qwen4 session's state and caches; 760 is
+  eight sessions.
+
+**Chosen: mechanism 1 with a session index.**
+- Each kind of per-session buffer is one demand-backed region, held by the session from construction.
+- Programs get the region whole, with the session index bound per call as the position is.
+- State as arguments would do for C1's turns (0.5 ms of host time per call), but not for batched calls (4 ms at
+  eight sessions).
+
