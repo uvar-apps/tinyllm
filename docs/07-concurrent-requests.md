@@ -328,9 +328,10 @@ So if the row count follows the occupancy, a request's greedy output depends on 
   plain-decoding request may be slower;
 - **(c)** write kernels that give a row the same result for any count. The cost is unknown.
 
-Decision 3 asks which one. It is needed before the first batched step, C3. C0's answers for Qwen4 are in
-section 13.5: no family is exact across counts, but at a fixed count a row's result does not depend on the rows
-beside it.
+Decision 3 asks which one. It is needed before the first batched step, C3. C0's answers are in sections 13.5 and
+13.6: no family is exact across counts on either model. At a fixed count, a row's shared part (projections and
+experts) does not depend on the rows beside it or on its slot. The per-session kernels for several sessions are
+C3's to check.
 
 ## 9. Plan
 
@@ -368,8 +369,8 @@ beside it.
    this plan's route: today's sessions, extended per model in new modules.
 2. **First model.** Qwen4 (recommended, section 10) or Flash-Next.
 3. **Exactness on Flash-Next and Qwen4** (section 8): (a) document it, (b) fixed kernel family when `--sessions`
-   is above 1, or (c) kernels exact for any row count. C0 (section 13.5): (b) holds only as a fixed, padded row
-   count.
+   is above 1, or (c) kernels exact for any row count. C0 (sections 13.5, 13.6): (b) holds only as a fixed,
+   padded row count, so far for the shared part (the per-session kernels are C3's to check).
 4. **Memory.** One pool, the first session's native context included, the oldest session first (recommended,
    section 5), or Gufo's equal sessions with a smaller `--context` each. On Flash-Next `UD-Q4_K_XL`: sessions
    sharing the first session's positions, or sessions without batching.
@@ -525,8 +526,10 @@ The same pattern as Qwen4's, slower: each turn's whole prompt runs again from 2 
 
 **Gufo 0.38.1, Flash-Next `UD-Q4_K_XL`** (the llama-swap entry's container and MTP file, with `--sessions 8`).
 At the native context it refused to load: "8 sessions at 262144-token context need ... 9.6 GiB each, but only ...
-36.7 GiB of device memory is available; at most 3 sessions fit". It claims every session's full context when it
-loads. It ran with `--context 65536`, as its own benchmark does (section 5); the bench's conversations stay under
+36.7 GiB of device memory is available; at most 3 sessions fit". That is section 3's rule (`mem::FitSessions`,
+the same in 0.38.1 and the branch read there). More sessions than fit at full context share memory only if all of
+their fixed state, the part not demand-mapped, fits with room for one full context. For 8 sessions here that
+allows about 2.7 GiB of fixed state each, and Flash-Next's is more. It ran with `--context 65536`, as its own benchmark does (section 5); the bench's conversations stay under
 21,000 tokens. Each user count had a server start of its own, so no count found an earlier one's conversations in
 its cache. A first run of all four counts on one start found them (the same greedy conversations again) and
 overstated Gufo by up to 21% in total and 5.7 times in a turn's first token.
@@ -719,7 +722,9 @@ of its neighbours.
 - **Row buckets:** 1, 2, 4, 8, 16, 32 and 64. Both models fall off their fast paths at 15 rows, and Qwen4 at 33
   rows (13.5, 13.6).
 - **Batching or turns:** batched plain decoding beats turns with drafting from 4 sessions on Qwen4, and from 4 to 8
-  on Flash-Next, even at the bounds. C3's scheduler chooses by these tables.
+  on Flash-Next, even at the bounds. At 4 sessions the margins are thin: 87.9 against 81.9 on Qwen4 at 128k, 55.5
+  against 50.1 on Flash-Next at 32k. The small counts' rows are one codebase's Python (13.5), so mixed users may
+  cost more. C3's scheduler chooses by measured rates, these tables first.
 - **Exactness (decision 3):** only a fixed, padded row count makes a request's shared part independent of its
   neighbours and its slot. Its cost depends on padded rows skipping their experts, which C3 has to measure, with
   the per-session kernels.
