@@ -1,7 +1,7 @@
 # tinyllm
 
 An OpenAI-compatible LLM server for quantized GGUF models, built on [tinygrad](https://github.com/tinygrad/tinygrad).
-First target: the Qwen3.8 family on AMD Strix Halo (`gfx1151`) under Linux.
+First target: the Qwen3.8 family on AMD Strix Halo (`gfx1151`) under Linux; Qwen4-35B-A3B serves too.
 
 Status: **phase 1** (single-stream server) and **MTP speculative decoding** from phase 3. `tinyllm serve` answers
 OpenAI's chat and completions APIs, with streaming, reasoning, tool calls, stop strings, seeds and logprobs, one
@@ -136,22 +136,23 @@ print(reply.choices[0].message.content)
 
 - Qwen4-35B-A3B (`UD-Q4_K_XL` and `UD-Q8_K_XL` from `unsloth/Qwen4-35B-A3B-GGUF`, pass the first of the two shards)
   has Flash-Next's `qwen4exp` architecture at half its size, and runs on code of its own (`src/tinyllm/qwen4`):
-  `tinyllm serve` hands a Qwen4 file to it, and nothing other models run was changed for it (docs/06-qwen4-own-code.md).
-  It serves at its native 1,048,576-token context unless `--ctx` gives another. On an agent's Python and Rust
-  session (8 greedy steps, 4k to 21k tokens of prompt), per-request medians: `UD-Q4_K_XL` prefills at 2,164 tok/s and
-  decodes at 83.0 tok/s (Gufo 0.40.0 with MTP: 82.1), `UD-Q8_K_XL` at 1,939 and 55.6; plain decoding is about 53 and
-  36 tok/s. At 1M positions `UD-Q4_K_XL` decodes at 36.5 tok/s plain and 71.6 with drafts and prefills at about
-  825 tok/s, and it recalled all three passphrases planted in a 1,036,178-token prompt. At the full context the server
-  uses about 76 GiB with `UD-Q4_K_XL` and about 93 GiB with `UD-Q8_K_XL` (28 GiB left available). See
-  docs/05-qwen4-35b-a3b.md, sections 11 to 16.
+  `tinyllm serve` hands a Qwen4 file to it, and apart from that one dispatch nothing other models run was changed for
+  it (docs/06-qwen4-own-code.md). It serves at its native 1,048,576-token context unless `--ctx` gives another. On an
+  agent's Python and Rust session (8 greedy steps, 4k to 21k tokens of prompt), per-request medians: `UD-Q4_K_XL`
+  prefills at 2,164 tok/s and decodes at 83.0 tok/s (Gufo 0.40.0 with MTP: 82.1), `UD-Q8_K_XL` at 1,939 and 55.6.
+  Measured on the first port and not re-run since (docs/05-qwen4-35b-a3b.md, section 11):
+  plain decoding at about 53 and 36 tok/s; at 1M positions `UD-Q4_K_XL` decoding at 36.5 tok/s plain and 71.6 with
+  drafts and prefilling at about 825 tok/s, and recalling all three passphrases planted in a 1,036,178-token prompt;
+  at the full context, about 76 GiB in use with `UD-Q4_K_XL` and about 93 GiB with `UD-Q8_K_XL` (28 GiB left
+  available). See docs/05-qwen4-35b-a3b.md, sections 11 to 16.
 - Its chat prompts come from a port of the model's official encoder (`encoding_qwen4.py`), not from the GGUF's Jinja
   template, which gives other token ids where message text spells a control token (such as `<think>`) or a tool
   result ends in a newline. `reasoning_effort` takes `xhigh`, `high` (the default), `low` and `off`, with OpenAI's
   `none`, `minimal`, `medium` and `max` mapped to them; `chat_template_kwargs` `{"enable_thinking": false}` turns
   reasoning off as on Qwen3.8.
 - It drafts with the MTP block inside its own file (`--mtp` and `--draft-model` are refused): 2 drafts a cycle
-  (`--speculative`, at least 2), chains continued by 3 more when the drafts are sure (`--extend`), and copied blocks
-  of 15 (`--copy`). Its block is right far less often past its first draft than Flash-Next's, in llama.cpp too, so
+  (`--speculative`: 0 turns drafting off, 1 is refused), chains continued by 3 more when the drafts are sure
+  (`--extend`), and copied blocks of 15 (`--copy`). Its block is right far less often past its first draft than Flash-Next's, in llama.cpp too, so
   more drafts are slower (docs/05-qwen4-35b-a3b.md, section 13). As on Flash-Next the verify computes what one-token
   decoding computes up to rounding, not bit for bit. `UD-Q8_K_XL`'s MTP block is BF16: its experts are re-encoded as
   Q8_0 at load, which changes only which drafts are kept.
@@ -166,8 +167,9 @@ print(reply.choices[0].message.content)
   (`tools/program_cache_check.py`). They live under `~/.cache/tinyllm/programs` (`--program-cache DIR` or
   `TINYLLM_PROGRAM_CACHE`; `0` compiles at every start), about 55 MB for Flash-Next, the four most recently used
   sessions kept. See docs/04-qwen3.8-flash-next.md, section 16.
-- Qwen4-35B-A3B keeps its programs apart, so they never evict other models': in `programs-qwen4` beside that
-  directory (`--program-cache DIR` names its directory directly), about 44 MB a file. Its first start compiles them in
+- Qwen4-35B-A3B keeps its programs apart, so they never evict other models': in a directory beside that one, its
+  name with `-qwen4` (`~/.cache/tinyllm/programs-qwen4` by default; `--program-cache DIR` names it directly), about
+  44 MB a file. Its first start compiles them in
   about 13 minutes, also after a change under `src/tinyllm/qwen4` (which recompiles only Qwen4's); later starts load
   them and serve about 25 s after launch.
 
@@ -252,7 +254,8 @@ comparison. `tools/dense_kernel_check.py`, `tools/q4_kernel_check.py`, `tools/pr
 `tools/moe_kernel_check.py`, `tools/moe_mm_check.py`, `tools/moe_route_check.py`, `tools/moe_rows_check.py`, `tools/qsa_check.py`,
 `tools/delta_scan_check.py`, `tools/deltanet_check.py` and `tools/tile_layout_check.py` check them on the GPU; `tools/profile_step.py --set` compares kernel settings inside the model.
 
-Qwen4-35B-A3B runs its own copies where it needs something else (`src/tinyllm/qwen4/tg/kernels/`): the tiled kernel
+Qwen4-35B-A3B runs its own copies where it needs something else (`src/tinyllm/qwen4/tg/kernels/`; the figures are
+the first port's, docs/05-qwen4-35b-a3b.md, sections 12 to 15): the tiled kernel
 with BF16 and F16 weights (its `UD-Q8_K_XL` prefills at 2,231 tok/s instead of 1,344), `moe_mm` with Q6_K experts
 (`UD-Q4_K_XL` prefill 1,070 → 2,420 tok/s), and `qsa` with wider loads and a two-level selection for few-row
 calls deep in its context (a decode step at 1M positions 50.1 → 27.4 ms). `tools/qwen4_prefill_kernel_check.py`,
