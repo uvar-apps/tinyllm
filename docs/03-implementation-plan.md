@@ -2,6 +2,11 @@
 
 Status: draft 1, 2026-11-22. Read [02-design.md](02-design.md) first; section numbers below refer to it.
 
+**Scope, 2026-12-05:** Qwen3.8-Flash-Next and Qwen4-35B-A3B only. Qwen3.8-27B, the first target of phases 0 to 3,
+is out of scope: Qwen4-35B-A3B supersedes it in everything. Its support stays as it is, and no further step is
+planned for it. The targets below that name it (phase 2's exit criteria, M3) are history; for concurrent requests
+[07-concurrent-requests.md](07-concurrent-requests.md) sets them for the two models in scope.
+
 The first iteration (functionality and performance on Strix Halo) is phases 0 to 3.
 Phases 4 to 6 are the "eventually" work: advanced quantized execution, platform features, other hardware.
 

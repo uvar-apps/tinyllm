@@ -2,6 +2,8 @@
 
 An OpenAI-compatible LLM server for quantized GGUF models, built on [tinygrad](https://github.com/tinygrad/tinygrad).
 First target: the Qwen3.8 family on AMD Strix Halo (`gfx1151`) under Linux; Qwen4-35B-A3B serves too.
+Since 2026-12-05 development covers Qwen3.8-Flash-Next and Qwen4-35B-A3B only: Qwen3.8-27B still serves as
+described below, but is no longer worked on (Qwen4-35B-A3B supersedes it).
 
 Status: **phase 1** (single-stream server) and **MTP speculative decoding** from phase 3. `tinyllm serve` answers
 OpenAI's chat and completions APIs, with streaming, reasoning, tool calls, stop strings, seeds and logprobs, one

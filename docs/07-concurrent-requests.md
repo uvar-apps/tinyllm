@@ -3,6 +3,9 @@
 Status: plan, 2026-12-05. Nothing is built. Sections 1–8 are the research, section 9 the steps (C0–C7), section 11
 the decisions wanted. If it is accepted, it replaces the route of docs/03's phase 2 (decision 1).
 
+Scope: Qwen3.8-Flash-Next and Qwen4-35B-A3B only. Qwen3.8-27B is out of scope since 2026-12-05 (the user: Qwen4
+supersedes it in everything), so no step is planned for it. Its figures in section 4 are kept for comparison.
+
 Gufo figures here are read from its documents on branch `gufo-org` (816c2f8a, 2026-12-04), not measured on this
 machine by tinyllm. Each one carries its date, context and prompt set.
 
@@ -15,7 +18,7 @@ machine by tinyllm. Each one carries its date, context and prompt set.
   recurrent state. The decode rows of all sessions go through one pass over the weights, and a long prompt yields
   to the decoders between groups of layers.
 - **What batching buys depends on the model and on drafting** (section 4):
-  - plain decoding on the dense 27B: about 6 times the throughput at 8 users;
+  - plain decoding: about 4.4 times the throughput at 8 users on Flash-Next;
   - with drafting, much less: 1.4–1.5 times for Flash-Next at 8 users on chat prompts.
 
   At 4 users on a 30k context, each Flash-Next request runs at 24–28 tok/s against 62 alone.
@@ -27,13 +30,13 @@ machine by tinyllm. Each one carries its date, context and prompt set.
   an entry that passes no `--sessions`.
 - **The plan:**
   - C0: probes and baselines;
-  - C1 and C2: sessions that keep their own state but take turns on the GPU;
-  - C3 to C5: batched decode, then batched draft and verify;
+  - C1 and C2: sessions that keep their own state but take turns on the GPU, Qwen4 then Flash-Next;
+  - C3 to C5: batched decode, then batched draft and verify, Qwen4 then Flash-Next;
   - C6: prompts that yield to decoders;
   - C7: the README.
 - **What stays as it is.** With `--sessions 1`, the default, every model runs today's code. New code goes in new
-  modules, with their own program directory, as Qwen4's did (docs/06). Each step proves that every model's
-  single-stream output is unchanged.
+  modules, with their own program directory, as Qwen4's did (docs/06). Each step proves that Flash-Next's and
+  Qwen4's single-stream output is unchanged.
 
 ## 2. What tinyllm does today
 
@@ -76,7 +79,7 @@ machine by tinyllm. Each one carries its date, context and prompt set.
 - the fused DeltaNet verify;
 - the hyper-connection state (`hc`);
 - the n-gram rows the host writes per position, and the n-gram convolution state;
-- the MTP block's and the DFlash2 drafter's caches.
+- the MTP block's cache, and the DFlash2 drafter's (Flash-Next, `--draft-model`).
 
 ## 3. How Gufo serves several requests
 
@@ -130,10 +133,10 @@ Gufo's own tables ("throughput sums individual request decode rates", greedy):
 
 | Model, mode | Prompts, context | 1 user | 8 users | Ratio |
 |---|---|---|---|---|
-| 27B Q4, plain | context 4,096 per user, 128 out (2026-10-19) | 12.42 | 74.95 | 6.0× |
-| 27B Q4, DFlash2 | mixed prompts, same | 37.19 | 91.27 | 2.5× |
-| 27B Q4, DFlash2 | repetitive output, same | 71.55 | 128.42 | 1.8× |
-| 27B Q8, plain | as Q4 | 7.21 | 51.63 | 7.2× |
+| 27B Q4, plain (out of scope, for comparison) | context 4,096 per user, 128 out (2026-10-19) | 12.42 | 74.95 | 6.0× |
+| 27B Q4, DFlash2 (same) | mixed prompts, same | 37.19 | 91.27 | 2.5× |
+| 27B Q4, DFlash2 (same) | repetitive output, same | 71.55 | 128.42 | 1.8× |
+| 27B Q8, plain (same) | as Q4 | 7.21 | 51.63 | 7.2× |
 | Flash-Next Q4, plain | prose, 2,048-token prompt, 4,096 per user, 128 out (2026-10-18, the date of the model doc's table that quotes 245.81) | 28.24 | 125.48 | 4.4× |
 | Flash-Next Q4, MTP | mixed prompts, same | 35.74 | 127.02 | 3.6× |
 | Flash-Next Q4, MTP | repetitive output, same | 116.50 | 245.81 | 2.1× |
@@ -143,7 +146,8 @@ Gufo's own tables ("throughput sums individual request decode rates", greedy):
 At 4 sessions on a 30k shared context (same date), Flash-Next with DFlash2 ran 86.0 tok/s in total. The per-request
 geometric mean was 28.0 (MTP: 83.1 and 24.3), against about 62 for one request alone.
 
-**tinyllm's own probe** (docs/01, section 5.2), on the 27B: plain decoding, all rows at the same position.
+**tinyllm's own probe** (docs/01, section 5.2), on the 27B (out of scope; the only rows-per-step probe tinyllm has):
+plain decoding, all rows at the same position.
 
 | Rows | 1 | 2 | 4 | 8 | 16 |
 |---|---|---|---|---|---|
@@ -152,15 +156,16 @@ geometric mean was 28.0 (MTP: 83.1 and 24.3), against about 62 for one request a
 That is 76 ms plus 3.7 ms a row, the same 6× at 8 rows as Gufo's plain table.
 
 **Conclusions:**
-- **The dense 27B gains most:** a row costs 5% of a step.
-- **On the mixture-of-experts models each row brings its own experts,** so a pass's expert bytes grow with the rows
+- **A dense model gains most** (the 27B: a row costs 5% of a step).
+- **On the mixture-of-experts models in scope each row brings its own experts,** so a pass's expert bytes grow with the rows
   until most experts are read. That is Gufo's 95 of 147 ms.
 - **Drafting already fills a pass with rows.** With drafting on, batching sessions adds 1.4–3.6 times in these
   tables, not 4–7. It adds 1.4–1.5 on the chat prompts with thinking, the rows closest to the user's work. The
   3.6 is Flash-Next's MTP on mixed prompts, where one user alone ran only 35.74.
-- **Taking turns with drafting can beat batched plain decoding.** On the 27B, two sessions taking turns with
-  DFlash2 total about one stream's rate, about 50 tok/s on code (README). Batched plain decoding gives 24 tok/s
-  at 2 rows, 44 at 4 and 76 at 8 (the probe above). The crossover is near 5 sessions.
+- **Taking turns with drafting can beat batched plain decoding.** Sessions taking turns with drafting total about
+  one stream's rate: on Flash-Next medians of 47–54 tok/s on the user's pi replays (2026-11-29 and 2026-11-30), on
+  Qwen4 `UD-Q4_K_XL` a median of 83.0 on the agent bench (README). Gufo's batched plain decoding on Flash-Next totals 50.66 tok/s at 2 users
+  and 86.01 at 4. So below a few sessions turns with drafting win; C0 measures the crossover for each model.
 - **Each request runs slower than alone.** The plan reports per-request medians beside every total.
 - **docs/03's phase 2 targets do not carry over.** Its 40 and 68 tok/s at 4 and 8 streams came from the probe
   above (plain decoding, same position, before drafting existed). Step C0 measures milliseconds against rows for
@@ -171,8 +176,6 @@ That is 76 ms plus 3.7 ms a row, the same 6× at 8 rows as Gufo's plain table.
 
 | Model, file | Cache per position | State per sequence | In use, one session at the native context | Left for more sessions, above the 8 GiB floor |
 |---|---|---|---|---|
-| 27B `UD-Q4_K_XL` (+ DFlash2, 1.1 GB) | 64 KiB (16 attention layers) | 157 MB | not measured at 262,144; 16 GiB of it is cache | C0 measures it |
-| 27B `UD-Q8_K_XL` | 64 KiB | 157 MB | not measured | C0 measures it |
 | Flash-Next `UD-Q4_K_XL` | about 30.5 KiB (43.6 KiB of GPU memory measured, with buffers the programs size by the context) | 113 MiB | 99.4 GiB after its build, 11.7 GiB left (docs/04, section 4) | 3.7 GiB: about 127,000 positions |
 | Flash-Next `UD-IQ4_XS` | the same | 113 MiB | 82.5 GiB, 32.5 left | 24.5 GiB: about 840,000 positions |
 | Qwen4 `UD-Q4_K_XL` | 24,320 bytes (10 layers; the MTP block's adds about 2.4 KiB) | 63 MiB | about 76 GiB; 46.6 GiB available at the lowest (docs/05, section 11) | 38.6 GiB: about 1.7 million positions |
@@ -208,8 +211,8 @@ KFD, in this order of preference:
    physical memory mapped as positions are written and released when a session ends. Kernels change only by a
    session index. It needs tinygrad's KFD allocator to back one virtual range with memory on demand. Unknown.
 2. **Extents:** each session holds a contiguous run of a shared buffer, from a base position. Kernels add the base
-   to their offsets. A session that outgrows its extent is copied to a larger free one: at about 200 GB/s, 10–20 ms
-   a GiB at the 170 GB/s prefill reaches, rarely.
+   to their offsets. A session that outgrows its extent is copied to a larger free one, rarely: reading and
+   writing 1 GiB at the 170 GB/s prefill reaches (docs/04) takes about 13 ms.
 3. **Pages:** kernels read through a page table. It is the most general, and every attention kernel changes.
 
 ## 6. What has to change
@@ -280,8 +283,8 @@ For this work:
   `ContextVar` that imports have created, so an import at `--sessions 1` could move every model's key.
 - **The new engine and scheduler** live in a new package, `tinyllm.sessions`, outside `src/tinyllm/tg` and
   `src/tinyllm/qwen4`.
-- **Each model's multi-session code is new files in that package:** `tinyllm.sessions.qwen35` (the 27B),
-  `tinyllm.sessions.flash` (Flash-Next) and `tinyllm.sessions.qwen4` (Qwen4). They import what exists and copy
+- **Each model's multi-session code is new files in that package:** `tinyllm.sessions.qwen4` (Qwen4) and
+  `tinyllm.sessions.flash` (Flash-Next). They import what exists and copy
   what has to change: the attention and n-gram kernels that take a session index are copies. Qwen4's goes there,
   not into its own tree, because a file under `src/tinyllm/qwen4` changes Qwen4's key. Both of its llama-swap sets
   would then rebuild, for about 13 minutes each, past the 600 s health timeout.
@@ -294,8 +297,8 @@ For this work:
   does.
 - **Once a model serves through the new engine,** a later change to the engine for another model is either proven
   on the first (its request lines replay exactly) or goes into a copy.
-- **The proof at every step,** as in docs/06:
-  - with `--sessions 1`, every model replays main's agent-bench request lines exactly;
+- **The proof at every step,** as in docs/06, on Flash-Next and Qwen4 (the 27B, out of scope, needs none):
+  - with `--sessions 1`, each replays main's agent-bench request lines exactly;
   - it loads main's program sets;
   - its goldens pass unchanged.
 
@@ -305,12 +308,9 @@ per model. Decision 1 asks to confirm it.
 
 ## 8. Exactness
 
-**The 27B can be held to bit-exactness.**
-- Its verify is bit-exact with one-token decoding (`tinyllm.tg.speculative`), so its kernels give a row the same
-  result for 1 row and for K + 1.
-- If that also holds for rows from several sessions (C0 checks it), a request decoded beside others is
-  token-identical (greedy) to the same request alone. That is docs/03's criterion. Gufo states the same for
-  seeded requests: one "repeats its text ... whatever else decodes beside it".
+docs/03's criterion was that a request decoded beside others is token-identical (greedy) to the same request
+alone. Gufo states the same for seeded requests: one "repeats its text ... whatever else decodes beside it". Only
+the 27B, now out of scope, could be held to it as tinyllm stands: its verify is bit-exact with one-token decoding.
 
 **Flash-Next and Qwen4 are not exact across row counts** (`tools/verify_rows_check.py`):
 - the mixers and the sparse attention round differently for one row and for several (1e-7);
@@ -325,18 +325,18 @@ So if the row count follows the occupancy, a request's greedy output depends on 
   plain-decoding request may be slower;
 - **(c)** write kernels that give a row the same result for any count. The cost is unknown.
 
-Decision 3 asks which one.
+Decision 3 asks which one. It is needed before the first batched step, C3.
 
 ## 9. Plan
 
 | Step | Work | Done when |
 |---|---|---|
-| C0. Probes and baselines | Tools only; nothing that serves changes. (1) A session index in a captured program: an index bound per call into caches with a session dimension, and state passed as program arguments, each through the program cache's save and load. (2) Whether tinygrad's KFD allocator can back a virtual range on demand (section 5, mechanism 1). (3) Milliseconds against rows for each model. Rows from different sequences cannot go through `decode_mma`, `qsa`, `hc` or the fused DeltaNet verify before C3, so the probe measures two parts: the shared part (projections, experts, head) at B rows, with activations taken from B different prompts so that the experts differ as they would; and the per-session parts as B one-row launches, each at its own sequence's depth, an upper bound for C3's kernels. (4) Whether each model's kernels give a row the same result for every row count from 2 to 64, and for 1. (5) `tools/concurrent_bench.py`: N clients, code and prose at agent lengths, and the side request the user's client sends after each turn (a 479-token prompt and at most 128 tokens, 0.1 s before the next turn). It reports per-request medians of decode rate and first token, plus totals. Baselines: tinyllm today, and Gufo with `--sessions N` in its own container on the test port. (6) The 27B's memory at 262,144. | The mechanism for sections 5 and 6 is chosen, with the probe's numbers. There is a milliseconds-against-rows table per model, from which C3–C5's criteria are set. The invariance answers are in. Baselines are in for the 27B, Flash-Next `UD-Q4_K_XL` and Qwen4 `UD-Q4_K_XL` at 1, 2, 4 and 8 clients. |
-| C1. Sessions on the 27B, taking turns | `tinyllm.sessions`: N sessions with their own state and checkpoints, and the position pool with admission. The engine runs one session's call at a time: decode rounds in turn, and a short prompt before the next call of a long one. `--sessions N` dispatch. | With `--sessions 1`, the proof in section 7. With 2 sessions, a side request between turns leaves the conversation's state intact: the next turn runs only its new tokens. One request alone runs within 3% of `--sessions 1`. A short request arriving during another's 20,000-token prompt gets its first token after at most one prefill call plus its own prompt. The oldest session reaches 262,144. |
-| C2. Sessions on Flash-Next and Qwen4, taking turns | As C1, plus the per-session n-gram host tables and convolution state, the indexer keys, the MTP block's cache and the YaRN factor per session. Flash-Next in `tinyllm.sessions.flash`, Qwen4 in `tinyllm.sessions.qwen4`. | C1's criteria on both. The user's agent pattern (C0's bench with side requests): follow-up turns' median first token at or below Gufo's (2.7 s in the 2026-11-28 test, presumably with one session). Flash-Next's and Qwen4's goldens unchanged; Qwen4's saved sets keep their keys. |
-| C3. Batched decode, the 27B | One call decodes every decoding session: shared projections, attention and DeltaNet per session. Row buckets from C0. The scheduler picks, per occupancy, batched plain decoding or C1's turns with drafting, whichever C0's tables give the larger total (on the 27B, batching from about 5 sessions). | Totals and per-request medians at 2, 4 and 8 sessions within 90% of C0's milliseconds-against-rows prediction, and never below C1's total at the same occupancy. Each request token-identical (greedy) to running alone, if C0's invariance holds. One session within 3% of `--sessions 1`. |
-| C4. Batched draft and verify, the 27B | Each session's DFlash2 (or MTP) chain verified in one call. The draft count by occupancy. | Per-request medians and totals against Gufo's 27B DFlash2 rows at 2, 4 and 8 users, on the same kind of prompts. One session within 3% of today. |
-| C5. Batched decode and verify, Flash-Next and Qwen4 | C3 and C4 on both models, with the exactness rule of decision 3. Experts over all rows; the n-gram rows, convolution and sparse attention per session. | Flash-Next: per-request medians and totals against Gufo's chat-prompt rows (2026-12-01: 90.3 MTP and 102.7 DFlash2 at 8 greedy sessions), or against C0's prediction, whichever is lower. Qwen4: against C0's prediction only, since Gufo publishes no concurrent Qwen4 figures. Never below C2's total at the same occupancy. One session within 3% of today. |
+| C0. Probes and baselines | Tools only; nothing that serves changes. (1) A session index in a captured program: an index bound per call into caches with a session dimension, and state passed as program arguments, each through the program cache's save and load. (2) Whether tinygrad's KFD allocator can back a virtual range on demand (section 5, mechanism 1). (3) Milliseconds against rows for each model. Rows from different sequences cannot go through `decode_mma`, `qsa`, `hc` or the fused DeltaNet verify before C3, so the probe measures two parts: the shared part (projections, experts, head) at B rows, with activations taken from B different prompts so that the experts differ as they would; and the per-session parts as B one-row launches, each at its own sequence's depth, an upper bound for C3's kernels. (4) Whether each model's kernels give a row the same result for every row count from 2 to 64, and for 1. (5) `tools/concurrent_bench.py`: N clients, code and prose at agent lengths, and the side request the user's client sends after each turn (a 479-token prompt and at most 128 tokens, 0.1 s before the next turn). It reports per-request medians of decode rate and first token, plus totals. Baselines: tinyllm today, and Gufo with `--sessions N` in its own container on the test port (0.40.0 or later for Qwen4; the llama-swap entry's 0.38.1 runs Flash-Next). | The mechanism for sections 5 and 6 is chosen, with the probe's numbers. There is a milliseconds-against-rows table per model, from which C3–C5's criteria are set. The invariance answers are in. Baselines are in for Qwen4 `UD-Q4_K_XL` and Flash-Next `UD-Q4_K_XL` at 1, 2, 4 and 8 clients. |
+| C1. Sessions on Qwen4, taking turns | `tinyllm.sessions` and `tinyllm.sessions.qwen4`: N sessions with their own state, checkpoints, n-gram host table and convolution state, indexer keys and MTP cache, and the position pool with admission. The engine runs one session's call at a time: decode rounds in turn, and a short prompt before the next call of a long one. `--sessions N` dispatch. | With `--sessions 1`, the proof in section 7; Qwen4's saved sets keep their keys. With 2 sessions, a side request between turns leaves the conversation's state intact: the next turn runs only its new tokens. One request alone runs within 3% of `--sessions 1`. A short request arriving during another's 20,000-token prompt gets its first token after at most one prefill call plus its own prompt. The oldest session reaches 1,048,576. The user's agent pattern (C0's bench with side requests): follow-up turns' median first token at or below Gufo's on the same bench. |
+| C2. Sessions on Flash-Next, taking turns | C1's work copied to `tinyllm.sessions.flash`, plus the YaRN factor per session (`--yarn`) and the DFlash2 drafter's state (`--draft-model`). The pool on `UD-Q4_K_XL` by decision 4. | C1's criteria, the oldest session reaching 262,144; against Gufo's 2.7 s on the 2026-11-28 test as well. Flash-Next's goldens unchanged. |
+| C3. Batched decode, Qwen4 | One call decodes every decoding session: shared projections and experts, attention, DeltaNet, mixers and n-gram rows per session. Row buckets from C0. The scheduler picks, per occupancy, batched plain decoding or C1's turns with drafting, whichever C0's tables give the larger total. The exactness rule of decision 3. | Totals and per-request medians at 2, 4 and 8 sessions within 90% of C0's milliseconds-against-rows prediction, and never below C1's total at the same occupancy. Outputs as decision 3 says. One session within 3% of `--sessions 1`. |
+| C4. Batched draft and verify, Qwen4 | Each session's MTP chain (and copied blocks) verified in one call. The draft count by occupancy. | Per-request medians and totals against C0's Gufo baseline on Qwen4 at 2, 4 and 8 users (Gufo publishes no concurrent Qwen4 figures), and against C0's prediction. Never below C3's total at the same occupancy. One session within 3% of today. |
+| C5. Batched decode and verify, Flash-Next | C3 and C4 copied to Flash-Next, if decision 4 leaves `UD-Q4_K_XL` room for the programs (`UD-IQ4_XS` has it). | Per-request medians and totals against Gufo's chat-prompt rows (2026-12-01: 90.3 MTP and 102.7 DFlash2 at 8 greedy sessions) and C0's Gufo baseline, or against C0's prediction, whichever is lower. Never below C2's total at the same occupancy. One session within 3% of today. |
 | C6. Prompts beside decoders | A long prompt's call split into layer groups, with a decode round between them (Gufo: 512-token units, 250 ms decoder wait). Per model, in its own code. | While a 20,000-token prompt runs, no decoding session waits more than the target. A short request's first token within 1.5 s (docs/03). A lone prompt's rate unchanged. |
 | C7. Documents | README: `--sessions`, memory, the numbers; docs/03's phase 2 pointing here; the llama-swap entries, if the user wants sessions there. | README covers it before any tag or push. |
 
@@ -345,15 +345,13 @@ Decision 3 asks which one.
 - **C0 first.** The mechanism (section 5) and the targets (section 4) both depend on numbers that do not exist yet.
   No GPU work is wasted on a mechanism tinygrad cannot capture.
 - **Sessions that take turns (C1, C2) before batching.** Most of the user's need is there: an agent's side request
-  stops waiting behind a turn and stops overwriting its positions. They also build everything batching needs except the batched
-  kernels: state per session, the pool, the scheduler and the per-session host state.
-- **The 27B first** (decision 2):
-  - its exactness can be checked bit for bit;
-  - batching pays most on it;
-  - it has no n-gram embedding, sparse attention or hyper-connections;
-  - its memory leaves room.
-
-  Flash-Next and Qwen4 follow with what it proved.
+  stops waiting behind a turn and stops overwriting its positions. They also build everything batching needs
+  except the batched kernels: state per session, the pool, the scheduler and the per-session host state.
+- **Qwen4 first** (decision 2):
+  - its memory leaves the most room: 38.6 GiB above the floor on `UD-Q4_K_XL`, against 3.7 on Flash-Next's;
+  - it is about half Flash-Next's size (width 2,048 against 2,560, 256 experts against 512), so a row costs less;
+  - it is the newer model, and it superseded the 27B;
+  - the two share the `qwen4exp` architecture, so Flash-Next takes C1's and C3–C4's work by copy.
 - **Batched decode (C3) before batched verify (C4).** Plain rows from several sessions are the simpler shape, and
   they are what the occupancy policy falls back to.
 - **C6 last.** Taking turns (C1) already keeps a short request from waiting a whole prompt. Splitting calls by
@@ -363,7 +361,7 @@ Decision 3 asks which one.
 
 1. **Route.** Replace docs/03's phase 2, 2a to 2c (a graph of tinyllm's own on `ops` packs, `SlotRunner`), with
    this plan's route: today's sessions, extended per model in new modules.
-2. **First model.** The 27B (recommended, section 10), Flash-Next, or Qwen4.
+2. **First model.** Qwen4 (recommended, section 10) or Flash-Next.
 3. **Exactness on Flash-Next and Qwen4** (section 8): (a) document it, (b) fixed kernel family when `--sessions`
    is above 1, or (c) kernels exact for any row count.
 4. **Memory.** One pool, the first session's native context included, the oldest session first (recommended,
@@ -371,10 +369,10 @@ Decision 3 asks which one.
    sharing the first session's positions, or sessions without batching.
 5. **Defaults.** `--sessions` stays 1 by default. Whether the llama-swap entries get more is the user's choice
    once C2 is in.
-6. **The checkpoint eviction, now and single-stream** (section 2). A side request's checkpoints should not push out
-   the conversation's newest ones. The fix is in `runner/checkpoints.py`, which every model runs, so it needs your
-   approval. It changes which tokens a turn runs again, so outputs can move by the rounding of other call lengths
-   (docs/04, section 12). It is independent of C0–C7.
+6. **The checkpoint eviction, now and single-stream** (section 2). Postponed by the user on 2026-12-05. A side
+   request's checkpoints should not push out the conversation's newest ones. The fix is in `runner/checkpoints.py`,
+   which every model runs, so it needs your approval. It changes which tokens a turn runs again, so outputs can move
+   by the rounding of other call lengths (docs/04, section 12). It is independent of C0–C7.
 
 ## 12. Risks and open questions
 
