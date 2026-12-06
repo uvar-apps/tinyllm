@@ -1201,6 +1201,12 @@ drafts.
 - The loader turns such an error into a rebuild and saves the rebuilt set over the one it could not load
   (`tinyllm.tg.programs`). For a server started by llama-swap straight after another model's heavy run, that is
   a 15-minute start, past its 600 s health timeout.
+- **Fixed on main since 137d02e** (`tinyllm.kfd_retry`, installed by `tinyllm.device.configure`, outside the trees
+  the program keys hash): a KFD call the driver answers with EAGAIN or EINTR is made again, with pauses of 1 ms
+  doubling to 50 ms, for up to 2 s, then raises as before; each retry logs a `tinyllm.kfd` line. With two EAGAINs
+  injected into each of three host-memory allocations, Flash-Next loaded all 38 programs; Flash-Next's and Qwen4's
+  saved sets load unchanged.
+- The two failing kernel tests below were fixed on main too (4576790).
 
 **The GPU tests on this branch** (`pytest -m gpu`, the README's two runs, tinyllm's cache directory moved aside):
 - Without Qwen4's file: 64 of 66 pass, among them every golden (Flash-Next `UD-IQ4_XS` and `UD-Q4_K_XL`, the
