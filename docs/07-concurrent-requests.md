@@ -814,3 +814,210 @@ of its neighbours.
 - **Exactness (decision 3):** only a fixed, padded row count makes a request's shared part independent of its
   neighbours and its slot. Its cost depends on padded rows skipping their experts, which C3 has to measure, with
   the per-session kernels.
+
+## 14. Step C1: sessions on Qwen4, taking turns
+
+Status: in progress on branch `c1-sessions`. The sessions and their engine are built and measured (14.1–14.4). The
+memory for more than two sessions at the native context (14.5) is next.
+
+### 14.1 The mechanism: each session's own copy of the programs
+
+**A change from 13.3.** C0 chose demand-backed regions with a session index bound per call. For C1's turns, the
+programs are copied per session instead.
+- **A copy is enough for turns.** A captured program holds every buffer it reads and writes as a node of its
+  compiled graph. Only its inputs are slots. Addresses are bound when the graph is linked (tinygrad's
+  `hcq_link`), not when it is compiled. So a copy of the graph with a session's buffers put in place of the first
+  session's, linked again, is that session's program: the same compiled kernels on other buffers
+  (`tinyllm.sessions.relink`).
+- **What the index would have cost here.** Every kernel that reads a session's buffers would take the index:
+  - the attention and its indexer;
+  - the fused DeltaNet kernels;
+  - the n-gram rows;
+  - the MTP block;
+  - tinygrad's own cache updates.
+
+  Each one is a copy in the new package (section 7). The state as arguments would add 0.5 ms of host time a call
+  (13.3).
+- **What the copies cost:**
+  - no time per call;
+  - no new kernels;
+  - no new program key: the copies are made in memory from the set Qwen4 already loads, so `--sessions N` starts
+    from the saved programs as `--sessions 1` does.
+- **Batched calls (C3) still need the index and the regions**, because one call then serves several sessions. The
+  copies do not stand in its way. Step 3 below can make each session's tensors slices of one region per kind,
+  which is the layout C3's index addresses.
+
+**What a session owns.** `tools/sessions_inventory.py` lists every buffer Qwen4's 38 programs hold, by its place
+among the session's objects. Of 2,564 buffers, 95 are a session's own:
+- the attention caches and the indexer's keys and block summaries, the model's 10 attention blocks and the MTP
+  block's;
+- the 30 DeltaNet blocks' recurrent and convolution state;
+- the n-gram layer's convolution state;
+- what the MTP block reads of the last verify (`_vh`).
+
+That is 26.2 GiB at the native 1,048,576 positions, 26.1 GiB of it the attention caches and indexer keys. The rest is shared:
+- **read only:** the weights and tables;
+- **written within one call or one cycle:** a verify's rollback buffers (read by the restore after it), a padded
+  call's copy of the state (read by the checkpoint copy inside the same prefill), the MTP block's hidden at the
+  last draft;
+- **written by the host before each call:** the n-gram rows, one host slot per position;
+- **a program's own output:** read before the next call.
+
+`tinyllm.sessions.qwen4.places` refuses a start where any buffer is neither a session's nor one of those. It also
+refuses one where a program was not captured while warming up: a program captured later would hold the buffers of
+whichever session ran it.
+
+**The host's state.** A switch moves 19 of the session object's attributes between sessions:
+- the position, the n-gram history and the text copied blocks are taken from;
+- the drafting state;
+- the checkpoint slots, which are allocated per session on first use;
+- the trace.
+
+Before it leaves a session, the switch runs any restore a partly rejected verify deferred, and waits for n-gram
+rows written ahead (then drops them, so the next session writes its own). A test parses the session classes and
+fails if a method changes an attribute that is neither one of those nor known scratch. Each session has its own
+runner, with its own held tokens, checkpoints and record of which positions its caches hold.
+
+**Each program's arena is shared.** tinygrad gives each captured program an arena for its intermediates, bound
+at link. Qwen4's 38 arenas take 15.2 GiB, mostly the prefill programs'. Linked as they are, the copies would each
+get their own arena. Instead every copy is linked to the first session's arena. One call runs at a time, and the
+GPU runs them in order.
+
+The first probe was stopped by the memory watchdog: relinking the first session's programs freed their old arenas
+into tinygrad's cache of freed buffers, which it empties only when an allocation fails. The cache is now emptied
+after each program.
+
+### 14.2 Measured: two sessions (`tools/sessions_probe.py`, Qwen4 `UD-Q4_K_XL`)
+
+**Costs:**
+- relinking the first session's 38 programs to the shared arenas: 6.3 s;
+- a second session: 0.5 s for its tensors and 5.2 s for its copies;
+- a switch between sessions: 7 µs;
+- memory: 46.1 GiB available after the warm-up, 19.6 GiB with the second session.
+
+**The tokens.** Two conversations of three turns, run as the new engine runs them:
+- A greedy, B sampled with a seed;
+- turns: the first, a follow-up after the whole reply, and one that departs 40 tokens into the first reply;
+- one prefill call per step, then draft-and-verify cycles.
+
+The runs were:
+- each conversation alone on the first session;
+- then both taking turns step by step on the two sessions, so that the two prompts' calls alternate;
+- then A alone on the second session.
+
+Results:
+- Every turn taking turns gave the same tokens as alone. The follow-ups reused 5,018 of 5,029 and 2,911 of 2,923
+  tokens. The departing turns resumed from checkpoints at 4,864 and 2,560, as they did alone.
+- A alone on the second session matched A on the first.
+- A on today's runner, fed as today's engine feeds it (slices of four calls), matched A on the sessions' runner
+  fed one call per step.
+- While the sessions took turns, nothing outside their own state changed but the n-gram reader's counters.
+
+### 14.3 Measured: a request alone, and a short one during a long prompt (`tools/sessions_bench.py`)
+
+Qwen4 `UD-Q4_K_XL`, `tinyllm serve` on port 8011 with programs restored from a copy, greedy. Each server start ran:
+- a short request alone (1,482 prompt tokens, 32 out);
+- three long requests one after another (prompts of 18,984–19,461 tokens of agent_bench's Rust and Python, each
+  different from its first token on; 256 out);
+- one more long request, with a short one (1,655 tokens, 32 out) sent 4 s into its prompt.
+
+**A request alone.** Four pairs of server starts, `--sessions 1` and `--sessions 2` alternating. The prompt rate is
+the median of the three long requests, measured by the client from each request's start to its first token:
+
+| Pair | `--sessions 1` | `--sessions 2` | Gap |
+|---|---|---|---|
+| 1 (1 first) | 2,279 tok/s | 2,231 tok/s | 2.1% |
+| 2 (2 first) | 2,295 tok/s | 2,221 tok/s | 3.2% |
+| 3 (1 first) | 2,291 tok/s | 2,272 tok/s | 0.8% |
+| 4 (1 first) | 2,288 tok/s | 2,270 tok/s | 0.8% |
+
+- Decoding is the same: 76.8–77.9 tok/s at both.
+- **In one process the cost is 0.4%:**
+  - The same three prompts through the engines without HTTP: today's engine 2,361–2,364 tok/s, the sessions'
+    engine 2,353 tok/s.
+  - The difference is the step size. The sessions' engine feeds one prefill call per step, and each `feed` ends
+    by reading its logits back, so the host prepares the next call while the GPU waits. With steps of four calls
+    the sessions' engine runs at 2,361 tok/s.
+  - The copies of the programs cost nothing. On a 16,384-token prompt fed one call at a time: 2,369 tok/s on the
+    loaded programs, 2,370 relinked to the shared arenas, 2,363–2,366 on either session once a second exists.
+  - Writing the next call's n-gram rows ahead, from the prompt the runner holds, took back 0.3 of the 0.7% that
+    one-call feeds lose there. It is not in C1.
+- So the gap beyond 0.4% between servers is variation between starts. The first two pairs ran one after the other;
+  pairs 3 and 4 ran later.
+
+**The same tokens.** In pairs 3 and 4 every reply was hashed (its reasoning, text and tool calls). All seven
+requests, the overlapping pair included, gave the same reply at 1 and at 2 sessions.
+
+**A short request during a long prompt:**
+
+| | `--sessions 1` | `--sessions 2` |
+|---|---|---|
+| The short request's first token | 5.83–5.89 s (queued 5.1 s) | 1.10–1.13 s |
+| The bound: one call plus its own prompt alone | | 1.51–1.61 s |
+| The long request's first token | 8.30–8.36 s | 9.27–9.32 s |
+| The short request's decode | 86.6–87.7 tok/s | 6.6–6.7 tok/s |
+
+- With one session the short request waits for the whole prompt. With two it starts after the call in flight.
+- The long prompt pays about 1 s: the short prompt (0.6 s) and the short request's decode cycles between its calls.
+- **A request decoding beside a long prompt gets one draft-and-verify cycle per prefill call**, about 2.3 tokens
+  every 0.9 s. Its 32 tokens took 4.7 s. Section 9 gives this to C6: a prompt's calls split into layer groups,
+  with a decode round between them, so that no decoder waits more than a target (Gufo's: 250 ms). Until then,
+  the engine could run several cycles per call, which slows the prompt by about 30 ms per cycle.
+
+### 14.4 Measured: the agent pattern (`tools/concurrent_bench.py`, as in 13.4)
+
+The same bench as C0's baselines (13.4): users of a coding agent, 6 turns each, a side request after every turn
+and the next turn 0.1 s later, greedy, at most 512 tokens a reply. One server start per run, Qwen4 `UD-Q4_K_XL`.
+
+**1 user:**
+
+| | `--sessions 2` | `--sessions 1`, same day | `--sessions 1`, C0 (13.4) | Gufo at 616aafff (13.4) |
+|---|---|---|---|---|
+| Later turns: decode median | 69.1 | 81.2 | 81.9 | 81.2 |
+| Later turns: first token median (p90) | 1.52 s (1.71) | 2.75 s (2.89) | 2.73 s (2.85) | 1.14 s (1.30) |
+| Their prompts reused | 81% | 78% | 78% | 83% |
+| Side requests: first token median | 0.22 s | 0.26 s | 0.25 s | 0.01 s |
+| Total tok/s | 55.0 | 51.6 | 52.0 | 67.5 |
+
+- **Each stream keeps its session.** Every side request ran on session 1 and every turn on session 0. Each turn
+  resumed from the checkpoint before the last call of the turn before (on the 256-token grid; the reply comes back
+  without its reasoning, so the state after it is not the conversation's).
+- **A later turn's 1.52 s:**
+  - 0.09–0.19 s in the queue: the side request's prompt call was in flight when the turn arrived;
+  - about 1.2 s for its own 1,600–3,300 new tokens;
+  - one or two of the side request's draft-and-verify cycles between its calls.
+- **Against Gufo's 1.14 s:**
+  - Gufo reuses 2% more of each prompt (about 280 tokens, 0.12 s here).
+  - Its side requests start from its cache and take almost nothing from the turn.
+  - Without those two, tinyllm's turn would take about 1.2 s, its own prefill.
+- **The turns decode at 69.1 tok/s, not 81:** the side request decodes beside the turn, one cycle each per round,
+  and takes 47 tokens at about 19 tok/s.
+
+**2 users:**
+
+| | `--sessions 2` | `--sessions 1`, C0 (13.4) | Gufo at 616aafff (13.4) |
+|---|---|---|---|
+| Later turns: decode median | 22.7 | 76.1 | 41.9 |
+| Later turns: first token median (p90) | 6.21 s (18.05) | 18.67 s (25.84) | 0.98 s (1.37) |
+| Their prompts reused | 48% | 3% | 83% |
+| Side requests: first token median | 0.31 s | 10.27 s | 0.04 s |
+| Total tok/s | 33.3 | 33.3 | 83.0 |
+
+- **Two sessions are too few here.** Two users make four streams: two conversations and their side requests.
+  - A side request that finds no free session of its own takes the session idle longest, often a conversation's.
+    That turn then runs its whole prompt again: 4 of 10 later turns reused nothing.
+  - Requests wait for a free session: up to 12.3 s in the queue.
+  - The total is C0's.
+- At the native context a session's tensors take 26.2 GiB. After two there are 19 GiB left, so a third does not
+  fit. More sessions need the memory backed on demand (14.5).
+
+**The C1 criteria so far:**
+
+| Criterion (section 9) | Status |
+|---|---|
+| `--sessions 1`: section 7's proof | its programs load from Qwen4's saved set (38 programs, same key); the replay of main's request lines is still to run |
+| A side request leaves the conversation's state intact | met: 1 user above, and the probe (14.2) |
+| One request alone within 3% of `--sessions 1` | met: 0.4% in one process; 0.8–3.2% between server starts (14.3) |
+| A short request during a 20,000-token prompt: at most one call plus its own prompt | met: 1.10–1.13 s against 1.51–1.61 s (14.3) |
+| The oldest session reaches 1,048,576 | each of the two sessions has its full native context; a third does not fit (14.5) |
+| Later turns' first token at or below Gufo's | not met: 1.52 s against 1.14 s at 1 user; 6.21 s against 0.98 s at 2 users |

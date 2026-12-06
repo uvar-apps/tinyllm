@@ -19,6 +19,7 @@ for the whole prompt.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import statistics
 import sys
@@ -123,9 +124,9 @@ def main() -> int:
     if args.out:
         for group in (results["alone"], [results["short_alone"]], results["during"].values()):
             for r in group:
-                if isinstance(r, dict):
-                    r.pop("content", None)
-                    r.pop("calls", None)
+                if isinstance(r, dict):  # the reply's hash, to compare runs (greedy: the same server gives the same)
+                    reply = json.dumps([r.pop("reasoning", ""), r.pop("content", ""), r.pop("calls", None)])
+                    r["sha"] = hashlib.sha256(reply.encode()).hexdigest()[:16]
         args.out.write_text(json.dumps(results, indent=1))
     return 0
 
