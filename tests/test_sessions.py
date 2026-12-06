@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -183,11 +184,14 @@ class FakeRegion:
         self.length, self.grain, self.bytes_per_position = length, grain, 1
         self.backed, self.fails, self.released = 0, fails, 0
 
-    def back(self, n: int, unit: int) -> None:
-        assert n % self.grain == 0 and (n - self.backed) % unit == 0 and n <= self.length
+    def back(self, n: int) -> None:
+        assert n % self.grain == 0 and n <= self.length
         if self.fails:
             raise MemoryError
         self.backed = max(self.backed, n)
+
+    def truncate(self, n: int) -> None:
+        self.backed = min(self.backed, n)
 
     def release(self) -> None:
         self.backed, self.released = 0, self.released + 1
@@ -206,13 +210,27 @@ def test_the_pool_backs_whole_steps_within_its_budget_and_the_floor() -> None:
     assert pool.backed(0) == 0 and pool.used() == 128
 
 
-def test_a_region_kfd_cannot_back_keeps_the_others_backed() -> None:
+def test_a_region_kfd_cannot_back_leaves_the_session_as_it_was() -> None:
+    zeroed: list[tuple[int, int]] = []
     bad = FakeRegion(fails=True)
-    pool = Pool([[FakeRegion(), bad]], 64, 10_000)
-    assert not pool.grow(0, 64)
-    assert pool.regions[0][0].backed == 64 and pool.backed(0) == 0
+    pool = Pool([[FakeRegion(), FakeRegion()], [FakeRegion(), bad]], 64, 10_000, zeroing=_zeroing(zeroed))
+    assert pool.grow(1, 0) and not pool.grow(1, 64)
+    assert pool.regions[1][0].backed == 0 and pool.backed(1) == 0 and pool.used() == 0 and not zeroed
     bad.fails = False
-    assert pool.grow(0, 64) and pool.backed(0) == 64
+    assert pool.grow(1, 64) and pool.backed(1) == 64
+    assert pool.grow(0, 130) and pool.grow(0, 100)  # whole steps, each zeroed once, in every session's own program
+    assert zeroed == [(1, 0), (0, 0), (0, 64), (0, 128)]
+
+
+def _zeroing(log: list[tuple[int, int]]) -> Any:
+    """A zeroing factory that logs (session, position) for each zeroing, the sessions numbered as made."""
+    made = [0]
+
+    def make(regions: list[Any], step: int) -> Any:
+        session, made[0] = made[0], made[0] + 1
+        return lambda at: log.append((session, at))
+
+    return make
 
 
 def _pooled(sessions: int, budget: int) -> tuple[Engine, list[LoggedRunner], threading.Thread]:

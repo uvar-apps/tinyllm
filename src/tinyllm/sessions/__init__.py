@@ -347,10 +347,12 @@ def kernels(
 class Pool:
     """The positions each session's regions have backed, within the memory the machine has (docs/07, 14.5).
 
-    `regions[i]`: session i's regions (`tinyllm.sessions.regions.Region`: `back`, `release`, `backed`, `grain`,
-    `length`, `bytes_per_position`), backed together in `step` positions at a time. `budget`: the bytes every
-    session's backed positions may take. Before each backing, `available()` (the machine's free memory) must stay
-    above `floor` after it: other programs share the machine. `sync` waits for the GPU before memory is released.
+    `regions[i]`: session i's regions (`tinyllm.sessions.regions.Region`: `back`, `truncate`, `release`, `backed`,
+    `grain`, `length`, `bytes_per_position`), backed together in `step` positions at a time, and zeroed by what
+    `zeroing(regions, step)` makes for the session (`tinyllm.sessions.regions.Zeroing`; None: not zeroed).
+    `budget`: the bytes every session's backed positions may take. Before each backing, `available()` (the
+    machine's free memory) must stay above `floor` after it: other programs share the machine. `sync` waits for the
+    GPU before memory is released.
 
     The pool only backs and releases; which session gives positions up is the engine's to decide."""
 
@@ -362,11 +364,13 @@ class Pool:
         available: Callable[[], int] | None = None,
         floor: int = 0,
         sync: Callable[[], None] = lambda: None,
+        zeroing: Callable[[list[Any], int], Callable[[int], None]] | None = None,
     ) -> None:
         if not regions or not regions[0]:
             raise ValueError("a pool needs sessions with regions")
-        self.length, self.step = int(regions[0][0].length), step
+        self.length, self.step, self.zeroing = int(regions[0][0].length), step, zeroing
         self.regions: list[list[Any]] = []
+        self.zeros: list[Callable[[int], None] | None] = []  # each session's zeroing
         for rs in regions:
             self.add(rs)
         self.budget, self.available, self.floor, self.sync = budget, available, floor, sync
@@ -379,6 +383,7 @@ class Pool:
             if r.length != self.length or self.step % r.grain or self.length % self.step:
                 raise ValueError(f"step {self.step} does not fit a region of {r.length} positions (grain {r.grain})")
         self.regions.append(list(regions))
+        self.zeros.append(self.zeroing(self.regions[-1], self.step) if self.zeroing is not None else None)
 
     def backed(self, index: int) -> int:
         """Positions session `index` has backed in every region."""
@@ -410,13 +415,20 @@ class Pool:
             return False
         if self.available is not None and self.available() - need < self.floor:
             return False
-        n = self.target(end)
+        n, regions = self.target(end), self.regions[index]
+        start = [int(r.backed) for r in regions]
         t = time.perf_counter()
         try:
-            for r in self.regions[index]:
-                r.back(n, self.step)
-        except MemoryError:
-            return False  # the regions backed so far keep their positions; a later grow backs the rest
+            try:
+                for r in regions:
+                    r.back(n)
+            except MemoryError:  # the session as it was: what this backed is freed (nothing ran on it)
+                for r, b in zip(regions, start, strict=True):
+                    r.truncate(b)
+                return False
+            if (zero := self.zeros[index]) is not None:
+                for at in range(min(start), n, self.step):
+                    zero(at)
         finally:
             self.seconds += time.perf_counter() - t
         return True

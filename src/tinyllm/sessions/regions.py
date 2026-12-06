@@ -11,7 +11,7 @@ Two rules come with this (13.2):
 - no kernel reads or writes an unbacked position: the fault would be on the GPU that drives the display. Callers
   back positions before the calls that reach them (`tinyllm.sessions.Pool`).
 - nothing touches a whole region: a region is never zeroed, copied or saved whole. Positions are zeroed as they are
-  backed (`Region.back`), so that a session's caches hold what `Tensor.zeros` gives a new one.
+  backed (`Zeroing`, after `Region.back`), so that a session's caches hold what `Tensor.zeros` gives a new one.
 """
 
 from __future__ import annotations
@@ -97,7 +97,8 @@ class Kfd:
 class Region:
     """A tensor of `shape` and `dtype` in reserved address space, backed from position 0 along `axis`.
 
-    `back(n)` backs positions [backed, n) of every range and zeroes them; `release()` frees them all. `grain` is the
+    `back(n)` backs positions [backed, n) of every range (what they hold is the caller's to set: `Zeroing`);
+    `truncate(n)` frees the positions backed since the region held n; `release()` frees them all. `grain` is the
     least count of positions whose bytes are a whole number of PIECEs; `back` takes multiples of it."""
 
     def __init__(self, kfd: Kfd, shape: tuple[int, ...], dtype: Any, axis: int) -> None:
@@ -120,56 +121,82 @@ class Region:
         )
         self.tensor: Tensor = Tensor(UOp.from_buffer(buf, dtype)).reshape(self.shape)
         self.backed = 0  # positions backed in every range
-        self._mems: list[tuple[int, int, Any]] = []  # (address, bytes, KFD's memory), in the order backed
-        self._zero: Any = None
+        self._mems: list[tuple[int, int, Any, int]] = []  # (address, bytes, KFD's memory, positions before)
 
     @property
     def bytes_per_position(self) -> int:
         return int(self.outer * self.inner)
 
-    def back(self, n: int, zero_unit: int) -> None:
-        """Back and zero positions [backed, n). `n` is a multiple of `grain` (or the length), and the new positions
-        a multiple of `zero_unit`. On MemoryError the region is as it was."""
+    def back(self, n: int) -> None:
+        """Back positions [backed, n). `n` is a multiple of `grain`, or the length. On MemoryError the region is
+        as it was."""
         if n <= self.backed:
             return
-        if n > self.length or (n % self.grain and n != self.length) or (n - self.backed) % zero_unit:
-            raise ValueError(f"cannot back {n} positions (grain {self.grain}, zeroed {zero_unit} at a time)")
+        if n > self.length or (n % self.grain and n != self.length):
+            raise ValueError(f"cannot back {n} positions (grain {self.grain})")
         lo, hi = self.backed * self.inner, n * self.inner
-        made: list[tuple[int, int, Any]] = []
+        made: list[tuple[int, int, Any, int]] = []
         try:
             for o in range(self.outer):
                 va = self.base + o * self.stride + lo
-                made.append((va, hi - lo, self.kfd.back(va, hi - lo)))
+                made.append((va, hi - lo, self.kfd.back(va, hi - lo), self.backed))
         except MemoryError:
-            for va, size, mem in reversed(made):
+            for va, size, mem, _ in reversed(made):
                 self.kfd.release(va, size, mem)
             raise
         self._mems += made
-        start, self.backed = self.backed, n
-        for at in range(start, n, zero_unit):
-            self._zero_at(at, zero_unit)
+        self.backed = n
+
+    def truncate(self, n: int) -> None:
+        """Free the positions backed since the region held `n` (the GPU must be done with them)."""
+        while self._mems and self._mems[-1][3] >= n:
+            va, size, mem, before = self._mems.pop()
+            self.kfd.release(va, size, mem)
+            self.backed = before
 
     def release(self) -> None:
         """Free every backed position (the GPU must be done with them)."""
-        for va, size, mem in reversed(self._mems):
-            self.kfd.release(va, size, mem)
-        self._mems, self.backed = [], 0
+        self.truncate(0)
 
-    def _zero_at(self, at: int, unit: int) -> None:
-        if self._zero is None or self._zero[0] != unit:
-            from tinygrad.uop.ops import UOp
 
-            self._zero = (unit, UOp.variable("region_at", 0, self.length - unit))
-        zero(self.tensor, self.axis, at, unit, self._zero[1])
+class Zeroing:
+    """Zeroes positions [at, at + unit) of each of a session's regions, in every range: one program for all of
+    them (a TinyJit: run on its first call, captured on its second, replayed after), with `at` bound to a variable.
+    Each region's is a store into a view at a bound offset, as tinygrad's `_update_cache` writes a cache: it writes
+    those positions only. Zeroing the regions one by one costs a tinygrad schedule each: 35 ms for a Qwen4
+    session's 22 regions, 200 to 250 ms in a loaded server."""
+
+    def __init__(self, regions: list[Region], unit: int) -> None:
+        from tinygrad import TinyJit
+        from tinygrad.uop.ops import UOp
+
+        length = regions[0].length
+        if any(r.length != length for r in regions) or length % unit:
+            raise ValueError(f"regions of {[r.length for r in regions]} positions cannot be zeroed {unit} at a time")
+        self.unit = unit
+        self.variable = UOp.variable("zeroing_at", 0, length - unit)
+
+        def run(at: Any) -> None:
+            stores = [store_zeros(r.tensor, r.axis, at, unit) for r in regions]
+            stores[0].realize(*stores[1:])
+
+        self.jit = TinyJit(run)
+
+    def __call__(self, at: int) -> None:
+        """Zero [at, at + unit) of every region; those positions must be backed in all of them."""
+        self.jit(self.variable.bind(at))
+
+
+def store_zeros(t: Tensor, axis: int, bound: Any, unit: int) -> Tensor:
+    """A tensor that, realized, zeroes positions [bound, bound + unit) of `t` along `axis` (a bound variable)."""
+    from tinygrad import Tensor
+
+    view = t.shrink(tuple((bound, bound + unit) if i == axis else None for i in range(t.ndim)))
+    zeros = Tensor.zeros(*(unit if i == axis else s for i, s in enumerate(t.shape)), dtype=t.dtype, device=t.device)
+    return Tensor(t.uop.after(view.uop.store(zeros.uop)))
 
 
 def zero(t: Tensor, axis: int, at: int, unit: int, variable: Any) -> None:
-    """Zero positions [at, at + unit) of `t` along `axis`, in every range: one kernel, compiled once for the shape and
-    `unit`, with the position bound to `variable` (a store into a view at a bound offset, as tinygrad's
-    `_update_cache` writes a cache). It writes those positions only."""
-    from tinygrad import Tensor
-
-    bound = variable.bind(at)
-    view = t.shrink(tuple((bound, bound + unit) if i == axis else None for i in range(t.ndim)))
-    zeros = Tensor.zeros(*(unit if i == axis else s for i, s in enumerate(t.shape)), dtype=t.dtype, device=t.device)
-    Tensor(t.uop.after(view.uop.store(zeros.uop))).realize()
+    """Zero positions [at, at + unit) of `t` along `axis` now, with the position bound to `variable`: one kernel,
+    compiled once for the shape and `unit`. It writes those positions only."""
+    store_zeros(t, axis, variable.bind(at), unit).realize()

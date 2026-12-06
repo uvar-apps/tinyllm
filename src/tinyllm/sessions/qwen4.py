@@ -337,7 +337,8 @@ def build(runner: Qwen4Runner, count: int) -> tuple[sessions.Contexts, list[Sess
     """`count` sessions over a warmed-up runner's session object, and a runner for each; the first session is the
     one the runner held (its tensors, its checkpoint slots). The caches of every session are regions (`DEMAND`),
     and the pool backs them within the memory left: what is available now, less the 8 GiB floor and the checkpoint
-    slots the sessions have yet to make. The first session backs its first positions (the zeroing kernels compile)."""
+    slots the sessions have yet to make. Each session backs its first STEP positions and captures its zeroing
+    program (`tinyllm.sessions.regions.Zeroing`), so that a later backing replays it."""
     import time
 
     session = runner.session
@@ -375,8 +376,14 @@ def build(runner: Qwen4Runner, count: int) -> tuple[sessions.Contexts, list[Sess
     slots = session.checkpoints * session.checkpoint_bytes
     pending = sum(slots for i in range(count) if not contexts.host(i, "_slots"))
     budget = available() - FLOOR - pending
-    contexts.pool = sessions.Pool(contexts.regions, STEP, budget, available, FLOOR, synchronize)
-    if not contexts.pool.grow(0, STEP):
-        raise MemoryError(f"no room for {STEP} positions: {budget >> 20} MiB above the floor")
+    pool = contexts.pool = sessions.Pool(contexts.regions, STEP, budget, available, FLOOR, synchronize, regions.Zeroing)
+    for i in range(count):
+        if not pool.grow(i, STEP):
+            if i == 0:
+                raise MemoryError(f"no room for {STEP} positions: {budget >> 20} MiB above the floor")
+            break  # the others capture theirs when they first back positions
+        zero = pool.zeros[i]
+        assert zero is not None
+        zero(0)  # its second call: the program is captured
     synchronize()
     return contexts, [SessionRunner(runner, contexts, i) for i in range(count)]
