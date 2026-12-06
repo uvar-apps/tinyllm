@@ -561,14 +561,20 @@ overstated Gufo by up to 21% in total and 5.7 times in a turn's first token.
   - faster prefill;
   - memory-fit fixes.
 
-  So this is Gufo built from that checkout (`release` preset, gfx1151), run on the host on port 8011. Its XRT
-  library came from Arch's `xrt` 2.25.0 package, unpacked in a private folder.
+  So this is Gufo built from that checkout, run on the host (not in a container) on port 8011.
+  - The build used the machine's own toolchain (`release` preset, gfx1151, GCC 16.2.1, ROCm's clang 24), not Gufo's
+    release toolchain, and reports its version as `development`.
+  - Its XRT library came from Arch's `xrt` 2.25.0 package, unpacked in a private folder.
+  - Alone it decodes at 81–84 tok/s, in line with the 82.1 its documents give for 0.40.0, on other prompts.
 - **The settings:**
   - MTP drafting with the head inside the weights (`--speculative mtp`, `--mtp-model` set to the first shard, its
     documents' recommended setting);
   - `--sessions 8` at the native 1,048,576 context.
-- **The load.** Unlike Flash-Next under 0.38.1, it loaded, in 7.9 s. The 8 sessions share state (3 at full
-  context), with 61 GiB reserved and 5.7 GiB mapped at the start.
+- **The load.** It loaded in 7.9 s. The 8 sessions share state (3 at full context), with 61 GiB reserved and 5.7
+  GiB mapped at the start.
+  - Flash-Next was refused at its native context under 0.38.1, above.
+  - Whether this build would load Flash-Next there was not tried. The commits since 0.38.1 include memory-fit
+    fixes.
 - **The runs:** one server start per user count, as for Flash-Next.
 
 This is a newer Gufo than the Flash-Next rows' 0.38.1.
@@ -590,6 +596,7 @@ This is a newer Gufo than the Flash-Next rows' 0.38.1.
   - A turn's first token comes 13 times sooner (5.5 s against 73.5 s).
   - tinyllm's requests decode 4.4 times faster once they start (79.2 against 17.9).
 - **Alone:**
+  - Both servers ran the same work: per turn, the prompts were within 1% and the finishes the same.
   - Both decode at the same rate (81.2 against 81.9).
   - Gufo's turns start sooner (1.14 s against 2.73 s), and its side requests at once, from cache.
   - So its total is higher (67.5 against 52.0).
