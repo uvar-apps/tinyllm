@@ -80,13 +80,38 @@ def test_host_names_follow_the_session_objects_mode() -> None:
     assert {"pos", "trace", "_history", "_slots"} <= set(plain)
 
 
-def test_a_drafter_and_the_session_objects_one_factor_are_refused() -> None:
+def test_the_session_objects_one_factor_is_refused() -> None:
     import tinyllm.tg  # noqa: F401
     from tinyllm.sessions import flash
 
     assert flash.unsupported(_session()) == []
-    assert any("DFlash2" in p for p in flash.unsupported(_session(dflash=object())))
+    assert flash.unsupported(_session(dflash=object())) == []
     assert any("YaRN" in p for p in flash.unsupported(_session(rotation=object())))
+
+
+def test_programs_that_never_run_in_a_mode_are_unused() -> None:
+    import tinyllm.tg  # noqa: F401
+    from tinyllm.sessions import flash
+
+    mtp = SimpleNamespace(_ple=object(), pads=True)
+    drafter = SimpleNamespace(_ple=object(), pads=False)
+    assert flash.unused(mtp, "cycle") and flash.unused(drafter, "cycle")
+    assert not flash.unused(mtp, "state out of a call") and flash.unused(drafter, "state out of a call")
+    assert not flash.unused(drafter, "verify")
+    assert set(flash.UNUSED) == {"cycle", "state out of a call"}
+
+
+def test_an_item_of_a_list_is_a_place() -> None:
+    import tinyllm.tg  # noqa: F401
+    from tinyllm.sessions import flash
+
+    cache = ["layer 0", "layer 1"]
+    item = flash._Item(cache, 1)
+    assert item.item == "layer 1"
+    item.item = "session 2's layer 1"
+    assert cache == ["layer 0", "session 2's layer 1"]
+    with pytest.raises(AttributeError):
+        item.other = 1
 
 
 def test_dynamic_yarn_makes_the_rotation_a_sessions_own() -> None:
@@ -177,7 +202,3 @@ def _dispatch(monkeypatch: pytest.MonkeyPatch, arch: str, qwen4: bool, **changes
 def test_sessions_are_refused_for_models_other_than_flash_next_and_qwen4(monkeypatch: pytest.MonkeyPatch) -> None:
     message = _dispatch(monkeypatch, "qwen35", False)
     assert "Qwen4-35B-A3B and Qwen3.8-Flash-Next only" in message
-
-
-def test_flash_next_sessions_refuse_a_drafter_before_loading(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert "--draft-model" in _dispatch(monkeypatch, "qwen4exp", False, draft_model="drafter.gguf")

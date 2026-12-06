@@ -8,8 +8,8 @@ what the programs hold (docs/07 section 15).
 On the device, a session's own are the attention caches and the indexer's keys (the model's 12 attention blocks'
 and the MTP block's), the DeltaNet blocks' recurrent and convolution state, the n-gram layer's convolution state,
 and what the MTP block reads of the last verify (`_vh`): 113 tensors, 7.8 GiB at the native 262,144 positions. Its
-checkpoint slots are its own too, made on first use. What else the programs hold is shared, and `check` refuses
-a start where anything is neither a session's nor known to be shared:
+checkpoint slots are its own too, made with the sessions (`_make_slots`). What else the programs hold is shared, and
+`check` refuses a start where anything is neither a session's nor known to be shared:
 
   weights and tables   read only
   rollback buffers     written by a verify, read by the restore that follows (`base`, `keep`, `conv_window`,
@@ -36,7 +36,13 @@ call, plus two calls more (`SessionRunner.reach`) before every call, and a call 
 (`SessionRunner._guard`).
 
 With `dynamic` YaRN each session has a factor of its own, the rotary tables following the session held
-(`tinyllm.sessions.flash_yarn`). Not yet a session's own, so refused: the DFlash2 drafter's cache (`--draft-model`).
+(`tinyllm.sessions.flash_yarn`).
+
+With a DFlash2 drafter (`--draft-model`) instead of the MTP block, a session's own are the drafter's cache too, a
+tensor per layer in a list (`_Item` makes each a place). It holds position p at index p plus the drafter's window
+and block, so its positions axis is not the native context's, and its ranges do not end on the 2 MiB a region's
+must: it is held whole, 5.04 GiB a session at 262,144 positions (5 layers of 8 KV heads of 128). There is no `_vh`,
+`_g_more`, `_mtp_tokens` or `_text` then (`host_names`).
 """
 
 from __future__ import annotations
@@ -64,11 +70,12 @@ FLOOR = 8 << 30  # the machine's memory left free, as the start guard leaves it
 # the places of the buffers the programs share, with block numbers folded (`_fold`)
 SHARED = re.compile(
     r"(weight|bias|_tinyllm_\w+|\.scale|\.packed|freqs_cis|_rope|\.ssm_a|\.table\b|\.rows|_draft_ids|_draft_head"
-    r"|\.output|embd"  # read only
+    r"|\.output|embd|_conv_base$"  # read only (`_conv_base`: the drafter's convolutions)
     r"|\.(base|keep\[N\]|conv_window|replay_core|mid_state|mid_conv)$|^session\._g_more$)"  # scratch
 )
-# programs the warm-up leaves uncaptured because they never run: with an n-gram embedding a cycle is two programs
-UNUSED = ("cycle",)
+# programs the warm-up leaves uncaptured because they never run (`unused`): with an n-gram embedding a cycle is two
+# programs; without padded prefill calls (they need the MTP block) nothing copies the state they keep
+UNUSED = ("cycle", "state out of a call")
 # programs whose result the session never reads (a program must return a tensor: these return one they write, the
 # first session's in each copy)
 IGNORED = re.compile(r"^(restore \d+|state in|state out|state out of a call)$")
@@ -143,6 +150,25 @@ def _fold(shown: str) -> str:
     return re.sub(r"\[\d+\]", "[N]", shown)
 
 
+class _Item:
+    """An item of a list as the attribute `item`, so that a tensor held in a list is a `sessions.Place` (owner and
+    attribute name): the DFlash2 drafter's cache is a list of a tensor per layer."""
+
+    def __init__(self, items: list[Any], index: int) -> None:
+        object.__setattr__(self, "_items", items)
+        object.__setattr__(self, "_index", index)
+
+    def __getattr__(self, name: str) -> Any:
+        if name != "item":
+            raise AttributeError(name)
+        return self._items[self._index]
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name != "item":
+            raise AttributeError(name)
+        self._items[self._index] = value
+
+
 def host_names(session: Any) -> tuple[str, ...]:
     """The attributes of `HOST` this session object has: those of speculative decoding with it, the text of copied
     blocks with them, the MTP block's tokens with the MTP block."""
@@ -156,11 +182,18 @@ def host_names(session: Any) -> tuple[str, ...]:
     return (*names, "_rotation") if getattr(session, "_rotation", None) is not None else names
 
 
+def unused(session: Any, name: str) -> bool:
+    """Whether program `name` never runs on this session object (`UNUSED`)."""
+    if name == "cycle":
+        return session._ple is not None
+    if name == "state out of a call":
+        return not session.pads
+    return False
+
+
 def unsupported(session: Any) -> list[str]:
     """What the sessions cannot take yet on this session object."""
     found = []
-    if getattr(session, "dflash", None) is not None:
-        found.append("a DFlash2 drafter (--draft-model): its cache is not a session's own yet")
     rotation = getattr(session, "_rotation", None)
     if rotation is not None and not isinstance(rotation, SessionRotation):
         found.append("dynamic YaRN with the session object's one factor (tinyllm.tg.yarn.Rotation)")
@@ -179,13 +212,16 @@ def places(session: Any) -> tuple[list[sessions.Place], list[str]]:
         if kind == "a" and name in OWN and getattr(owner, name, None) is tensor:
             shown = tl_programs._show(path)
             found.append(sessions.Place(owner, name, shown, sessions.buffers(tensor)))
+    cache: list[Any] = getattr(getattr(session, "dflash", None), "cache", None) or []
+    for i, tensor in enumerate(cache):  # the drafter's, held whole (module docstring)
+        found.append(sessions.Place(_Item(cache, i), "item", f"session.dflash.cache[{i}]", sessions.buffers(tensor)))
     found.sort(key=lambda p: p.shown)
     own = {u for p in found for u in p.buffers}
     problems: list[str] = unsupported(session)
     jits = {name: p.captured for name, p in session.programs.jits.items() if p.captured is not None}
     # a program captured later would hold the buffers of the session that ran it, for every session
     for name, p in session.programs.jits.items():
-        if p.captured is None and not (name in UNUSED and session._ple is not None):
+        if p.captured is None and not unused(session, name):
             problems.append(f"program {name} was not captured while warming up")
     for u, names in sessions.held(jits.items()).items():
         if u in own:
@@ -382,11 +418,37 @@ def region(session: Any, kfd: Any) -> Any:
     return make
 
 
+def _make_slots(session: Any, contexts: sessions.Contexts, count: int) -> None:
+    """Every session's checkpoint slots, made now in one call. Made on first use (`UpstreamSession._slot`), each of
+    their 584 tensors is realized on its own: 7 s of a session's first request on Flash-Next. The first session's
+    are made by the warm-up."""
+    if not session.checkpoints:
+        return
+    from tinygrad import Tensor
+
+    states = session._state_tensors()
+    made: list[Any] = []
+    for i in range(count):
+        if contexts.host(i, "_slots"):
+            continue
+        slots = [
+            [Tensor.zeros(*t.shape, dtype=t.dtype, device=t.device).contiguous() for t in states]
+            for _ in range(session.checkpoints)
+        ]
+        made += [t for slot in slots for t in slot]
+        if i == contexts.active:
+            session._slots = slots
+        else:
+            contexts.contexts[i].host["_slots"] = slots
+    if made:
+        Tensor.realize(*made)
+
+
 def build(runner: UpstreamRunner, count: int) -> tuple[sessions.Contexts, list[SessionRunner]]:
     """`count` sessions over a warmed-up runner's session object, and a runner for each; the first session is the
     one the runner held (its tensors, its checkpoint slots). The caches of every session are regions (`DEMAND`),
-    and the pool backs them within the memory left: what is available now, less the 8 GiB floor, the checkpoint
-    slots the sessions have yet to make and the n-gram layer's host slots. Each session backs its first STEP
+    and the pool backs them within the memory left: what is available now (every session's checkpoint slots made,
+    `_make_slots`), less the 8 GiB floor and the n-gram layer's host slots. Each session backs its first STEP
     positions and captures its zeroing program (`tinyllm.sessions.regions.Zeroing`), so that a later backing replays
     it."""
     import time
@@ -422,13 +484,14 @@ def build(runner: UpstreamRunner, count: int) -> tuple[sessions.Contexts, list[S
     contexts.seconds["check"] = checked
     if isinstance(session._rotation, SessionRotation):
         session._rotation.tables.contexts = contexts
+    _make_slots(session, contexts, count)
     synchronize()
     import gc
 
     gc.collect()  # the first session's own tensors there, in any cycle, before the memory left is read
     allocator.free_cache()
     slots = session.checkpoints * session.checkpoint_bytes
-    pending = sum(slots for i in range(count) if not contexts.host(i, "_slots"))
+    pending = sum(slots for i in range(count) if not contexts.host(i, "_slots"))  # none since `_make_slots`
     # the n-gram layer's host slots, one a position up to the native context, shared: their pages are committed as
     # positions are reached, so they are counted as taken now
     ple = session._ple

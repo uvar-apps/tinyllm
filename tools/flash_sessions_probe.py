@@ -104,7 +104,9 @@ def main() -> int:
     extra, other = tok.encode(FOLLOW_UP), tok.encode(DEPART)
     print(f"prompts: A {len(prompt_a)} tokens, B {len(prompt_b)} tokens; {args.tokens} generated each")
     greedy = SamplingParams(temperature=0.0)
-    sampled = SamplingParams(temperature=0.7, top_p=0.95, seed=1)
+    # top-k as the model's defaults set it: the engine runs draft-and-verify cycles only for settings the device
+    # sampler takes (`SamplingParams.device_ok`), and this feeds every request through them
+    sampled = SamplingParams(temperature=0.7, top_k=20, top_p=0.95, seed=1)
     rows_n = runner.speculative_rows
 
     def run(
@@ -170,6 +172,9 @@ def main() -> int:
     print(f"first session relinked in {time.perf_counter() - t:.1f}s; available {mem_available():.1f} GiB")
     contexts.add(s_flash.fresh(session))
     runners.append(s_flash.SessionRunner(runner, contexts, 1))
+    made = time.perf_counter()
+    s_flash._make_slots(session, contexts, 2)  # as `build` makes every session's checkpoint slots
+    print(f"the second session's checkpoint slots in {time.perf_counter() - made:.2f}s")
     from tinygrad import Device
 
     from tinyllm.tg import default_device
@@ -260,6 +265,9 @@ def main() -> int:
     return 0 if ok else 1
 
 
+OWN_OBJECTS = ((("a", "trace"),), (("a", "_rotation"),))  # objects under the session's own host attributes
+
+
 def _watch(session: Any, host: tuple[str, ...], own: tuple[str, ...], tl_programs: Any) -> Any:
     """A function listing the session's attributes (outside `host` and `own`) that were rebound since now."""
 
@@ -268,8 +276,8 @@ def _watch(session: Any, host: tuple[str, ...], own: tuple[str, ...], tl_program
         out: dict[str, int] = {}
         for path, obj, attributes in snapshot.objects.values():
             for name, value in attributes.items():
-                if name in own or (obj is session and name in host) or path[:1] == (("a", "trace"),):
-                    continue  # a session's own (its trace is too)
+                if name in own or (obj is session and name in host) or path[:1] in OWN_OBJECTS:
+                    continue  # a session's own (its trace and its rotation are too)
                 key = tl_programs._show((*path, ("a", name)))
                 out[key] = id(value) if not isinstance(value, (int, float, bool, str, type(None))) else hash(value)
         return out

@@ -1,10 +1,10 @@
 """`tinyllm serve --sessions N` for Qwen3.8-Flash-Next: `tinyllm.server.serve.main` with N sessions taking turns.
 
-A copy of that function's path for Flash-Next (its settings from the architecture's defaults, its MTP file, the
-runner, tokenizer, chat template and program directory), but for two changes: once the runner has warmed up, the
-sessions are made over its session object (`tinyllm.sessions.flash.build`), and the engine runs a request on each
-(`tinyllm.sessions.engine.Engine`), one prefill call per step. `--sessions 1` runs `tinyllm.server.serve.main`'s own
-path; this module is reached for more.
+A copy of that function's path for Flash-Next (its settings from the architecture's defaults, its MTP file or a
+DFlash2 drafter, the runner, tokenizer, chat template and program directory), but for two changes: once the runner
+has warmed up, the sessions are made over its session object (`tinyllm.sessions.flash.build`), and the engine runs
+a request on each (`tinyllm.sessions.engine.Engine`), one prefill call per step. `--sessions 1` runs
+`tinyllm.server.serve.main`'s own path; this module is reached for more.
 """
 
 from __future__ import annotations
@@ -42,8 +42,6 @@ def main(args: argparse.Namespace, path: Path) -> int:
     arch = architecture(path)
     if arch != ARCH or qwen4.handles(path):
         raise SystemExit(f"{path.name}: --sessions is for Qwen4-35B-A3B and Qwen3.8-Flash-Next only")
-    if args.draft_model:
-        raise SystemExit(f"{path.name}: --sessions with --draft-model: the drafter's cache is not a session's yet")
     chunk = args.chunk or ARCH_CHUNK[arch]
     beam = args.beam if args.beam is not None else ARCH_BEAM[arch]
     if beam and "JITBEAM" not in os.environ:  # read by tinygrad when it compiles the programs
@@ -66,13 +64,14 @@ def main(args: argparse.Namespace, path: Path) -> int:
 
     gc.disable()  # until the warm-up is done (as `tinyllm.sessions.serve`)
     start = time.perf_counter()
+    drafter = Path(args.draft_model).expanduser() if args.draft_model else None
     mtp = None  # the MTP block's own GGUF, for a model that does not carry it
-    if not has_mtp(path) and args.speculative != 0:
+    if not drafter and not has_mtp(path) and args.speculative != 0:
         mtp = Path(args.mtp).expanduser() if args.mtp else find_mtp(path)
         if mtp is not None and not has_mtp(mtp, arch):
             raise SystemExit(f"{mtp} has no MTP block for {path.name}")
-    mtp_drafts, _ = ARCH_DRAFTS[arch]
-    default = mtp_drafts if mtp or has_mtp(path) else 0
+    mtp_drafts, dflash_drafts = ARCH_DRAFTS[arch]
+    default = (dflash_drafts if drafter else mtp_drafts) if drafter or mtp or has_mtp(path) else 0
     k = args.speculative if args.speculative is not None else default
     copy = args.copy if args.copy is not None else ARCH_COPY[arch]
     extend = args.extend if args.extend is not None else ARCH_EXTEND[arch]
@@ -86,7 +85,7 @@ def main(args: argparse.Namespace, path: Path) -> int:
         context,
         chunk=chunk,
         speculative=k,
-        drafter=None,
+        drafter=drafter if k else None,
         checkpoints=args.state_checkpoints,
         mtp_path=mtp if k else None,
         copy=copy if k and mtp else 0,
@@ -106,9 +105,9 @@ def main(args: argparse.Namespace, path: Path) -> int:
     template = None
     if tokenizer.chat_template and not args.no_chat_template:
         template = ChatTemplate(tokenizer.chat_template, tokenizer.bos_token, tokenizer.eos_token)
-    kind = f"MTP ({mtp.name})" if mtp else "MTP"
+    kind = "DFlash2" if drafter else f"MTP ({mtp.name})" if mtp else "MTP"
     drafting = f", {runner.speculative} {kind} drafts per step" if runner.speculative else ""
-    rows = getattr(session, "draft_head_rows", None) if runner.speculative else None
+    rows = getattr(session, "draft_head_rows", None) if runner.speculative and not drafter else None
     drafting += f" from the head's first {rows:,} tokens" if rows else ""
     more = int(getattr(session, "extend", 0)) if runner.speculative else 0
     if more and getattr(session, "extend_gate", None) is not None:
