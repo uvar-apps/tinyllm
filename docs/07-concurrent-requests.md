@@ -2,7 +2,7 @@
 
 Status: plan, 2026-12-05. Nothing that serves is built. Sections 1–8 are the research, section 9 the steps (C0–C7),
 section 11 the decisions wanted. If it is accepted, it replaces the route of docs/03's phase 2 (decision 1). Step C0
-is done (section 13), except Qwen4's Gufo baseline, which needs a Gufo image of 0.40.0 or later (none is local).
+is done (section 13).
 
 Scope: Qwen3.8-Flash-Next and Qwen4-35B-A3B only. Qwen3.8-27B is out of scope since 2026-12-05 (the user: Qwen4
 supersedes it in everything), so no step is planned for it. Its figures in section 4 are kept for comparison.
@@ -554,6 +554,52 @@ overstated Gufo by up to 21% in total and 5.7 times in a turn's first token.
 - tinyllm's four counts ran on one start. Its later turns reuse nothing from 2 users on, so their figures do not
   depend on that.
 
+**Gufo at 616aafff, Qwen4 `UD-Q4_K_XL`** (2026-12-06):
+- **The build.** Of the published images only 0.40.0 serves Qwen4. The user's checkout was 26 commits past it,
+  with Qwen4 changes among them:
+  - one engine shared with Flash-Next;
+  - faster prefill;
+  - memory-fit fixes.
+
+  So this is Gufo built from that checkout (`release` preset, gfx1151), run on the host on port 8011. Its XRT
+  library came from Arch's `xrt` 2.25.0 package, unpacked in a private folder.
+- **The settings:**
+  - MTP drafting with the head inside the weights (`--speculative mtp`, `--mtp-model` set to the first shard, its
+    documents' recommended setting);
+  - `--sessions 8` at the native 1,048,576 context.
+- **The load.** Unlike Flash-Next under 0.38.1, it loaded, in 7.9 s. The 8 sessions share state (3 at full
+  context), with 61 GiB reserved and 5.7 GiB mapped at the start.
+- **The runs:** one server start per user count, as for Flash-Next.
+
+This is a newer Gufo than the Flash-Next rows' 0.38.1.
+
+| Users | Later turns: decode median | Later turns: first token median (p90) | Their prompts reused | Side requests: first token median | Total tok/s |
+|---|---|---|---|---|---|
+| 1 | 81.2 | 1.14 s (1.30) | 83% | 0.01 s | 67.5 |
+| 2 | 41.9 | 0.98 s (1.37) | 83% | 0.04 s | 83.0 |
+| 4 | 25.0 | 1.29 s (2.30) | 82% | 0.05 s | 98.7 |
+| 8 | 17.9 | 5.48 s (8.82) | 81% | 3.23 s | 122.1 |
+
+- **The same pattern as on Flash-Next:**
+  - Each session keeps its conversation: 81–83% of a later turn's prompt is reused at every user count.
+  - A turn starts within about 1.3 s up to 4 users, and 5.5 s at 8.
+  - The rate is shared: each request decodes at 41.9 tok/s with 2 users, 25.0 with 4 and 17.9 with 8.
+  - The total grows from 67.5 to 122.1 tok/s.
+- **Against tinyllm at 8 users:**
+  - Gufo's total is 3.0 times tinyllm's (122.1 against 40.8).
+  - A turn's first token comes 13 times sooner (5.5 s against 73.5 s).
+  - tinyllm's requests decode 4.4 times faster once they start (79.2 against 17.9).
+- **Alone:**
+  - Both decode at the same rate (81.2 against 81.9).
+  - Gufo's turns start sooner (1.14 s against 2.73 s), and its side requests at once, from cache.
+  - So its total is higher (67.5 against 52.0).
+- **One request failed, at 8 users:** a user's fifth turn got HTTP 400 (`invalid_messages`).
+  - Gufo rejects a past tool call whose arguments are not a JSON object.
+  - That user's turn before had stopped at the bench's 512-token cap.
+  - So the likely cause is a tool call cut off there, which the bench sends back as it came. The bench keeps no
+    replies, so this is not confirmed.
+  - That user's last two turns did not run, so the 8-user figures cover 38 later turns, not 40.
+
 ### 13.5 Milliseconds against rows, and invariance (Qwen4)
 
 `tools/rows_probe.py` builds Qwen4 `UD-Q4_K_XL` as `tinyllm serve` does and splits a decode step in two:
@@ -617,6 +663,10 @@ are upper bounds, and the totals lower bounds.
 - **Each request runs slower:** about 25 tok/s each at 4 sessions at this bound, against 81.9 alone. Drafting
   inside batched steps (C4) is what lifts that.
 - C3's criterion ("within 90% of C0's prediction") is set against these bounds.
+- **Gufo's measured totals (13.4)** are 98.7 tok/s at 4 users and 122.1 at 8. Those include drafting, and the
+  prefills inside the wall time.
+  - This bound, for plain batched decoding with no prefill, gives 93.5–100.6 at 4 sessions and 107.4–116.9 at 8.
+  - Those are at 4k–32k positions, the bench's depths.
 
 **Invariance** (section 8). Row 0's outputs, from the same inputs and experts, were compared between every pair of
 row counts. At 2, 8, 16 and 64 rows, the same captured programs were also run again with their inputs rewritten in
@@ -716,8 +766,8 @@ of its neighbours.
 ### 13.7 What the next steps take from C0
 
 - **Sessions first.** From 2 users on, every turn today runs its whole prompt again (13.4). That, not decoding,
-  costs the users their time: later turns wait 18–130 s for a first token against Gufo's 2.4–13 s. C1 and C2
-  remove it without batching.
+  costs the users their time: later turns wait 18–130 s for a first token, against Gufo's 1.0–5.5 s on Qwen4 and
+  2.4–13 s on Flash-Next. C1 and C2 remove it without batching.
 - **Memory:** demand-backed regions with a session index bound per call (13.2, 13.3).
 - **Row buckets:** 1, 2, 4, 8, 16, 32 and 64. Both models fall off their fast paths at 15 rows, and Qwen4 at 33
   rows (13.5, 13.6).
