@@ -572,12 +572,10 @@ overstated Gufo by up to 21% in total and 5.7 times in a turn's first token.
   - `--sessions 8` at the native 1,048,576 context.
 - **The load.** It loaded in 7.9 s. The 8 sessions share state (3 at full context), with 61 GiB reserved and 5.7
   GiB mapped at the start.
-  - Flash-Next was refused at its native context under 0.38.1, above.
-  - Whether this build would load Flash-Next there was not tried. The commits since 0.38.1 include memory-fit
-    fixes.
+  - Flash-Next is still refused at its native context on this build (below).
 - **The runs:** one server start per user count, as for Flash-Next.
 
-This is a newer Gufo than the Flash-Next rows' 0.38.1.
+Flash-Next was rerun on this build too (below).
 
 | Users | Later turns: decode median | Later turns: first token median (p90) | Their prompts reused | Side requests: first token median | Total tok/s |
 |---|---|---|---|---|---|
@@ -606,6 +604,36 @@ This is a newer Gufo than the Flash-Next rows' 0.38.1.
   - So the likely cause is a tool call cut off there, which the bench sends back as it came. The bench keeps no
     replies, so this is not confirmed.
   - That user's last two turns did not run, so the 8-user figures cover 38 later turns, not 40.
+
+**Gufo at 616aafff, Flash-Next `UD-Q4_K_XL`** (2026-12-06, the build above):
+- **Settings:** the same as 0.38.1's runs, with the same MTP file.
+- **The native context:** still refused, with the same figures (9.6 GiB each, 36.7 GiB available, at most 3
+  sessions). So the runs used `--context 65536` again.
+- **The runs:** one server start per user count.
+
+| Users | Later turns: decode median | Later turns: first token median (p90) | Their prompts reused | Side requests: first token median | Total tok/s |
+|---|---|---|---|---|---|
+| 1 | 42.6 | 2.48 s (2.73) | 80% | 0.01 s | 45.4 |
+| 2 | 22.3 | 2.35 s (2.83) | 81% | 0.07 s | 54.6 |
+| 4 | 16.1 | 2.62 s (3.18) | 80% | 0.10 s | 64.5 |
+| 8 | 10.1 | 12.23 s (19.35) | 79% | 7.18 s | 71.7 |
+
+- **The same as 0.38.1, within 3%:**
+  - At 1 and 2 users the work was the same as 0.38.1's: every reply had the same length and every prompt the same
+    size. The drafting differed by a few tokens a request.
+  - At 4 and 8 users the totals are 3% higher (64.5 and 71.7 against 62.4 and 69.7).
+  - The 8-user first token comes 1 s sooner (12.2 s against 13.2 s).
+- **Against tinyllm at 8 users:**
+  - Gufo's total is 2.6 times tinyllm's (71.7 against 27.4).
+  - A turn's first token comes 11 times sooner (12.2 s against 129.9 s).
+  - tinyllm's requests decode 4.7 times faster once they start (47.3 against 10.1).
+- **The 1- and 2-user rows are a second run, minutes after the first.**
+  - In the first run, those counts' later turns slowed from about 40 s in: turns 4 and 5 took 1.7 times as long a
+    round, with draft rounds within 2% of 0.38.1's.
+  - That run's medians and totals: 1 user, 39.7 and 37.4 tok/s; 2 users, 19.7 and 42.7.
+  - Nothing else had the GPU open when the runs started, and the user's llama-swap logged nothing then. The cause
+    is unknown.
+  - The 4- and 8-user counts ran after that window and show no such slowdown.
 
 ### 13.5 Milliseconds against rows, and invariance (Qwen4)
 
@@ -751,7 +779,8 @@ As for Qwen4, the step times are upper bounds and the totals lower bounds.
   nothing here measured.
 - The crossover at 4 sessions is thin (58.4 and 55.5 against 50.1), and the small counts' rows are one codebase's
   Python (13.5): rows of mixed users may cost more there.
-- Against Gufo's measured baseline (13.4): with drafting, Gufo totals 62.4 tok/s at 4 users and 69.7 at 8.
+- Against Gufo's measured baseline (13.4): with drafting, Gufo totals 62.4 tok/s at 4 users and 69.7 at 8 (0.38.1),
+  or 64.5 and 71.7 (built at 616aafff).
 
 **Invariance,** the same checks as 13.5:
 - **At a fixed count, the neighbours and the slot do not matter.** At 2, 8, 16 and 64 rows, row 0 came back
