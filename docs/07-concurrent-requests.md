@@ -817,8 +817,9 @@ of its neighbours.
 
 ## 14. Step C1: sessions on Qwen4, taking turns
 
-Status: in progress on branch `c1-sessions`. The sessions and their engine are built and measured (14.1–14.4). The
-memory for more than two sessions at the native context (14.5) is next.
+Status: built and measured on branch `c1-sessions` (14.1–14.5): sessions taking turns, their engine, and caches
+backed with memory as positions grow, so that a session per stream fits at the native context. The criteria are in
+14.6; section 7's replay of `--sessions 1` and the GPU tests are to run before C1 is merged.
 
 ### 14.1 The mechanism: each session's own copy of the programs
 
@@ -844,8 +845,8 @@ programs are copied per session instead.
   - no new program key: the copies are made in memory from the set Qwen4 already loads, so `--sessions N` starts
     from the saved programs as `--sessions 1` does.
 - **Batched calls (C3) still need the index and the regions**, because one call then serves several sessions. The
-  copies do not stand in its way. Step 3 below can make each session's tensors slices of one region per kind,
-  which is the layout C3's index addresses.
+  copies do not stand in its way. Step 3 (14.5) gives each session regions of its own; C3's index addresses one
+  region per kind, each session a slice of it, which the same mechanism can reserve.
 
 **What a session owns.** `tools/sessions_inventory.py` lists every buffer Qwen4's 38 programs hold, by its place
 among the session's objects. Of 2,564 buffers, 95 are a session's own:
@@ -1021,3 +1022,127 @@ and the next turn 0.1 s later, greedy, at most 512 tokens a reply. One server st
 | A short request during a 20,000-token prompt: at most one call plus its own prompt | met: 1.10–1.13 s against 1.51–1.61 s (14.3) |
 | The oldest session reaches 1,048,576 | each of the two sessions has its full native context; a third does not fit (14.5) |
 | Later turns' first token at or below Gufo's | not met: 1.52 s against 1.14 s at 1 user; 6.21 s against 0.98 s at 2 users |
+
+### 14.5 Memory backed on demand: more sessions at the native context
+
+At the native context a session's tensors take 26.2 GiB, so two sessions fit (14.4). The attention caches and the
+indexer's keys are 26.1 GiB of that, and an agent's conversation reaches a few thousand to a few tens of thousands of
+positions. Step 3 backs those caches with memory as a session's positions grow (13.2's mechanism).
+
+**Regions** (`tinyllm.sessions.regions`):
+- Each session's `cache_kv` and `cache_kg` (22 tensors: the 10 attention blocks' and the MTP block's) is a region:
+  address space reserved for all 1,048,576 positions, wrapped in one tinygrad buffer.
+- A cache's positions are not its outermost axis. `cache_kv` is (keys and values, rows, KV heads, positions, head
+  dim), so each index of the axes before the positions is one contiguous range: 4 ranges of 512 MiB a cache, one
+  of 256 MiB for the indexer's keys. Backing positions 0 to n backs the start of every range, with KFD's allocation
+  at a fixed address, in 2 MiB pieces.
+- New positions are zeroed as they are backed, so a session's caches hold what a new session's zeros hold. One
+  program per session zeroes its 22 regions at a bound position (a TinyJit, captured when the sessions are made).
+  Zeroing the regions one by one cost a tinygrad schedule each: 200–250 ms a step in the server. The program takes
+  about 12 ms, 5.5 ms of it on the host, and 6–14 ms a step in the server.
+- The indexer's block keys (`cache_blk`) have their positions on the last axis, in ranges of 1 MiB, and are held
+  whole. With the DeltaNet state, a session holds 1.44 GiB besides its regions.
+- The first session's caches become regions too: making the sessions frees the runner's own 24.2 GiB.
+- `tools/regions_probe.py`, at Qwen4's shapes: a zeroing writes its positions only; positions written, given back
+  and backed again read zero; backing 16,384 positions of a `cache_kv` region takes 1.1 ms with its zeroing and
+  262,144 take 14.7 ms; releasing a million positions takes 5 ms. A region reads as fast as an ordinary buffer: a
+  sum over 262,144 positions took 34.6–39.4 ms against 32.1–36.0 ms.
+
+**No kernel reaches an unbacked position.** The kernels that take these caches, from the sources:
+
+| Kernel | Does | Reaches |
+|---|---|---|
+| tinygrad's cache stores (2 to 4 a program) | write keys, values and indexer keys | the call's rows, a padded call's padding rows too |
+| `qsa_block_keys` | reads the indexer's keys | the end of the last block of 4 positions the call fills |
+| `qsa_attention`, `qsa_attention_group` | read keys and values | positions up to the row's own, or 0 |
+
+- Before every call a session is backed to its position (or its held tokens, if further), plus the call, plus two
+  calls more (`SessionRunner.reach`). A call past what is backed is refused (`SessionRunner._guard`).
+- **The check at start.** A captured program is encoded already: its calls are command buffers. Each kernel's
+  arguments are a slice of its batch's `kernargs` buffer, and the kernel's dispatch points at that slice. Its
+  buffers' addresses are 8-byte words in argument order. Kernels with the same arguments share a slice: Qwen4's
+  prefill program has 2,960 kernels and 1,719 slices. `tinyllm.sessions.kernels` reads this for every program.
+  - In Qwen4's 38 programs only `qsa_attention`, `qsa_attention_group` and `qsa_block_keys` read the 22 caches.
+  - The stores write them.
+  - No copy takes them.
+
+  `places` refuses a start where any other kernel reads them or a copy takes them. A program the reading does not
+  fit (a slice per dispatch, buffers before the other arguments) also refuses the start. The check takes 0.7 s.
+
+**The pool** (`tinyllm.sessions.Pool`; the engine decides who gives positions up):
+- **The budget** is the memory available once the sessions are made, less 8 GiB left free (as the start guard
+  leaves it) and the checkpoint slots the sessions have yet to make. With 4 sessions it is 56.6 GiB, 2.4 million
+  positions at 24.75 KiB each; with 8, 48.6 GiB, 2.06 million.
+- Positions are backed in steps of 16,384 (396 MiB). Every backing also checks that the machine's free memory, which
+  other programs share, stays above the 8 GiB.
+- **A request starts** when its session can back its prompt, its `max_tokens` up to 8,192, and two calls. Before
+  each step, its session is backed as far as that step can reach.
+- **When the pool is short:**
+  - Idle sessions give their positions up, the one idle longest first, and forget their conversations.
+  - A waiting request, or a running one that is not the oldest, waits for that. It does not take from a running
+    request.
+  - **The oldest running request takes the positions of younger running requests, the youngest first. They end
+    with an error** (finish reason `error`, "its session's memory went to an older request"). If the oldest is still
+    short (the machine's own memory), it ends with an error too.
+  - A waiting request that cannot fit with nothing running ends with an error.
+
+  These rules are tested with fake regions (`tests/test_sessions.py`); none of the runs below ran short.
+
+**Measured, Qwen4 `UD-Q4_K_XL`:**
+- **`tools/sessions_probe.py` on regions:** the same results as 14.2. Every turn taking turns gave the tokens it gave
+  alone, with the same reuse (5,018 of 5,029 and 2,911 of 2,923; resumes at 4,864 and 2,560), and A matched on
+  both sessions and on today's runner. Making the first session freed 24.2 GiB (45.9 to 70.1 GiB available).
+- **Prefill in one process**, three code prompts of about 19,000 tokens from scratch, medians of six:
+
+  | | tok/s |
+  |---|---|
+  | today's engine, the runner's own buffers | 2,374 |
+  | today's engine on session 0 (regions) | 2,365 (−0.4%) |
+  | the sessions' engine with the pool, a call a step (4 sessions) | 2,352 (−0.9%) |
+
+- **The agent bench** (13.4's, one server start per run):
+
+  | Users | Sessions | Later turns: first token median (p90) | Their prompts reused | Side requests: first token median | Later turns: decode median | Total tok/s |
+  |---|---|---|---|---|---|---|
+  | 2 | 2 (14.4) | 6.21 s (18.05) | 48% | 0.31 s | 22.7 | 33.3 |
+  | 2 | 4 | 1.74 s (1.97) | 81% | 0.27 s | 26.8 | 54.7 |
+  | 2 | 8 | 1.66 s (1.83) | 81% | 0.27 s | 26.9 | 55.6 |
+  | 4 | 4 | 9.57 s (19.80) | 28% | 0.93 s | 13.7 | 45.1 |
+  | 4 | 8 | 1.84 s (3.72) | 80% | 0.34 s | 16.2 | 62.2 |
+  | 8 | 8 | 15.43 s (27.82) | 25% | 8.13 s | 5.8 | 44.2 |
+
+  C0 (`--sessions 1`, 13.4): 18.67, 36.74 and 73.54 s at 2, 4 and 8 users, nothing reused, 33.3–40.8 tok/s in total.
+  Gufo at 616aafff (13.4): 0.98, 1.29 and 5.48 s, 81–83% reused, 83.0, 98.7 and 122.1 tok/s in total.
+
+  - **A session per stream.** A user makes two streams, the conversation and its side requests. With a session for
+    each, every later turn finds its conversation: 80–81% reused, as Gufo. With fewer (4 users on 4 sessions, 8 on 8),
+    side requests take conversations' sessions and the turns run their prompts again.
+  - **A later turn's first token** is 1.66 s at 2 users and 1.84 s at 4, against Gufo's 0.98 and 1.29. Its own new
+    tokens prefill at a median 2,130 tok/s here (the engine's own count, over 1,600–3,300 new tokens). Gufo prefills
+    this model at about 3,300 tok/s (docs/05, `gufo bench` at depth 0). And while a turn prefills, the other streams'
+    decode cycles take turns with its calls.
+  - **The total is one stream's rate, shared:** 55–62 tok/s, about as much as one request alone. Gufo runs its
+    requests' rows together, and its total grows with the users. That is C3's batching.
+  - The 4-session runs ran before the zeroing program (200–250 ms a backing step, 5 and 7 steps a run).
+
+**The oldest session at 1,048,576.** `tools/yarn_needle.py` through `tinyllm serve --sessions 4`, as in docs/05
+(section 14: `--native 1048576 --first 0.5 --total 1000000`). Two turns of one greedy conversation of llama.cpp's
+sources, with passphrases planted in comments:
+- **Turn 1:** 485,563 tokens. Before it started, its session backed 491,520 positions (11.9 GiB) in 324 ms. Prefill
+  ran at 1,512 tok/s, and both passphrases came back right.
+- **Turn 2:** 1,036,178 tokens, 485,376 of them reused. Its session backed all 1,048,576 positions in 380 ms (the
+  prompt, 96 tokens and two calls, in whole steps; 25.9 GiB held by the four sessions). Prefill ran at 811 tok/s
+  over the 550,802 new tokens, about main's rate at that depth (825 tok/s from 524,288 to 1,046,528 positions,
+  docs/05's depth bench). All three passphrases came back right, in order.
+- The lowest available memory was 36.8 GiB.
+
+### 14.6 The C1 criteria after step 3
+
+| Criterion (section 9) | Status |
+|---|---|
+| `--sessions 1`: section 7's proof | its programs load from Qwen4's saved set (38 programs, same key); the replay of main's request lines is still to run |
+| A side request leaves the conversation's state intact | met: the probe on regions (14.5), and every bench above |
+| One request alone within 3% of `--sessions 1` | met: in one process 0.4% (14.3); on regions 0.4% (today's engine) and 0.9% (the sessions' engine) below the runner's own buffers (14.5) |
+| A short request during a 20,000-token prompt: at most one call plus its own prompt | met: 1.10–1.13 s against 1.51–1.61 s (14.3) |
+| The oldest session reaches 1,048,576 | met: 1,036,178 tokens with 4 sessions, all 1,048,576 positions backed, every passphrase right (14.5) |
+| Later turns' first token at or below Gufo's | not met: with a session per stream 1.66 s against 0.98 s at 2 users and 1.84 s against 1.29 s at 4 (14.5); the rest is mostly Gufo's faster prefill |
