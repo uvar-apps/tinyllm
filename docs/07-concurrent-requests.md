@@ -1191,8 +1191,13 @@ drafts.
 
   The control: a full replay from main (lowest 15.9 GiB), then a plain start of the branch, which loaded; another
   such replay, then a plain start of main, which did not.
-- So it is main's behaviour, not the branch's, and it follows the memory a run just gave back. Where the error
-  comes from is not traced: an error number from the driver while the set's buffers are made.
+- So it is main's behaviour, not the branch's. Traced since (a session of its own, on main): while the loader
+  zero-fills buffers, tinygrad maps a 64 MiB host buffer for the GPU (`Allocator.map`), and KFD's
+  `AMDKFD_IOC_ALLOC_MEMORY_OF_GPU` for that user-pointer memory returns EAGAIN. The driver does that when the memory
+  range changed while it was being mapped, and frees what it allocated. ROCm's library retries such ioctls;
+  tinygrad does not. One retry 14 ms later succeeded, and all 38 programs loaded.
+- The trigger is not the heavy run alone: in 10 more traced starts from main, none of the 5 straight after a heavy
+  replay hit it; the one that did came straight after a CPU test run. What changed the memory range is not traced.
 - The loader turns such an error into a rebuild and saves the rebuilt set over the one it could not load
   (`tinyllm.tg.programs`). For a server started by llama-swap straight after another model's heavy run, that is
   a 15-minute start, past its 600 s health timeout.
