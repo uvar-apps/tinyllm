@@ -819,7 +819,7 @@ of its neighbours.
 
 Status: built and measured on branch `c1-sessions` (14.1–14.5): sessions taking turns, their engine, and caches
 backed with memory as positions grow, so that a session per stream fits at the native context. The criteria are in
-14.7; section 7's replay of `--sessions 1` is in 14.6, and the GPU tests are to run before C1 is merged.
+14.7; section 7's replay of `--sessions 1` and the GPU tests are in 14.6.
 
 ### 14.1 The mechanism: each session's own copy of the programs
 
@@ -1189,11 +1189,19 @@ drafts.
 - The loader turns such an error into a rebuild, and saves the rebuilt set over the one it could not load. Main
   does the same (`tinyllm.tg.programs`).
 
+**The GPU tests on this branch** (`pytest -m gpu`, the README's two runs, tinyllm's cache directory moved aside):
+- Without Qwen4's file: 64 of 66 pass, among them every golden (Flash-Next `UD-IQ4_XS` and `UD-Q4_K_XL`, the
+  development models, the 27B's), the Flash-Next checkpoint and padded-call tests and the program-cache tests.
+- The two that fail, `test_kernel_on_the_gpu[linear-rows]` and `[q8-repack]`, fail on main too, before reaching the
+  GPU: the test passes `--quick` to `tools/linear_rows_check.py` and `tools/q8_repack_check.py`, which do not take
+  it. Run without it, both tools report 0 failures.
+- Qwen4's file: 8 of 8, its kernels, both goldens and `test_qwen4_runs_its_own_paths`.
+
 ### 14.7 The C1 criteria after step 3
 
 | Criterion (section 9) | Status |
 |---|---|
-| `--sessions 1`: section 7's proof | met but the goldens: main's request lines replayed exactly on Qwen4 and Flash-Next, main's sets loaded (14.6); the GPU tests with the goldens are to run |
+| `--sessions 1`: section 7's proof | met: main's request lines replayed exactly on Qwen4 and Flash-Next, main's sets loaded, every golden passes (14.6) |
 | A side request leaves the conversation's state intact | met: the probe on regions (14.5), and every bench above |
 | One request alone within 3% of `--sessions 1` | met: in one process 0.4% (14.3); on regions 0.4% (today's engine) and 0.9% (the sessions' engine) below the runner's own buffers; through the server with 4 sessions, prompts 1.0% and decode 0.5% below one session's, every reply the same (14.5) |
 | A short request during a 20,000-token prompt: at most one call plus its own prompt | met: 1.10–1.13 s against 1.51–1.61 s (14.3); 1.08 s against 1.51 s with 4 sessions on regions (14.5) |
