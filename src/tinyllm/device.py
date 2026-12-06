@@ -150,6 +150,9 @@ def configure(preference: str | None = None) -> str:
             f"tinygrad was imported before tinyllm chose a device (DEV={os.environ.get('DEV', '')!r}, wanted "
             f"{wanted!r}). Import tinyllm.tg first, or set DEV yourself."
         )
+    from tinyllm import kfd_retry
+
+    kfd_retry.install()  # KFD calls the driver asks to make again are made again (it imports nothing of tinygrad)
     os.environ["DEV"] = wanted
     _configured = wanted
     return wanted

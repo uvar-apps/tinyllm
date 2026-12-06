@@ -169,7 +169,9 @@ print(reply.choices[0].message.content)
   Flash-Next (40 s of it loading the model) and 24 to 29 s on the 27B, with outputs the same bit for bit
   (`tools/program_cache_check.py`). They live under `~/.cache/tinyllm/programs` (`--program-cache DIR` or
   `TINYLLM_PROGRAM_CACHE`; `0` compiles at every start), about 55 MB for Flash-Next, the four most recently used
-  sessions kept. See docs/04-qwen3.8-flash-next.md, section 16.
+  sessions kept. See docs/04-qwen3.8-flash-next.md, section 16. A KFD call the kernel driver answers with EAGAIN or
+  EINTR is made again for up to 2 s (`tinyllm.kfd_retry`, logged as `tinyllm.kfd`): on kernel 7.2, mapping host
+  memory sometimes returns EAGAIN, and a load that failed on it used to rebuild the programs for 15 minutes.
 - Qwen4-35B-A3B keeps its programs apart, so they never evict other models': in a directory beside that one, its
   name with `-qwen4` (`~/.cache/tinyllm/programs-qwen4` by default; `--program-cache DIR` names it directly), about
   44 MB a file. Its first start compiles them in
