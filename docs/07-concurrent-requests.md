@@ -1012,7 +1012,7 @@ and the next turn 0.1 s later, greedy, at most 512 tokens a reply. One server st
 - At the native context a session's tensors take 26.2 GiB. After two there are 19 GiB left, so a third does not
   fit. More sessions need the memory backed on demand (14.5).
 
-**The C1 criteria so far:**
+**The C1 criteria so far** (before step 3; 14.7 has them after it):
 
 | Criterion (section 9) | Status |
 |---|---|
@@ -1140,7 +1140,8 @@ positions. Step 3 backs those caches with memory as a session's positions grow (
     stream's session ends that conversation's reuse, whichever session the engine picks. More sessions are the
     remedy here, and with regions an idle one costs its 1.44 GiB and the positions it holds.
   - **16 sessions for 8 users** (budget 31.5 GiB, 1.34 million positions; made in 48.9 s, 40 s of it relinking the
-    programs): 80% reused, and the later turns' first token median is 2.29 s, against Gufo's 5.48 s at 8 users.
+    programs): 80% reused, and the later turns' first token median is 2.29 s, against Gufo's 5.48 s at 8 users
+    on its 8 sessions (one run each). The first turns' median is 6.43 s: eight 5,751-token prompts at once.
   - **A later turn's first token** is 1.66 s at 2 users and 1.84 s at 4, against Gufo's 0.98 and 1.29. Its own new
     tokens prefill at a median 2,130 tok/s here (the engine's own count, over 1,600–3,300 new tokens). Gufo prefills
     this model at about 3,300 tok/s (docs/05, `gufo bench` at depth 0). And while a turn prefills, the other streams'
@@ -1179,15 +1180,22 @@ arguments, from main (bba8ff8) and from this branch, one server start each, with
 The counts compared are each request's finish, prompt, reused, output and copied tokens, cycles and accepted
 drafts.
 
-- **Flash-Next, two starts that did not load.** The branch's first two starts logged "programs not loaded:
-  BlockingIOError: [Errno 11] Resource temporarily unavailable" and compiled the programs (15 minutes); their
-  request lines were identical too. The eleven starts after them all loaded main's set (alternating main and the
-  branch, then the branch alone, the table's run last): main loaded it in 4 starts of 4, the branch in 8 of 10.
-- At `--sessions 1` the branch runs main's code for Flash-Next (the dispatch's two checks of `--sessions`), so
-  this is taken for a transient of the machine, not traced: an error number from the driver while the set's buffers
-  were made. Both failed starts came straight after a run that had taken the free memory down to 10–16 GiB.
-- The loader turns such an error into a rebuild, and saves the rebuilt set over the one it could not load. Main
-  does the same (`tinyllm.tg.programs`).
+- **Flash-Next starts that did not load, on main too.** Some starts log "programs not loaded: BlockingIOError:
+  [Errno 11] Resource temporarily unavailable" and compile the programs instead (15 minutes). The branch's first two
+  replays did; their request lines were identical too. 18 starts in all, each with a copy of main's set:
+
+  | Started | Main's code | The branch |
+  |---|---|---|
+  | within 75 s of a run that took the free memory down to 10–16 GiB | 0 of 1 loaded | 2 of 4 loaded |
+  | otherwise | 6 of 6 loaded | 7 of 7 loaded |
+
+  The control: a full replay from main (lowest 15.9 GiB), then a plain start of the branch, which loaded; another
+  such replay, then a plain start of main, which did not.
+- So it is main's behaviour, not the branch's, and it follows the memory a run just gave back. Where the error
+  comes from is not traced: an error number from the driver while the set's buffers are made.
+- The loader turns such an error into a rebuild and saves the rebuilt set over the one it could not load
+  (`tinyllm.tg.programs`). For a server started by llama-swap straight after another model's heavy run, that is
+  a 15-minute start, past its 600 s health timeout.
 
 **The GPU tests on this branch** (`pytest -m gpu`, the README's two runs, tinyllm's cache directory moved aside):
 - Without Qwen4's file: 64 of 66 pass, among them every golden (Flash-Next `UD-IQ4_XS` and `UD-Q4_K_XL`, the
@@ -1206,4 +1214,4 @@ drafts.
 | One request alone within 3% of `--sessions 1` | met: in one process 0.4% (14.3); on regions 0.4% (today's engine) and 0.9% (the sessions' engine) below the runner's own buffers; through the server with 4 sessions, prompts 1.0% and decode 0.5% below one session's, every reply the same (14.5) |
 | A short request during a 20,000-token prompt: at most one call plus its own prompt | met: 1.10–1.13 s against 1.51–1.61 s (14.3); 1.08 s against 1.51 s with 4 sessions on regions (14.5) |
 | The oldest session reaches 1,048,576 | met: 1,036,178 tokens with 4 sessions, all 1,048,576 positions backed, every passphrase right (14.5) |
-| Later turns' first token at or below Gufo's | not met at 2 and 4 users: with a session per stream 1.66 s against 0.98 s and 1.84 s against 1.29 s, mostly Gufo's faster prefill; met at 8: 2.29 s on 16 sessions against 5.48 s (14.5). Gufo's total is twice tinyllm's at 8 users (122.1 against 58.9 tok/s): C3's batching |
+| Later turns' first token at or below Gufo's | not met at 2 and 4 users: with a session per stream 1.66 s against 0.98 s and 1.84 s against 1.29 s, mostly Gufo's faster prefill; met at 8, one run each: 2.29 s on 16 sessions against Gufo's 5.48 s on 8 (14.5). Gufo's total is twice tinyllm's at 8 users (122.1 against 58.9 tok/s): C3's batching |

@@ -173,7 +173,7 @@ print(reply.choices[0].message.content)
   request's, shared. Give a session per stream: an agent's user makes two, its conversation and its side
   requests. With 8 sessions and 4 such users, a later turn's first token came after 1.84 s and reused 80% of its
   prompt, against 36.7 s and nothing reused with one session; with 16 sessions and 8 users, after 2.29 s
-  (docs/07-concurrent-requests.md, section 14). The time to start grows with the sessions: 15 s for 4, 49 s for 16.
+  (docs/07-concurrent-requests.md, section 14). Making the sessions adds to the start: 15 s for 4, 49 s for 16.
 - `tinyllm bench`, `tinyllm inspect`, `tinyllm oracle check`, and `tools/profile_step.py`, `context_bench.py`,
   `spec_check.py` and `verify_rows_check.py` run the other models' code: on a Qwen4 file they do not run Qwen4's.
   Measure it through its server, and check its records as in Commands below.
