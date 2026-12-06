@@ -1298,12 +1298,16 @@ slices of four calls.
 
 | Model, drafting | Result | A second session | A switch | Pool (2 sessions) |
 |---|---|---|---|---|
-| `UD-Q4_K_XL`, MTP | PASS: every turn the same tokens and reuse as alone (4,865 of 5,029; 2,818 of 2,923; resumes at 4,865 and 2,560) | 0.52 GiB, slots 1.7 s | 25 µs | 14.4 GiB |
-| `UD-IQ4_XS`, MTP, 524,288 with `dynamic` YaRN | PASS | 0.92 GiB | 26 µs | 20.4 GiB |
-| `UD-IQ4_XS`, DFlash2 drafter | PASS (reuse 5,017 of 5,029 with the drafter) | 5.52 GiB, slots 0.6 s | 25 µs | 27.0 GiB |
+| `UD-Q4_K_XL`, MTP | PASS: every turn the same tokens and reuse as alone (4,865 of 5,029; 2,818 of 2,923; resumes at 4,865 and 2,560) | 0.52 GiB, slots 1.7 s | 26 µs | 14.3 GiB |
+| `UD-IQ4_XS`, MTP, 524,288 with `dynamic` YaRN | PASS | 0.92 GiB | 25 µs | 25.4 GiB |
+| `UD-IQ4_XS`, DFlash2 drafter | PASS (reuse 5,017 of 5,029 with the drafter) | 5.52 GiB, slots 0.6 s | 24 µs | 27.0 GiB |
 
 In each run nothing outside the sessions' own state changed while they took turns, or only the n-gram reader's
 counters.
+- The figures are from runs on the committed code, after step 4's zeroing (15.1). Each probe passed before steps 3
+  and 4 too, with the same results.
+- The YaRN probe's first run had 5.0 GiB less pool (20.4 GiB). That run built its programs in the process (warm-up
+  1,105 s against 18.8 s loaded).
 
 ### 15.3 YaRN: a factor per session
 
@@ -1324,11 +1328,14 @@ greedy; on `UD-Q4_K_XL` the warm-up holds whole caches twice the native ones, 7.
 15.7 GiB are left):
 - Turn 1: 137,295 tokens at factor 1, both passphrases right.
 - Turn 2: 335,508 tokens, 137,216 of them reused. Its session took factor 2: "the keys of 13 attention layers at
-  344,064 positions rotated again in 696 ms". All three passphrases right; prefill 882 tok/s.
+  344,064 positions rotated again in 770 ms" (696 ms in the first run). All three passphrases right; prefill 882
+  tok/s.
 - A side request on another session (2,490 tokens, 96 out) at factor 1: the same reply, by hash, as the same request
   alone on a fresh server.
 - Turn 3 on the first session: no factor change in the log, 335,360 tokens reused, the passphrases right in reverse
-  order; first token in 0.69 s.
+  order; first token in 0.71 s.
+- All of it ran on the committed code, after step 4. A run before steps 3 and 4 gave the same answers, reuse and
+  side-request hash.
 
 ### 15.4 The DFlash2 drafter
 
