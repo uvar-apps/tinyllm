@@ -80,13 +80,73 @@ def test_host_names_follow_the_session_objects_mode() -> None:
     assert {"pos", "trace", "_history", "_slots"} <= set(plain)
 
 
-def test_a_drafter_and_dynamic_yarn_are_refused() -> None:
+def test_a_drafter_and_the_session_objects_one_factor_are_refused() -> None:
     import tinyllm.tg  # noqa: F401
     from tinyllm.sessions import flash
 
     assert flash.unsupported(_session()) == []
     assert any("DFlash2" in p for p in flash.unsupported(_session(dflash=object())))
     assert any("YaRN" in p for p in flash.unsupported(_session(rotation=object())))
+
+
+def test_dynamic_yarn_makes_the_rotation_a_sessions_own() -> None:
+    import tinyllm.tg  # noqa: F401
+    from tinyllm.sessions import flash
+
+    assert flash.host_names(_session(rotation=object()))[-1] == "_rotation"
+    assert "_rotation" not in flash.host_names(_session())
+
+
+def _yarn_block(positions: int, rope: int, native: int) -> Any:
+    from tinygrad import Tensor
+
+    from tinyllm.tg import yarn as tl_yarn
+
+    table = tl_yarn.table(rope, positions, 10000.0, None, 1.0, native).contiguous().realize()
+    import numpy as np
+
+    values = np.random.default_rng(7).standard_normal((2, 1, 2, positions, rope + 4)).astype(np.float32)
+    keys = Tensor(values).contiguous().realize()  # the rotary part first
+    return SimpleNamespace(freqs_cis=table, cache_kv=keys)
+
+
+def test_a_factor_change_rotates_the_backed_positions_only_and_tables_follow_bit_for_bit() -> None:
+    import numpy as np
+
+    import tinyllm.tg  # noqa: F401
+    from tinyllm.sessions.flash_yarn import SessionRotation
+    from tinyllm.tg import yarn as tl_yarn
+
+    positions, rope, native, backed = 64, 8, 16, 32
+    block = _yarn_block(positions, rope, native)
+    native_table = block.freqs_cis.numpy().copy()
+    before = block.cache_kv.numpy().copy()
+    scaling = tl_yarn.Scaling(native, "dynamic")
+    model = tl_yarn.Rotation(scaling, positions, rope, 10000.0, lambda: [block])
+    first = SessionRotation.first(model, lambda: [block])
+    first.tables.contexts = SimpleNamespace(active=0, pool=SimpleNamespace(backed=lambda index: backed))
+    first.ensure(40)  # 40 positions: factor 3 (of at most 4)
+    assert first.factor == 3.0 and first.tables.factor == 3.0
+    after = block.cache_kv.numpy()
+    third = tl_yarn.table(rope, positions, 10000.0, None, 3.0, native).numpy()
+    np.testing.assert_array_equal(block.freqs_cis.numpy(), third)
+    # past the backed positions nothing is touched; before them only the rotary part of the keys, rotated again
+    np.testing.assert_array_equal(after[:, :, :, backed:], before[:, :, :, backed:])
+    np.testing.assert_array_equal(after[1], before[1])
+    np.testing.assert_array_equal(after[0, :, :, :backed, rope:], before[0, :, :, :backed, rope:])
+    from tinygrad import Tensor
+
+    old, new = Tensor(native_table[:backed]), Tensor(third[:backed])
+    expected = tl_yarn.rerotated(Tensor(before[0, :, :, :backed, :rope]), old, new).numpy()
+    np.testing.assert_allclose(after[0, :, :, :backed, :rope], expected, rtol=1e-6, atol=1e-6)
+    # another session starts at factor 1: the tables follow it, the model's own bit for bit, and back
+    second = first.fresh()
+    assert second.factor == 1.0 and second.tables is first.tables
+    first.tables.follow(second.factor)
+    np.testing.assert_array_equal(block.freqs_cis.numpy(), native_table)
+    first.tables.follow(first.factor)
+    np.testing.assert_array_equal(block.freqs_cis.numpy(), third)
+    assert first.tables.writes == 2
 
 
 def _args(**changes: Any) -> argparse.Namespace:
@@ -119,6 +179,5 @@ def test_sessions_are_refused_for_models_other_than_flash_next_and_qwen4(monkeyp
     assert "Qwen4-35B-A3B and Qwen3.8-Flash-Next only" in message
 
 
-def test_flash_next_sessions_refuse_a_drafter_and_dynamic_yarn_before_loading(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_flash_next_sessions_refuse_a_drafter_before_loading(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "--draft-model" in _dispatch(monkeypatch, "qwen4exp", False, draft_model="drafter.gguf")
-    assert "--yarn dynamic" in _dispatch(monkeypatch, "qwen4exp", False, yarn="dynamic")

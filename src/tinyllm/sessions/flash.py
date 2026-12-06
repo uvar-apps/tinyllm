@@ -35,7 +35,8 @@ other kernel reads these caches, or a copy takes them (`READERS`). A session is 
 call, plus two calls more (`SessionRunner.reach`) before every call, and a call that would reach further is refused
 (`SessionRunner._guard`).
 
-Not yet a session's own, so refused: the DFlash2 drafter's cache (`--draft-model`) and the factor of `dynamic` YaRN.
+With `dynamic` YaRN each session has a factor of its own, the rotary tables following the session held
+(`tinyllm.sessions.flash_yarn`). Not yet a session's own, so refused: the DFlash2 drafter's cache (`--draft-model`).
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ import numpy as np
 from tinyllm import sessions
 from tinyllm.runner.checkpoints import Checkpoints, Ownership
 from tinyllm.runner.upstream import UpstreamRunner
+from tinyllm.sessions.flash_yarn import SessionRotation
 
 # the attributes of a session's own tensors, wherever they are in the model
 OWN = ("cache_kv", "cache_kg", "cache_blk", "recurrent_state", "conv_state", "_vh")
@@ -149,7 +151,9 @@ def host_names(session: Any) -> tuple[str, ...]:
         "_text": speculative and bool(getattr(session, "copy", 0)),
         "_mtp_tokens": speculative and getattr(session, "dflash", None) is None,
     }
-    return tuple(n for n in HOST if has.get(n, n not in SPECULATIVE or speculative))
+    names = tuple(n for n in HOST if has.get(n, n not in SPECULATIVE or speculative))
+    # `dynamic` YaRN: each session its own factor (`tinyllm.sessions.flash_yarn.SessionRotation`)
+    return (*names, "_rotation") if getattr(session, "_rotation", None) is not None else names
 
 
 def unsupported(session: Any) -> list[str]:
@@ -157,8 +161,9 @@ def unsupported(session: Any) -> list[str]:
     found = []
     if getattr(session, "dflash", None) is not None:
         found.append("a DFlash2 drafter (--draft-model): its cache is not a session's own yet")
-    if getattr(session, "_rotation", None) is not None:
-        found.append("dynamic YaRN keeps a factor of the held positions (tinyllm.tg.yarn.Rotation)")
+    rotation = getattr(session, "_rotation", None)
+    if rotation is not None and not isinstance(rotation, SessionRotation):
+        found.append("dynamic YaRN with the session object's one factor (tinyllm.tg.yarn.Rotation)")
     return found
 
 
@@ -241,6 +246,8 @@ def fresh(session: Any) -> Any:
             return False
         if isinstance(first, np.ndarray):  # `_text`, `_mtp_tokens`
             return np.zeros_like(first)
+        if name == "_rotation":  # factor 1, the tables shared (`tinyllm.sessions.flash_yarn`)
+            return first.fresh()
         raise ValueError(f"no fresh value for the session's {name}")
 
     return value
@@ -290,6 +297,9 @@ class SessionRunner(UpstreamRunner):
 
     def _hold(self) -> None:
         self.contexts.activate(self.index)
+        rotation = self.session._rotation
+        if isinstance(rotation, SessionRotation):  # the rotary tables at this session's factor (`flash_yarn`)
+            rotation.tables.follow(rotation.factor)
 
     def reach(self, more: int = 0) -> int:
         """The positions the next call may touch, from where the sequence stands: `more` tokens, a call's padding and
@@ -382,6 +392,8 @@ def build(runner: UpstreamRunner, count: int) -> tuple[sessions.Contexts, list[S
     import time
 
     session = runner.session
+    if session._rotation is not None:  # `dynamic` YaRN: a factor per session, the tables shared
+        session._rotation = SessionRotation.first(session._rotation, session._attention_blocks)
     t = time.perf_counter()
     found, problems = places(session)
     checked = time.perf_counter() - t
@@ -408,6 +420,8 @@ def build(runner: UpstreamRunner, count: int) -> tuple[sessions.Contexts, list[S
         region(session, regions.Kfd(device)),
     )
     contexts.seconds["check"] = checked
+    if isinstance(session._rotation, SessionRotation):
+        session._rotation.tables.contexts = contexts
     synchronize()
     import gc
 

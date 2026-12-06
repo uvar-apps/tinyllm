@@ -44,8 +44,6 @@ def main(args: argparse.Namespace, path: Path) -> int:
         raise SystemExit(f"{path.name}: --sessions is for Qwen4-35B-A3B and Qwen3.8-Flash-Next only")
     if args.draft_model:
         raise SystemExit(f"{path.name}: --sessions with --draft-model: the drafter's cache is not a session's yet")
-    if args.yarn == "dynamic":
-        raise SystemExit(f"{path.name}: --sessions with --yarn dynamic: the factor is not a session's yet")
     chunk = args.chunk or ARCH_CHUNK[arch]
     beam = args.beam if args.beam is not None else ARCH_BEAM[arch]
     if beam and "JITBEAM" not in os.environ:  # read by tinygrad when it compiles the programs
