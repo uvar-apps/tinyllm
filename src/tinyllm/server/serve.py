@@ -113,8 +113,10 @@ def main(args: argparse.Namespace) -> int:
 
             return sessions_serve.main(args, path)
         return qwen4.run(args, path)
-    if sessions != 1:
-        raise SystemExit(f"{path.name}: --sessions is for Qwen4-35B-A3B only")
+    if sessions > 1:  # sessions taking turns on Qwen3.8-Flash-Next (tinyllm.sessions.flash); it refuses other models
+        from tinyllm.sessions import flash_serve
+
+        return flash_serve.main(args, path)
     arch = architecture(path)
     chunk = args.chunk or ARCH_CHUNK.get(arch, DEFAULT_CHUNK)
     beam = args.beam if args.beam is not None else ARCH_BEAM.get(arch, 0)
@@ -301,7 +303,8 @@ def add_parser(sub: Any) -> None:
         "--sessions",
         type=int,
         default=1,
-        help="requests running at once, each with state of its own, taking turns (Qwen4-35B-A3B; default: 1)",
+        help="requests running at once, each with state of its own, taking turns (Qwen4-35B-A3B and "
+        "Qwen3.8-Flash-Next; default: 1)",
     )
     sp.add_argument("--no-chat-template", action="store_true", help="serve /v1/completions only")
     sp.add_argument(
