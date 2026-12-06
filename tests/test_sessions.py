@@ -110,14 +110,27 @@ def test_a_short_prompt_runs_before_the_next_call_of_a_long_one(two: tuple[Engin
 
 def test_a_follow_up_turn_finds_its_session_after_a_side_request(two: tuple[Engine, list[tuple[int, int]]]) -> None:
     engine, _ = two
-    turn = list(range(20, 40))
+    template = [1, 2, 3]  # the first tokens of every chat prompt
+    turn = template + list(range(20, 40))
     tokens, done = _collect(_submit(engine, EngineRequest("t1", turn, GREEDY, max_tokens=5)))
     assert done.cached_tokens == 0
-    _, side = _collect(_submit(engine, EngineRequest("side", [7, 7, 7], GREEDY, max_tokens=3)))
+    # the side request shares the template's tokens with the conversation, and goes to the empty session
+    _, side = _collect(_submit(engine, EngineRequest("side", [*template, 7, 7, 7], GREEDY, max_tokens=3)))
     assert side.cached_tokens == 0
     # the next turn holds the reply but its last token (sampled, never fed), then new text
     _, done = _collect(_submit(engine, EngineRequest("t2", turn + tokens + [1, 2, 3], GREEDY, max_tokens=2)))
     assert done.cached_tokens == len(turn) + len(tokens) - 1
+
+
+def test_a_prompt_sharing_most_of_a_session_goes_there(two: tuple[Engine, list[tuple[int, int]]]) -> None:
+    engine, _ = two
+    turn = list(range(20, 60))
+    _collect(_submit(engine, EngineRequest("t1", turn, GREEDY, max_tokens=2)))
+    _collect(_submit(engine, EngineRequest("other", [9] * 10, GREEDY, max_tokens=2)))
+    # the same conversation from an earlier point (a regenerated reply): more than half of what session 0 holds
+    _collect(_submit(engine, EngineRequest("again", [*turn[:30], 5, 5], GREEDY, max_tokens=2)))
+    assert engine.runners[0].tokens[:32] == [*turn[:30], 5, 5]
+    assert engine.runners[1].tokens[:10] == [9] * 10
 
 
 def test_the_queue_holds_max_waiting_beyond_the_sessions() -> None:

@@ -41,6 +41,8 @@ SHARED = re.compile(
     r"|\.output|embd"  # read only
     r"|\.(base|keep\[N\]|conv_window|replay_core|mid_state|mid_conv)$|^session\._g_more$)"  # scratch
 )
+# programs the warm-up leaves uncaptured because they never run: with an n-gram embedding a cycle is two programs
+UNUSED = ("cycle",)
 # programs whose result the session never reads (a program must return a tensor: these return one they write, the
 # first session's in each copy)
 IGNORED = re.compile(r"^(restore \d+|state in|state out|state out of a call)$")
@@ -118,6 +120,10 @@ def places(session: Any) -> tuple[list[sessions.Place], list[str]]:
     own = {u for p in found for u in p.buffers}
     problems: list[str] = []
     jits = {name: p.captured for name, p in session.programs.jits.items() if p.captured is not None}
+    # a program captured later would hold the buffers of the session that ran it, for every session
+    for name, p in session.programs.jits.items():
+        if p.captured is None and not (name in UNUSED and session._ple is not None):
+            problems.append(f"program {name} was not captured while warming up")
     for u, names in sessions.held(jits.items()).items():
         if u in own:
             continue

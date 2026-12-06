@@ -104,15 +104,16 @@ def main(args: argparse.Namespace) -> int:
     path = find_model(args.model)
     from tinyllm import qwen4
 
-    if args.sessions < 1:
-        raise SystemExit(f"--sessions: at least 1, not {args.sessions}")
+    sessions = getattr(args, "sessions", 1)  # callers that build their own arguments run one
+    if sessions < 1:
+        raise SystemExit(f"--sessions: at least 1, not {sessions}")
     if qwen4.handles(path):  # Qwen4-35B-A3B runs on code of its own (tinyllm.qwen4); every other model on this
-        if args.sessions > 1:  # sessions taking turns (tinyllm.sessions)
+        if sessions > 1:  # sessions taking turns (tinyllm.sessions)
             from tinyllm.sessions import serve as sessions_serve
 
             return sessions_serve.main(args, path)
         return qwen4.run(args, path)
-    if args.sessions != 1:
+    if sessions != 1:
         raise SystemExit(f"{path.name}: --sessions is for Qwen4-35B-A3B only")
     arch = architecture(path)
     chunk = args.chunk or ARCH_CHUNK.get(arch, DEFAULT_CHUNK)

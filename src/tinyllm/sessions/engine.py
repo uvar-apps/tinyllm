@@ -6,9 +6,9 @@ draft-and-verify cycle) of each request past its prompt. A prompt that arrives d
 call in flight, ahead of the longer prompt's next call, and decode steps take turns. A prompt is fed one prefill
 call at a time (`call`); requests arriving and cancellations are seen between rounds.
 
-A waiting request starts when a session is free: on the free session whose held tokens share the longest prefix
-with its prompt (a conversation's next turn finds the session of the turn before), else an empty one, else the one
-idle longest. The queue holds at most `max_waiting` requests beyond those running.
+A waiting request starts when a session is free: on the free session that holds its conversation (`_choose`: a
+conversation's next turn finds the session of the turn before), else an empty one, else the one idle longest. The
+queue holds at most `max_waiting` requests beyond those running.
 """
 
 from __future__ import annotations
@@ -122,6 +122,8 @@ class Engine:
             self._finish(a, "cancelled")
 
     def _round(self) -> None:
+        for a in [a for a in self._running if a.request.id in self._cancelled]:
+            self._finish(a, "cancelled")
         prompts = [a for a in self._running if a.fed < len(a.request.prompt)]
         if prompts:
             self._step(min(prompts, key=lambda a: (len(a.request.prompt) - a.fed, a.start)))
@@ -153,13 +155,19 @@ class Engine:
         )
 
     def _choose(self, prompt: list[int], free: list[int]) -> int:
-        """The free session for `prompt`: the longest prefix held in common, then an empty one, then idle longest."""
-
-        def rank(i: int) -> tuple[int, int, float]:
+        """The free session for `prompt`: the one holding its conversation (the prompt extends what it holds, or
+        shares at least half of it; the longest such prefix), else an empty one, else the one idle longest. A prefix
+        shorter than that (a chat template's first tokens) does not take a session holding another conversation."""
+        best, longest = None, 0
+        for i in free:
             held = self.runners[i].tokens
-            return (-common_prefix(held, prompt), 0 if not held else 1, self._used[i])
-
-        return min(free, key=rank)
+            n = common_prefix(held, prompt)
+            if held and 2 * n >= len(held) and n > longest:
+                best, longest = i, n
+        if best is not None:
+            return best
+        empty = [i for i in free if not self.runners[i].tokens]
+        return empty[0] if empty else min(free, key=lambda i: self._used[i])
 
     def _admit(self) -> None:
         while self._waiting:

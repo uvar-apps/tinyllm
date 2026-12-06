@@ -2,13 +2,15 @@
 
     DEV=KFD+AMD uv run python tools/sessions_probe.py <first shard of Qwen4-35B-A3B> --programs DIR
 
-The runner is built and warmed up as `tinyllm serve` builds it (pass --programs a copy of a saved set), then a
-second session is made (`tinyllm.sessions.qwen4.build`): the time its copies of the programs take to link and the
-memory it takes are printed. Two requests run as the engine runs them (prompt slices of four prefill calls, then
-draft-and-verify cycles; A greedy, B sampled with a seed), first each alone on the first session, then taking turns
-step by step on the two sessions, then a follow-up turn of each (its reply and a new line, which must reuse the
-state of the turn before). The turns' tokens must be those of the runs alone, and each follow-up must run only its
-new tokens. A last run of A alone on the second session checks that both sessions give the same tokens.
+The runner is built and warmed up as `tinyllm serve` builds it (pass --programs a copy of a saved set), and runs
+request A as today's engine feeds it (prompt slices of four prefill calls). Then a second session is made
+(`tinyllm.sessions.qwen4.build`): the time its copies of the programs take to link and the memory it takes are
+printed. Two conversations of three turns (A greedy, B sampled with a seed; a follow-up after the whole reply, then
+a turn that departs 40 tokens into the first reply and resumes from a checkpoint) run as the sessions' engine runs
+them (one prefill call a step, then draft-and-verify cycles): first each alone on the first session, then taking
+turns step by step on the two sessions, so that calls of one prompt alternate with the other's. Every turn's tokens
+and reuse must be those of the runs alone; A alone must match today's runner; a last run of A alone on the second
+session checks that both sessions give the same tokens.
 
 Also printed: the session object's attributes outside `HOST` and the session's tensors that changed while the
 sessions took turns (they must be scratch), and what a switch costs.
@@ -24,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 FOLLOW_UP = "\n\n# The same, written again with comments:\n"
+DEPART = "\n\n# Tests for the code above, with pytest:\n"
 
 
 def mem_available() -> float:
@@ -77,44 +80,28 @@ def main() -> int:
     runner.warmup()
     print(f"warm-up {runner.warmup_seconds:.1f}s; available {mem_available():.1f} GiB")
 
-    before = mem_available()
-    t = time.perf_counter()
-    contexts, runners = s_qwen4.build(runner, 1)  # the first session's programs linked to their shared arenas
-    print(f"first session relinked in {time.perf_counter() - t:.1f}s; available {mem_available():.1f} GiB")
-    contexts.add(s_qwen4.fresh(session))
-    runners.append(s_qwen4.SessionRunner(runner, contexts, 1))
-    from tinygrad import Device
-
-    from tinyllm.tg import default_device
-
-    Device[default_device()].allocator.free_cache()
-    stages = ", ".join(f"{k} {v:.2f}s" for k, v in contexts.seconds.items())
-    print(
-        f"second session in {time.perf_counter() - t:.1f}s ({stages});"
-        f" {len(contexts.places)} tensors, {contexts.bytes(1) / 2**30:.2f} GiB;"
-        f" arenas {contexts.arena_bytes / 2**30:.2f} GiB; available {before:.1f} -> {mem_available():.1f} GiB"
-    )
-
     tok = Qwen4Tokenizer(runner.kv)
     root = Path(__file__).resolve().parent.parent / "src" / "tinyllm"
     text_a = (root / "tg" / "upstream.py").read_text()[:18000]
     text_b = (root / "runner" / "upstream.py").read_text()[:11000]
     prompt_a, prompt_b = tok.encode(text_a), tok.encode(text_b)
-    extra = tok.encode(FOLLOW_UP)
+    extra, other = tok.encode(FOLLOW_UP), tok.encode(DEPART)
     print(f"prompts: A {len(prompt_a)} tokens, B {len(prompt_b)} tokens; {args.tokens} generated each")
     greedy = SamplingParams(temperature=0.0)
     sampled = SamplingParams(temperature=0.7, top_p=0.95, seed=1)
-    slice_ = runner.chunk * 4
     rows_n = runner.speculative_rows
 
-    def run(r: Any, prompt: list[int], params: SamplingParams, out: list[int], info: dict[str, Any]) -> Iterator[None]:
-        """The engine's steps for one request (`Engine.step`), yielding after each."""
+    def run(
+        r: Any, prompt: list[int], params: SamplingParams, out: list[int], info: dict[str, Any], step: int
+    ) -> Iterator[None]:
+        """The engine's steps for one request (`Engine.step`): prompt slices of `step` tokens, then cycles,
+        yielding after each."""
         info["fed_from"] = r.begin(prompt)
         info["reused"] = r.reused
         fed, logits = info["fed_from"], None
         sampler = Sampler(params, prompt)
         while fed < len(prompt):
-            piece = prompt[fed : fed + slice_]
+            piece = prompt[fed : fed + step]
             end = fed + len(piece)
             logits = r.feed(piece, prompt[end] if end < len(prompt) else None)
             fed = end
@@ -136,16 +123,18 @@ def main() -> int:
             yield
         del out[args.tokens :]
 
-    def alone(r: Any, prompt: list[int], params: SamplingParams) -> tuple[list[int], dict[str, Any]]:
+    call = runner.chunk  # the sessions' engine feeds one prefill call a step
+
+    def alone(r: Any, prompt: list[int], params: SamplingParams, step: int = call) -> tuple[list[int], dict[str, Any]]:
         out: list[int] = []
         info: dict[str, Any] = {}
-        for _ in run(r, prompt, params, out, info):
+        for _ in run(r, prompt, params, out, info, step):
             pass
         return out, info
 
     def turns(jobs: list[tuple[Any, list[int], SamplingParams]]) -> list[tuple[list[int], dict[str, Any]]]:
-        results = [([], {}) for _ in jobs]
-        gens = [run(r, p, s, results[i][0], results[i][1]) for i, (r, p, s) in enumerate(jobs)]
+        results: list[tuple[list[int], dict[str, Any]]] = [([], {}) for _ in jobs]
+        gens = [run(r, p, s, results[i][0], results[i][1], call) for i, (r, p, s) in enumerate(jobs)]
         live = list(range(len(gens)))
         while live:
             for i in list(live):
@@ -155,26 +144,50 @@ def main() -> int:
                     live.remove(i)
         return results
 
-    r0, r1 = runners
-    # alone, each on the first session
-    r0.forget()
-    a1, _ = alone(r0, prompt_a, greedy)
-    a2_prompt = prompt_a + a1 + extra
-    a2, a2_info = alone(r0, a2_prompt, greedy)
-    r0.forget()
-    b1, _ = alone(r0, prompt_b, sampled)
-    b2_prompt = prompt_b + b1 + extra
-    b2, b2_info = alone(r0, b2_prompt, sampled)
+    # today's runner, as today's engine feeds it (slices of four calls), before any session is made
+    plain, _ = alone(runner, prompt_a, greedy, runner.chunk * 4)
+    runner.forget()
+
+    before = mem_available()
+    t = time.perf_counter()
+    contexts, runners = s_qwen4.build(runner, 1)  # the first session's programs linked to their shared arenas
+    print(f"first session relinked in {time.perf_counter() - t:.1f}s; available {mem_available():.1f} GiB")
+    contexts.add(s_qwen4.fresh(session))
+    runners.append(s_qwen4.SessionRunner(runner, contexts, 1))
+    from tinygrad import Device
+
+    from tinyllm.tg import default_device
+
+    Device[default_device()].allocator.free_cache()
+    stages = ", ".join(f"{k} {v:.2f}s" for k, v in contexts.seconds.items())
     print(
-        f"alone: follow-ups reused A {a2_info['reused']} of {len(a2_prompt)}, B {b2_info['reused']} of {len(b2_prompt)}"
+        f"second session in {time.perf_counter() - t:.1f}s ({stages});"
+        f" {len(contexts.places)} tensors, {contexts.bytes(1) / 2**30:.2f} GiB;"
+        f" arenas {contexts.arena_bytes / 2**30:.2f} GiB; available {before:.1f} -> {mem_available():.1f} GiB"
     )
 
-    # taking turns, a step each
+    r0, r1 = runners
+
+    def conversation(r: Any, prompt: list[int], params: SamplingParams) -> list[tuple[list[int], list[int], int]]:
+        """Three turns alone: the prompt, a follow-up after the whole reply, and one that departs 40 tokens into
+        the first reply (which resumes from a checkpoint); (prompt, tokens, reused) each."""
+        r.forget()
+        out1, _ = alone(r, prompt, params)
+        p2 = prompt + out1 + extra
+        out2, i2 = alone(r, p2, params)
+        p3 = prompt + out1[:40] + other
+        out3, i3 = alone(r, p3, params)
+        return [(prompt, out1, 0), (p2, out2, i2["reused"]), (p3, out3, i3["reused"])]
+
+    alone_a, alone_b = conversation(r0, prompt_a, greedy), conversation(r0, prompt_b, sampled)
+    for name, c in (("A", alone_a), ("B", alone_b)):
+        print(f"alone {name}: turns of {[len(p) for p, _, _ in c]} tokens reused {[u for _, _, u in c]}")
+
+    # taking turns, a step each: prompts call by call, then cycles
     r0.forget()
     r1.forget()
     watched = _watch(session, s_qwen4.HOST, s_qwen4.OWN, tl_programs)
-    (ta1, _), (tb1, _) = turns([(r0, prompt_a, greedy), (r1, prompt_b, sampled)])
-    (ta2, ta2_info), (tb2, tb2_info) = turns([(r0, a2_prompt, greedy), (r1, b2_prompt, sampled)])
+    together = [turns([(r0, alone_a[k][0], greedy), (r1, alone_b[k][0], sampled)]) for k in range(len(alone_a))]
     changed = watched()
 
     def same(name: str, x: list[int], y: list[int]) -> bool:
@@ -183,30 +196,21 @@ def main() -> int:
         print(f"  {name}: {'same' if ok else f'differs from token {first} of {len(x)}'}")
         return ok
 
+    print("today's runner (slices of four calls) against the first session alone (one call a slice):")
+    ok = same("A", alone_a[0][1], plain)
     print("taking turns, against alone:")
-    ok = all(
-        [
-            same("A", ta1, a1),
-            same("B", tb1, b1),
-            same("A follow-up", ta2, a2),
-            same("B follow-up", tb2, b2),
-        ]
-    )
-    for name, info, prompt, held, before in (
-        ("A", ta2_info, a2_prompt, prompt_a + ta1, a2_info),
-        ("B", tb2_info, b2_prompt, prompt_b + tb1, b2_info),
-    ):
-        # the turn before holds its prompt and reply, but for the reply's last token unless a cycle fed it before
-        # the reply was cut at --tokens
-        reused = info["reused"]
-        alone_reused = before["reused"]
-        print(f"  {name} follow-up reused {reused} of {len(prompt)} (alone {alone_reused}; turn before {len(held)})")
-        ok = ok and reused == alone_reused and len(held) - 1 <= reused <= len(held)
+    for k, label in enumerate(("first turn", "follow-up", "departing turn")):
+        (ta, ia), (tb, ib) = together[k]
+        for name, out, info, ref in (("A", ta, ia, alone_a[k]), ("B", tb, ib, alone_b[k])):
+            ok = same(f"{name} {label}", out, ref[1]) and ok
+            if k:
+                print(f"    reused {info['reused']} of {len(ref[0])} (alone {ref[2]})")
+                ok = ok and info["reused"] == ref[2]
 
     # the second session alone gives what the first gives alone
     r1.forget()
     c1, _ = alone(r1, prompt_a, greedy)
-    ok = same("A alone on the second session", c1, a1) and ok
+    ok = same("A alone on the second session", c1, alone_a[0][1]) and ok
 
     print("changed while taking turns, outside the sessions' own state:")
     for line in changed[:40]:
