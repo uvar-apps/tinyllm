@@ -256,8 +256,9 @@ def kernels(
     arguments are a slice of its batch's `kernargs` buffer, which the kernel's dispatch points at (a view of that
     buffer; the dispatches are in the order of the batch's kernels, and kernels with the same arguments share a
     slice). Its buffers' addresses are 8-byte words from the slice's start, in the order of its buffer arguments,
-    where its outputs (`outs`) are known. Any other word that holds a watched buffer's address (a copy's, say) shows
-    as ("addressed in NAME", where). Raises ValueError for a program that does not read this way."""
+    where its outputs (`outs`) are known. Any other word that reaches a watched buffer (a copy's address, an address
+    with an offset) shows as ("addressed in NAME" or "reached by a OP word in NAME", where). Raises ValueError for a
+    program that does not read this way, or that holds a watched buffer no word reaches."""
     import re
 
     from tinygrad.uop.ops import Ops
@@ -336,11 +337,20 @@ def kernels(
                         seen.add((ka, byte))
         if pointers:
             raise ValueError(f"{name}: kernel argument buffers of no call: {[label(u) for u in pointers]}")
+        # every other word that reaches a watched buffer (a copy's address, an address with an offset added, ...),
+        # and every watched buffer the program holds is in some word: what the reading above does not account for
+        # shows, so that the caller refuses it
+        found: set[Any] = set()
         for target, at_words in words.items():
             for byte, w in at_words.items():
-                if w.op is Ops.GETADDR and (target, byte) not in seen and (b := view(w.src[0])[0]) in watched:
-                    key = (name, f"addressed in {label(target)}", watched[b])
+                reached = [u for u in w.toposort() if u in watched]
+                found.update(reached)
+                if reached and (target, byte) not in seen:
+                    how = "addressed" if w.op is Ops.GETADDR else f"reached by a {w.op.name} word"
+                    key = (name, f"{how} in {label(target)}", watched[reached[0]])
                     out[key] = out.get(key, 0) + 1
+        if missing := {u for u in captured._jit_bufs if u in watched} - found:
+            raise ValueError(f"{name}: holds {len(missing)} watched buffers that no argument word reaches")
     return out
 
 

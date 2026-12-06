@@ -27,7 +27,7 @@ past a call's rows is read by these kernels only (14.5): the cache stores write 
 padding rows too); `qsa_block_keys` reads the indexer's keys to the end of the last block the call fills; the
 attention reads keys and values at positions up to its row's, or at 0. `places` reads every program's kernels and
 refuses a start where any other kernel reads these caches, or a copy takes them (`READERS`). A session is backed to
-its position, plus the call, plus one more call (`SessionRunner.reach`) before every call, and a call that would
+its position, plus the call, plus two calls more (`SessionRunner.reach`) before every call, and a call that would
 reach further is refused (`SessionRunner._guard`).
 """
 
