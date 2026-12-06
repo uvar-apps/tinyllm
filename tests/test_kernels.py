@@ -423,6 +423,8 @@ def test_kernel_on_the_gpu(check: list[str]) -> None:
             "attention_rows_check.py",
             "decode_mma_check.py",
             "qsa_check.py",
+            "linear_rows_check.py",
+            "q8_repack_check.py",
         )
         quick = [] if check[0].endswith(whole) else ["--quick"]
         cmd = [sys.executable, check[0], *quick, *check[1:], *extra]
