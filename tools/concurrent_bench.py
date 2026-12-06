@@ -26,6 +26,7 @@ With --clients given more than once the runs follow one another. --out writes ev
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import statistics
 import sys
@@ -179,6 +180,7 @@ def request(url: str, body: dict[str, Any]) -> dict[str, Any]:
     usage: dict[str, Any] = {}
     finish = None
     content: list[str] = []
+    reasoning: list[str] = []
     calls: dict[int, dict[str, str]] = {}
     with urllib.request.urlopen(req, timeout=3600) as resp:
         for raw in resp:
@@ -191,6 +193,7 @@ def request(url: str, body: dict[str, Any]) -> dict[str, Any]:
             for choice in chunk.get("choices", []):
                 delta = choice.get("delta", {})
                 content.append(delta.get("content") or "")
+                reasoning.append(delta.get("reasoning_content") or "")
                 for tc in delta.get("tool_calls") or []:
                     entry = calls.setdefault(tc.get("index", 0), {"id": "", "name": "", "arguments": ""})
                     entry["id"] = tc.get("id") or entry["id"]
@@ -215,6 +218,7 @@ def request(url: str, body: dict[str, Any]) -> dict[str, Any]:
         "decode": (out - 1) / (last - first) if first and last and last > first and out > 1 else 0.0,
         "finish": finish,
         "content": "".join(content),
+        "reasoning": "".join(reasoning),
         "calls": calls,
     }
 
@@ -240,7 +244,9 @@ def run(args: argparse.Namespace, url: str, model: str, clients: int) -> tuple[l
         return out
 
     def record(client: int, kind: str, turn: int, r: dict[str, Any]) -> None:
-        row = {k: v for k, v in r.items() if k not in ("content", "calls")}
+        row = {k: v for k, v in r.items() if k not in ("content", "reasoning", "calls")}
+        reply = json.dumps([r["reasoning"], r["content"], r["calls"]])  # a hash of it, to compare runs
+        row["sha"] = hashlib.sha256(reply.encode()).hexdigest()[:16]
         row.update(client=client, kind=kind, turn=turn, start=r["start"] - t0, end=r["end"] - t0)
         with lock:
             rows.append(row)

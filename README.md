@@ -17,7 +17,7 @@ harness that checks outputs against tinygrad's own engine and against llama.cpp.
 - [docs/04-qwen3.8-flash-next.md](docs/04-qwen3.8-flash-next.md): Qwen3.8-Flash-Next, research, plan and results
 - [docs/05-qwen4-35b-a3b.md](docs/05-qwen4-35b-a3b.md): Qwen4-35B-A3B, research, plan and results
 - [docs/06-qwen4-own-code.md](docs/06-qwen4-own-code.md): how Qwen4-35B-A3B runs on code of its own, and the proof
-- [docs/07-concurrent-requests.md](docs/07-concurrent-requests.md): serving several requests at once, research and plan (not built); step C0's probes and baselines in its section 13 (`tools/concurrent_bench.py`: N users of a server with an agent's side requests; `tools/rows_probe.py`: a decode step's cost against rows and invariance across row counts)
+- [docs/07-concurrent-requests.md](docs/07-concurrent-requests.md): serving several requests at once, research and plan; step C0's probes and baselines in its section 13, step C1 (Qwen4's `--sessions`) in section 14 (`tools/concurrent_bench.py`: N users of a server with an agent's side requests; `tools/rows_probe.py`: a decode step's cost against rows and invariance across row counts)
   that no other model changed
 
 ## Setup
@@ -80,8 +80,8 @@ print(reply.choices[0].message.content)
 - Sampling: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`,
   `logit_bias`, `seed`, `logprobs` and `top_logprobs`. Unset values default to the model file's recommendation
   (Qwen3.8: temperature 1.0, top-k 20, top-p 0.95).
-- One request runs at a time. Others wait, at most `--max-waiting` of them (16 by default); beyond that the server
-  answers 429. A client that disconnects cancels its request.
+- One request runs at a time (Qwen4 can hold several, `--sessions` below). Others wait, at most `--max-waiting` of
+  them (16 by default); beyond that the server answers 429. A client that disconnects cancels its request.
 - Prompt reuse: a request that extends the previous conversation reuses its state. One that departs from it, as a
   coding agent's next step does when the chat template re-renders the last reply without its reasoning, resumes from
   the nearest of up to eight copies of the recurrent state (`--state-checkpoints N`, 157 MB each on the 27B, 0 to
@@ -159,6 +159,21 @@ print(reply.choices[0].message.content)
   more drafts are slower (docs/05-qwen4-35b-a3b.md, section 13). As on Flash-Next the verify computes what one-token
   decoding computes up to rounding, not bit for bit. `UD-Q8_K_XL`'s MTP block is BF16: its experts are re-encoded as
   Q8_0 at load, which changes only which drafts are kept.
+- Qwen4 can hold several requests at once (`--sessions N`, default 1). Each session holds one conversation's state.
+  The server runs one prefill call or one draft-and-verify cycle at a time, taking turns between the running
+  requests:
+  - a short request that arrives during a long prompt starts after the call in flight;
+  - a conversation's next turn goes to the session that holds it, so an agent's side requests no longer push its
+    conversation out.
+
+  The attention caches are backed with memory as a session's positions grow (24.75 KiB a position, 396 MiB at a
+  time), out of what is free at the start less 8 GiB. Each session holds 1.4 GiB besides. When memory runs short,
+  idle sessions give theirs up, the one idle longest first, and the oldest running request takes the memory of
+  younger running requests, which end with an error. One request decodes at a time, so the total rate is one
+  request's, shared. Give a session per stream: an agent's user makes two, its conversation and its side
+  requests. With 8 sessions and 4 such users, a later turn's first token came after 1.84 s and reused 80% of its
+  prompt, against 36.7 s and nothing reused with one session; with 16 sessions and 8 users, after 2.29 s
+  (docs/07-concurrent-requests.md, section 14). Making the sessions adds to the start: 15 s for 4, 49 s for 16.
 - `tinyllm bench`, `tinyllm inspect`, `tinyllm oracle check`, and `tools/profile_step.py`, `context_bench.py`,
   `spec_check.py` and `verify_rows_check.py` run the other models' code: on a Qwen4 file they do not run Qwen4's.
   Measure it through its server, and check its records as in Commands below.
