@@ -16,6 +16,7 @@ from fakes import CountingRunner, SpecCountingRunner
 
 from tinyllm.engine.core import EngineRequest, Event, FinishEvent, TokenEvent
 from tinyllm.engine.sampling import SamplingParams
+from tinyllm.sessions import Pool
 from tinyllm.sessions.engine import Engine
 
 GREEDY = SamplingParams(temperature=0)
@@ -38,6 +39,13 @@ class LoggedRunner(CountingRunner):
     def feed(self, tokens: Sequence[int], following: int | None = None) -> np.ndarray:
         self.log.append((self.index, len(tokens)))
         return super().feed(tokens, following)
+
+    def forget(self) -> None:
+        self.tokens = []
+        self.forgotten = getattr(self, "forgotten", 0) + 1
+
+    def reach(self, more: int = 0) -> int:
+        return len(self.tokens) + more + 8  # two calls of 4 past the step, as `SessionRunner.reach`
 
 
 def _start(engine: Engine) -> threading.Thread:
@@ -163,6 +171,107 @@ def test_speculative_cycles_on_two_sessions() -> None:
         _stop(engine, thread)
     assert ta == list(range(10, 50)) and tb == list(range(60, 100))
     assert all(r.cycles for r in runners)
+
+
+# ---- the pool: positions backed on demand ------------------------------------------------------------------------
+
+
+class FakeRegion:
+    """A region of `length` positions of one byte each, backed in multiples of `grain`."""
+
+    def __init__(self, length: int = 4096, grain: int = 16, fails: bool = False) -> None:
+        self.length, self.grain, self.bytes_per_position = length, grain, 1
+        self.backed, self.fails, self.released = 0, fails, 0
+
+    def back(self, n: int, unit: int) -> None:
+        assert n % self.grain == 0 and (n - self.backed) % unit == 0 and n <= self.length
+        if self.fails:
+            raise MemoryError
+        self.backed = max(self.backed, n)
+
+    def release(self) -> None:
+        self.backed, self.released = 0, self.released + 1
+
+
+def test_the_pool_backs_whole_steps_within_its_budget_and_the_floor() -> None:
+    free = [1000]
+    pool = Pool([[FakeRegion(), FakeRegion()], [FakeRegion(), FakeRegion()]], 64, 512, lambda: free[0], 200)
+    assert pool.grow(0, 100) and pool.backed(0) == 128 and pool.used() == 256
+    assert not pool.grow(1, 200)  # 256 more is over the budget: nothing backed
+    assert pool.backed(1) == 0 and pool.used() == 256
+    assert pool.grow(1, 64) and pool.used() == 384
+    free[0] = 300
+    assert not pool.grow(0, 129)  # 128 more would leave the machine below its floor
+    pool.release(0)
+    assert pool.backed(0) == 0 and pool.used() == 128
+
+
+def test_a_region_kfd_cannot_back_keeps_the_others_backed() -> None:
+    bad = FakeRegion(fails=True)
+    pool = Pool([[FakeRegion(), bad]], 64, 10_000)
+    assert not pool.grow(0, 64)
+    assert pool.regions[0][0].backed == 64 and pool.backed(0) == 0
+    bad.fails = False
+    assert pool.grow(0, 64) and pool.backed(0) == 64
+
+
+def _pooled(sessions: int, budget: int) -> tuple[Engine, list[LoggedRunner], threading.Thread]:
+    log: list[tuple[int, int]] = []
+    runners = [LoggedRunner(i, log, delay=0.002) for i in range(sessions)]
+    pool = Pool([[FakeRegion()] for _ in runners], 16, budget)
+    engine = Engine(runners, max_waiting=4, call=4, pool=pool, reserve=8)
+    return engine, runners, _start(engine)
+
+
+def test_a_request_waits_for_memory_then_takes_an_idle_sessions() -> None:
+    engine, runners, thread = _pooled(2, 48)
+    try:
+        # a backs 10 + 8 + 8 = 26 -> 32 to start and grows to 48; b's 32 more fit once a's session is idle
+        a = _submit(engine, EngineRequest("a", list(range(10)), GREEDY, max_tokens=30))
+        b = _submit(engine, EngineRequest("b", list(range(100, 110)), GREEDY, max_tokens=4))
+        (_, da), (tb, db) = _collect(a), _collect(b)
+    finally:
+        _stop(engine, thread)
+    assert (da.reason, db.reason) == ("length", "length") and tb == list(range(110, 114))
+    assert db.queue_seconds > 0.02  # it waited for a
+    assert runners[0].tokens == [] and getattr(runners[0], "forgotten", 0) == 1  # a's session gave its positions up
+
+
+def test_idle_sessions_give_positions_up_the_one_idle_longest_first() -> None:
+    engine, runners, thread = _pooled(3, 64)
+    try:
+        for name, first in (("t1", 10), ("t2", 30), ("t3", 50)):
+            _, done = _collect(
+                _submit(engine, EngineRequest(name, list(range(first, first + 10)), GREEDY, max_tokens=2))
+            )
+            assert done.reason == "length"
+    finally:
+        _stop(engine, thread)
+    pool = engine.pool
+    assert [pool.backed(i) for i in range(3)] == [0, 32, 32]
+    assert runners[0].tokens == [] and runners[1].tokens[:10] == list(range(30, 40))
+
+
+def test_the_oldest_request_takes_a_younger_ones_memory() -> None:
+    engine, _, thread = _pooled(2, 256)
+    try:
+        a = _submit(engine, EngineRequest("a", list(range(10)), GREEDY, max_tokens=150))
+        assert isinstance(a.get(timeout=5), TokenEvent)
+        b = _submit(engine, EngineRequest("b", list(range(100, 110)), GREEDY, max_tokens=200))
+        (ta, da), (_, db) = _collect(a), _collect(b)
+    finally:
+        _stop(engine, thread)
+    assert da.reason == "length" and len(ta) == 149  # its first token was taken above
+    assert db.reason == "error" and "older request" in (db.error or "")
+
+
+def test_a_request_too_long_for_the_memory_alone_ends_with_an_error() -> None:
+    engine, _, thread = _pooled(2, 64)
+    try:
+        _, done = _collect(_submit(engine, EngineRequest("big", list(range(100)), GREEDY, max_tokens=4)))
+    finally:
+        _stop(engine, thread)
+    assert done.reason == "error" and "no memory" in (done.error or "")
 
 
 # ---- the session object's host attributes ----------------------------------------------------------------------

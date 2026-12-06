@@ -54,6 +54,7 @@ def main() -> int:
     from tinyllm import device
 
     device.configure("amd")
+    from tinyllm import sessions
     from tinyllm.engine.sampling import Sampler, SamplingParams
     from tinyllm.qwen4.runner import Qwen4Runner
     from tinyllm.qwen4.tg.tokenizer import Qwen4Tokenizer
@@ -165,6 +166,21 @@ def main() -> int:
         f" {len(contexts.places)} tensors, {contexts.bytes(1) / 2**30:.2f} GiB;"
         f" arenas {contexts.arena_bytes / 2**30:.2f} GiB; available {before:.1f} -> {mem_available():.1f} GiB"
     )
+
+    pool = contexts.pool
+    assert pool is not None
+    for i in range(2):  # the engine backs a session before each call; here both are backed for every turn
+        if not pool.grow(i, 2 * pool.step):
+            raise SystemExit(f"session {i}: no memory for {2 * pool.step} positions")
+    print(
+        f"pool: {pool.budget / 2**30:.1f} GiB budget, {pool.per_position / 1024:.2f} KiB a position;"
+        f" backed {[pool.backed(i) for i in range(2)]}, {pool.used() / 2**30:.2f} GiB;"
+        f" available {mem_available():.1f} GiB"
+    )
+    demand = {u: s_qwen4._fold(p.shown) for p in contexts.places if p.name in s_qwen4.DEMAND for u in p.buffers}
+    print("kernels that take a cache backed on demand (program, kernel, access: count):")
+    for (prog, kernel, access), n in sorted(sessions.kernels(contexts.contexts[0].captured.items(), demand).items()):
+        print(f"  {prog:24s} {kernel:40s} {access}: {n}")
 
     r0, r1 = runners
 

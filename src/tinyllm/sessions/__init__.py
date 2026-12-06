@@ -12,12 +12,18 @@ Switching sessions (`Contexts.activate`) puts the session's host state on the se
 attributes at its tensors (for what runs outside a program) and hands each program its copy (`Program.captured`).
 A call then costs what it costs with one session.
 
+The tensors sized by the native context (the attention caches) can be regions instead (`tinyllm.sessions.regions`):
+address space reserved for all of it, memory backed for the positions a session reaches. The first session's are
+made regions too, and its own tensors freed. `Pool` backs each session's positions within the memory the machine
+has; the engine asks it before every call (docs/07, 14.5).
+
 The model's own code is unchanged: this package only reads it, and copies programs it has captured. Which buffers
 and attributes are a session's is the model's to say (`tinyllm.sessions.qwen4`).
 """
 
 from __future__ import annotations
 
+import itertools
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -103,6 +109,7 @@ class Contexts:
         before: Callable[[], None],
         count: int,
         free: Callable[[], None] = lambda: None,
+        region: Callable[[Place], Any] | None = None,
     ) -> None:
         if count < 1:
             raise ValueError(f"at least one session, not {count}")
@@ -110,10 +117,20 @@ class Contexts:
         self.programs = {name: p for name, p in programs.items() if p.captured is not None}
         self.active = 0
         self.seconds: dict[str, float] = {}  # time spent making the copies, by stage
+        self.region = region  # a place's region (`tinyllm.sessions.regions.Region`), or None: a tensor of its own
+        self.regions: list[list[Any]] = []  # each session's regions
+        self.pool: Pool | None = None  # set by the model's `build` once every session is made
         first = Context(
             [getattr(p.owner, p.name) for p in self.places], {n: getattr(session, n) for n in self.host_names}
         )
         self.contexts = [first]
+        # the first session's tensors sized by the context become regions: its programs are linked to those
+        t = time.perf_counter()
+        made, swap = self._regions()
+        for k, r in made.items():
+            first.tensors[k] = r.tensor
+        self.regions.append(list(made.values()))
+        self.seconds["regions"] = time.perf_counter() - t
         # the arena of each program, shared by its copies; the first session's programs are linked to it too
         t = time.perf_counter()
         self._scratch = {name: scratch(p.captured) for name, p in self.programs.items()}
@@ -121,23 +138,53 @@ class Contexts:
         t = time.perf_counter()
         self.arena_bytes = sum(int(u.arg.buffer.nbytes) for m in self._scratch.values() for u in m.values())
         for name, program in self.programs.items():
-            first.captured[name] = relink(program.captured, self._scratch[name])
+            first.captured[name] = relink(program.captured, {**self._scratch[name], **swap})
             program.captured = first.captured[name]  # the first link's arena is freed with it
             free()
+        for k in made:  # the places hold the regions now: the first session's own tensors there are freed
+            place = self.places[k]
+            setattr(place.owner, place.name, first.tensors[k])
+            place.buffers = buffers(first.tensors[k])
+        del swap
+        free()
         self.seconds["relink the first"] = time.perf_counter() - t
         for _ in range(count - 1):
             self.add(fresh)
+
+    def _regions(self) -> tuple[dict[int, Any], dict[Any, Any]]:
+        """A region for each place the model backs on demand (by index in `places`), and the swap from the first
+        session's buffers there to the regions'."""
+        made: dict[int, Any] = {}
+        swap: dict[Any, Any] = {}
+        if self.region is None:
+            return made, swap
+        for k, place in enumerate(self.places):
+            r = self.region(place)
+            if r is None:
+                continue
+            mine = buffers(r.tensor)
+            if (
+                len(mine) != 1
+                or len(place.buffers) != 1
+                or mine[0].arg.buffer.nbytes != place.buffers[0].arg.buffer.nbytes
+            ):
+                raise ValueError(f"{place.shown}: its region's buffer differs from the session's")
+            made[k], swap[place.buffers[0]] = r, mine[0]
+        return made, swap
 
     def add(self, fresh: Callable[[str, Any], Any]) -> int:
         """A new session, with zeroed tensors, host state from `fresh`, and its own copies of the programs."""
         from tinygrad import Tensor
 
         t = time.perf_counter()
+        made, _ = self._regions()
         tensors = [
-            Tensor.zeros(*t0.shape, dtype=t0.dtype, device=t0.device).contiguous() for t0 in self.contexts[0].tensors
+            made[k].tensor if k in made else Tensor.zeros(*t0.shape, dtype=t0.dtype, device=t0.device).contiguous()
+            for k, t0 in enumerate(self.contexts[0].tensors)
         ]
-        if tensors:  # in one call
-            tensors[0].realize(*tensors[1:])
+        own = [t for k, t in enumerate(tensors) if k not in made]
+        if own:  # in one call; a region is never touched whole
+            own[0].realize(*own[1:])
         self.seconds["tensors"] = self.seconds.get("tensors", 0.0) + time.perf_counter() - t
         swap: dict[Any, Any] = {}
         for place, tensor in zip(self.places, tensors, strict=True):
@@ -155,6 +202,9 @@ class Contexts:
             context.captured[name] = relink(first, {u: swap[u] for u in first._jit_bufs if u in swap})
         self.seconds["relink"] = self.seconds.get("relink", 0.0) + time.perf_counter() - t
         self.contexts.append(context)
+        self.regions.append(list(made.values()))
+        if self.pool is not None:
+            self.pool.add(self.regions[-1])
         return len(self.contexts) - 1
 
     def activate(self, index: int) -> None:
@@ -178,8 +228,12 @@ class Contexts:
         """Session `index`'s host attribute `name`, wherever it is held now."""
         return getattr(self.session, name) if index == self.active else self.contexts[index].host[name]
 
-    def bytes(self, index: int) -> int:
-        return sum(int(b.arg.buffer.nbytes) for t in self.contexts[index].tensors for b in buffers(t))
+    def bytes(self, index: int, regions: bool = False) -> int:
+        """What session `index`'s own tensors take: those of its own (`regions` False), or its regions' reserved
+        address space (True)."""
+        held = {id(r.tensor) for r in self.regions[index]} if index < len(self.regions) else set()
+        tensors = [t for t in self.contexts[index].tensors if (id(t) in held) == regions]
+        return sum(int(b.arg.buffer.nbytes) for t in tensors for b in buffers(t))
 
 
 def held(captured_programs: Iterable[tuple[str, Any]]) -> dict[Any, set[str]]:
@@ -190,3 +244,185 @@ def held(captured_programs: Iterable[tuple[str, Any]]) -> dict[Any, set[str]]:
             if u.arg.buffer is not None:
                 out.setdefault(u, set()).add(name)
     return out
+
+
+def kernels(
+    captured_programs: Iterable[tuple[str, Any]], watched: Mapping[Any, str]
+) -> dict[tuple[str, str, str], int]:
+    """The kernels of compiled programs that take one of the `watched` buffers (a buffer node, by the name shown for
+    it): how many of each (program, kernel, "writes NAME" or "reads NAME").
+
+    A captured program is encoded already (tinygrad's `hcq_compile`): its calls are command buffers, and a kernel's
+    arguments are a slice of its batch's `kernargs` buffer, which the kernel's dispatch points at (a view of that
+    buffer; the dispatches are in the order of the batch's kernels, and kernels with the same arguments share a
+    slice). Its buffers' addresses are 8-byte words from the slice's start, in the order of its buffer arguments,
+    where its outputs (`outs`) are known. Any other word that holds a watched buffer's address (a copy's, say) shows
+    as ("addressed in NAME", where). Raises ValueError for a program that does not read this way."""
+    import re
+
+    from tinygrad.uop.ops import Ops
+
+    ansi = re.compile(r"\x1b\[[0-9;]*m")
+
+    def view(v: Any) -> tuple[Any, int, int | None]:
+        """A view's base node, start in bytes and size (None: to the end)."""
+        start, size = 0, None
+        while True:
+            if v.op in (Ops.BITCAST, Ops.AFTER):
+                v = v.src[0]
+            elif v.op is Ops.SHRINK:
+                if len(v.src) != 3 or any(x.op is not Ops.CONST for x in v.src[1:]):
+                    raise ValueError(f"a view not read: {v.src[1:]}")
+                start, size = start + int(v.src[1].arg), int(v.src[2].arg) if size is None else size
+                v = v.src[0]
+            else:
+                return v, start, size
+
+    def label(b: Any) -> str:
+        return str(getattr(b.arg, "name", None) or b.op)
+
+    out: dict[tuple[str, str, str], int] = {}
+    for name, captured in captured_programs:
+        nodes = captured._linear.toposort()
+        words: dict[Any, dict[int, Any]] = {}  # buffer -> byte -> word
+        pointers: dict[Any, list[tuple[str, int, int, int]]] = {}  # kernargs -> (where, byte, start, size) each
+        for st in nodes:
+            if st.op is not Ops.STORE or st.src[0].op is not Ops.INDEX or st.src[1].op is not Ops.STACK:
+                continue
+            offs = st.src[0].src[1]
+            if offs.op is not Ops.STACK:
+                continue
+            target, phase, _ = view(st.src[0].src[0])
+            size = st.src[0].src[0].dtype.itemsize
+            for o, w in zip(offs.src, st.src[1].src, strict=True):
+                if o.op is not Ops.CONST:
+                    raise ValueError(f"{name}: a word at a computed offset in {label(target)}")
+                words.setdefault(target, {})[phase + int(o.arg) * size] = w
+                if w.op is Ops.GETADDR:
+                    b, at, n = view(w.src[0])
+                    if b.op is Ops.ALLOC and label(b).startswith("kernargs"):
+                        if n is None:
+                            raise ValueError(f"{name}: a pointer to {label(b)} without a size")
+                        pointers.setdefault(b, []).append((label(target), phase + int(o.arg) * size, at, n))
+        seen: set[tuple[Any, int]] = set()
+        calls = [u for u in nodes if u.op is Ops.CALL and u.arg.hcq is not None]
+        for call in calls:
+            progs = [(ansi.sub("", k[1]), set(k[6][0]), set(k[6][1])) for k in call.arg.hcq.kernels if k[4] is not None]
+            mine = [u for u in call.src if u.op is Ops.ALLOC and label(u).startswith("kernargs")]
+            if len(mine) > 1 or (not mine and progs) or any(ka not in pointers for ka in mine):
+                raise ValueError(f"{name}: {len(mine)} kernel argument buffers for {len(progs)} kernels")
+            for ka in mine:
+                # one pointer a dispatch, in the order of the commands (kernels with the same arguments share a slice)
+                found = sorted(pointers.pop(ka))
+                dispatched = [(at, n) for _, _, at, n in found]
+                if len(dispatched) != len(progs) or len({where for where, *_ in found}) > 1:
+                    raise ValueError(f"{name}: {len(dispatched)} dispatches for {len(progs)} kernels, or two queues")
+                spans = sorted(set(dispatched))
+                if any(a + n > b for (a, n), (b, _) in itertools.pairwise(spans)):
+                    raise ValueError(f"{name}: kernel argument slices overlap")
+                for (at, n), (kernel, outs, ins) in zip(dispatched, progs, strict=True):
+                    for byte in range(at, at + n, 8):
+                        w = words.get(ka, {}).get(byte)
+                        if w is None or w.op is not Ops.GETADDR:
+                            continue
+                        b = view(w.src[0])[0]
+                        if b not in watched:
+                            continue
+                        i = (byte - at) // 8
+                        if i not in outs | ins:
+                            raise ValueError(f"{name}: {kernel}'s argument {i} is neither an output nor an input")
+                        key = (name, kernel, f"{'writes' if i in outs else 'reads'} {watched[b]}")
+                        out[key] = out.get(key, 0) + 1
+                        seen.add((ka, byte))
+        if pointers:
+            raise ValueError(f"{name}: kernel argument buffers of no call: {[label(u) for u in pointers]}")
+        for target, at_words in words.items():
+            for byte, w in at_words.items():
+                if w.op is Ops.GETADDR and (target, byte) not in seen and (b := view(w.src[0])[0]) in watched:
+                    key = (name, f"addressed in {label(target)}", watched[b])
+                    out[key] = out.get(key, 0) + 1
+    return out
+
+
+class Pool:
+    """The positions each session's regions have backed, within the memory the machine has (docs/07, 14.5).
+
+    `regions[i]`: session i's regions (`tinyllm.sessions.regions.Region`: `back`, `release`, `backed`, `grain`,
+    `length`, `bytes_per_position`), backed together in `step` positions at a time. `budget`: the bytes every
+    session's backed positions may take. Before each backing, `available()` (the machine's free memory) must stay
+    above `floor` after it: other programs share the machine. `sync` waits for the GPU before memory is released.
+
+    The pool only backs and releases; which session gives positions up is the engine's to decide."""
+
+    def __init__(
+        self,
+        regions: Sequence[Sequence[Any]],
+        step: int,
+        budget: int,
+        available: Callable[[], int] | None = None,
+        floor: int = 0,
+        sync: Callable[[], None] = lambda: None,
+    ) -> None:
+        if not regions or not regions[0]:
+            raise ValueError("a pool needs sessions with regions")
+        self.length, self.step = int(regions[0][0].length), step
+        self.regions: list[list[Any]] = []
+        for rs in regions:
+            self.add(rs)
+        self.budget, self.available, self.floor, self.sync = budget, available, floor, sync
+        self.per_position = sum(int(r.bytes_per_position) for r in self.regions[0])
+        self.seconds = 0.0  # spent backing
+
+    def add(self, regions: Sequence[Any]) -> None:
+        """A session made after the pool, with its regions."""
+        for r in regions:
+            if r.length != self.length or self.step % r.grain or self.length % self.step:
+                raise ValueError(f"step {self.step} does not fit a region of {r.length} positions (grain {r.grain})")
+        self.regions.append(list(regions))
+
+    def backed(self, index: int) -> int:
+        """Positions session `index` has backed in every region."""
+        return min(int(r.backed) for r in self.regions[index])
+
+    def held(self, index: int) -> int:
+        """Bytes session `index` has backed."""
+        return sum(int(r.backed) * int(r.bytes_per_position) for r in self.regions[index])
+
+    def used(self) -> int:
+        return sum(self.held(i) for i in range(len(self.regions)))
+
+    def target(self, end: int) -> int:
+        """The positions backed for a call that reaches `end`: whole steps, at most the regions' length."""
+        return min(-(-end // self.step) * self.step, self.length)
+
+    def needs(self, index: int, end: int) -> int:
+        """Bytes session `index` still needs backed to reach `end`."""
+        n = self.target(end)
+        return sum(max(0, n - int(r.backed)) * int(r.bytes_per_position) for r in self.regions[index])
+
+    def grow(self, index: int, end: int) -> bool:
+        """Back session `index` to reach `end`; False (nothing more backed than fits) when the budget, the
+        machine's memory or KFD has no room for it."""
+        need = self.needs(index, end)
+        if need == 0:
+            return True
+        if self.used() + need > self.budget:
+            return False
+        if self.available is not None and self.available() - need < self.floor:
+            return False
+        n = self.target(end)
+        t = time.perf_counter()
+        try:
+            for r in self.regions[index]:
+                r.back(n, self.step)
+        except MemoryError:
+            return False  # the regions backed so far keep their positions; a later grow backs the rest
+        finally:
+            self.seconds += time.perf_counter() - t
+        return True
+
+    def release(self, index: int) -> None:
+        """Free every position session `index` has backed; its caches hold nothing after this."""
+        self.sync()
+        for r in self.regions[index]:
+            r.release()

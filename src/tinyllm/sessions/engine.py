@@ -9,6 +9,14 @@ call at a time (`call`); requests arriving and cancellations are seen between ro
 A waiting request starts when a session is free: on the free session that holds its conversation (`_choose`: a
 conversation's next turn finds the session of the turn before), else an empty one, else the one idle longest. The
 queue holds at most `max_waiting` requests beyond those running.
+
+With a `pool` (sessions whose caches are backed on demand, `tinyllm.sessions.Pool`), a request starts when its
+session can back its prompt and `reserve` generated tokens; before every step its session is backed as far as the
+step can reach (`runner.reach`). When the pool is short (docs/07, 14.5):
+- idle sessions give their positions up, the one idle longest first; their conversations are forgotten;
+- a waiting request, or a running one that is not the oldest, waits for that rather than take from a running one;
+- the oldest running request takes the positions of younger running requests, the youngest first: they end with
+  an error. Alone and still short (the machine's memory, which other programs share), it ends with an error too.
 """
 
 from __future__ import annotations
@@ -60,10 +68,14 @@ class Engine:
         call: int = 2048,
         device_sampling: bool = True,
         speculative: bool = True,
+        pool: Any = None,
+        reserve: int = 8192,
     ) -> None:
         if not runners:
             raise ValueError("an engine needs at least one session")
         self.runners = list(runners)
+        self.pool = pool  # `tinyllm.sessions.Pool`, or None: every session holds its whole context
+        self.reserve = reserve  # generated tokens a request's session backs when it starts (Gufo's: 8,192)
         first = self.runners[0]
         self.device_sampling = device_sampling
         self.speculative = int(getattr(first, "speculative", 0)) if speculative else 0
@@ -125,11 +137,72 @@ class Engine:
         for a in [a for a in self._running if a.request.id in self._cancelled]:
             self._finish(a, "cancelled")
         prompts = [a for a in self._running if a.fed < len(a.request.prompt)]
-        if prompts:
-            self._step(min(prompts, key=lambda a: (len(a.request.prompt) - a.fed, a.start)))
-        for a in [a for a in self._running if a.fed >= len(a.request.prompt)]:
-            if not a.done:
+        for a in sorted(prompts, key=lambda a: (len(a.request.prompt) - a.fed, a.start)):
+            if not a.done and self._grow(a):  # the shortest prompt that can run
                 self._step(a)
+                break
+        for a in [a for a in self._running if a.fed >= len(a.request.prompt)]:
+            if not a.done and self._grow(a):
+                self._step(a)
+
+    # ---- the pool ----------------------------------------------------------------------------------------------
+
+    def _grow(self, a: _Running) -> bool:
+        """Back the positions `a`'s next step can reach; False: it waits (or ended, `a.done`)."""
+        if self.pool is None:
+            return True
+        r = a.request
+        more = min(self.call, len(r.prompt) - a.fed) if a.fed < len(r.prompt) else 0
+        return self._room(a.index, self.runners[a.index].reach(more), a)
+
+    def _room(self, index: int, end: int, a: _Running | None) -> bool:
+        """Back session `index` to reach `end`, taking positions from idle sessions, and for the oldest running
+        request (`a`) from younger ones. False: the request waits (`a` None: one waiting to start)."""
+        pool = self.pool
+        if self._back(index, end):
+            return True
+        busy = {x.index for x in self._running}
+        idle = [i for i in range(len(self.runners)) if i not in busy and i != index and pool.backed(i)]
+        idle.sort(key=lambda i: self._used[i])
+        spare = sum(pool.held(i) for i in idle)
+        oldest = a is not None and a is min(self._running, key=lambda x: x.start)
+        if oldest or pool.used() - spare + pool.needs(index, end) <= pool.budget:
+            for i in idle:
+                self._reclaim(i, "idle")
+                if self._back(index, end):
+                    return True
+        if not oldest:
+            return False
+        assert a is not None
+        for b in sorted((x for x in self._running if x is not a), key=lambda x: x.start, reverse=True):
+            self._finish(b, "error", error="its session's memory went to an older request")
+            self._reclaim(b.index, "taken")
+            if self._back(index, end):
+                return True
+        self._finish(a, "error", error=f"no memory for positions up to {end}")
+        return False
+
+    def _back(self, index: int, end: int) -> bool:
+        """`pool.grow`, logged when it backs positions."""
+        before, t = self.pool.backed(index), time.perf_counter()
+        if not self.pool.grow(index, end):
+            return False
+        if (after := self.pool.backed(index)) > before:
+            log.info(
+                "session %d backed to %d positions in %.0f ms (%.1f GiB held by all)",
+                index,
+                after,
+                (time.perf_counter() - t) * 1e3,
+                self.pool.used() / 2**30,
+            )
+        return True
+
+    def _reclaim(self, index: int, why: str) -> None:
+        """Forget session `index`'s conversation and free its positions."""
+        held = self.pool.backed(index)
+        self.runners[index].forget()
+        self.pool.release(index)
+        log.info("session %d gave its %d positions up (%s)", index, held, why)
 
     def _drain(self, block: bool) -> None:
         try:
@@ -184,6 +257,16 @@ class Engine:
                 self._finish_waiting(request, sink, "timeout")
             else:
                 index = self._choose(request.prompt, free)
+                if self.pool is not None:
+                    reach = len(request.prompt) + min(request.max_tokens, self.reserve) + 2 * self.call
+                    if not self._room(index, min(reach, self.max_context), None):
+                        if self._running:  # it waits, first in the queue, for a request to end
+                            self._waiting.appendleft((request, sink))
+                            self.metrics.waiting = len(self._waiting)
+                            return
+                        error = f"no memory for {len(request.prompt)} prompt tokens and {self.reserve} more"
+                        self._finish_waiting(request, sink, "error", error)
+                        continue
                 runner = self.runners[index]
                 cached = runner.begin(request.prompt)
                 sampler = Sampler(request.params, request.prompt)
@@ -263,13 +346,13 @@ class Engine:
         if a.generated >= r.max_tokens or a.fed + 1 >= self.max_context:
             self._finish(a, "length")
 
-    def _finish_waiting(self, request: EngineRequest, sink: Sink, reason: str) -> None:
+    def _finish_waiting(self, request: EngineRequest, sink: Sink, reason: str, error: str | None = None) -> None:
         with self._lock:
             self._admitted -= 1
         self._cancelled.discard(request.id)
         queued = time.monotonic() - request.arrival
         self.metrics.record_finish(reason, len(request.prompt), 0, 0, queued, None, e2e=queued)
-        sink(FinishEvent(reason, len(request.prompt), 0, queue_seconds=queued))
+        sink(FinishEvent(reason, len(request.prompt), 0, error=error, queue_seconds=queued))
 
     def _finish(self, a: _Running, reason: str, error: str | None = None) -> None:
         r, now = a.request, time.monotonic()

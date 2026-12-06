@@ -20,6 +20,15 @@ a start where anything is neither a session's nor known to be shared:
 On the host, the session object's attributes that change between calls (`HOST`) are a session's own; its other
 attributes are settings, or scratch written before each call and read before the next (the mapped inputs and
 outputs, the logits array).
+
+The attention caches and the indexer's keys (`DEMAND`, 24.75 KiB a position) are regions backed as a session's
+positions grow (`tinyllm.sessions.regions`, docs/07 14.5); the first session's are made regions too. What they hold
+past a call's rows is read by these kernels only (14.5): the cache stores write the call's rows (a padded call's
+padding rows too); `qsa_block_keys` reads the indexer's keys to the end of the last block the call fills; the
+attention reads keys and values at positions up to its row's, or at 0. `places` reads every program's kernels and
+refuses a start where any other kernel reads these caches, or a copy takes them (`READERS`). A session is backed to
+its position, plus the call, plus one more call (`SessionRunner.reach`) before every call, and a call that would
+reach further is refused (`SessionRunner._guard`).
 """
 
 from __future__ import annotations
@@ -35,6 +44,14 @@ from tinyllm.runner.checkpoints import Checkpoints, Ownership
 
 # the attributes of a session's own tensors, wherever they are in the model
 OWN = ("cache_kv", "cache_kg", "cache_blk", "recurrent_state", "conv_state", "_vh")
+# those backed on demand along their axis of the native context's length: the cache's keys and values, the
+# indexer's raw keys (its block keys, `cache_blk`, have positions on their last axis, ranges of 1 MiB: held whole)
+DEMAND = ("cache_kv", "cache_kg")
+# the kernels that read them (`places` checks every program): the attention's and the block keys'; a kernel that
+# writes them is a cache store, which writes the call's rows (the audit, 14.5)
+READERS = ("qsa_attention", "qsa_attention_group", "qsa_block_keys")
+STEP = 16384  # positions backed at a time: 396 MiB on Qwen4, 2.5 ms a region (14.5)
+FLOOR = 8 << 30  # the machine's memory left free, as the start guard leaves it
 # the places of the buffers the programs share, with block numbers folded (`_fold`)
 SHARED = re.compile(
     r"(weight|bias|_tinyllm_\w+|\.scale|\.packed|freqs_cis|_rope|\.ssm_a|\.table\b|\.rows|_draft_ids|_draft_head"
@@ -145,6 +162,16 @@ def places(session: Any) -> tuple[list[sessions.Place], list[str]]:
     for p in found:
         if len(p.buffers) != 1:
             problems.append(f"{p.shown}: {len(p.buffers)} buffers")
+    # what the kernels do with the caches backed on demand: read by READERS only, written by stores that read nothing
+    demand = {u: _fold(p.shown) for p in found if p.name in DEMAND for u in p.buffers}
+    try:
+        used = sessions.kernels(jits.items(), demand)
+    except ValueError as e:
+        problems.append(f"the programs' kernels could not be read: {e}")
+        used = {}
+    for (name, kernel, access), _ in sorted(used.items()):
+        if not access.startswith(("reads ", "writes ")) or (access.startswith("reads ") and kernel not in READERS):
+            problems.append(f"program {name}: {kernel} {access}, which only {', '.join(READERS)} may")
     if session.speculative and getattr(session, "_forced_verify", False):
         problems.append("a forced verify count is set")
     if getattr(session, "_rotation", None) is not None:
@@ -225,6 +252,21 @@ class SessionRunner(Qwen4Runner):
     def _hold(self) -> None:
         self.contexts.activate(self.index)
 
+    def reach(self, more: int = 0) -> int:
+        """The positions the next call may touch, from where the sequence stands: `more` tokens, a call's padding and
+        one more call (the indexer reads to the end of the last block a call fills; a verify writes its rows, the
+        drafts theirs)."""
+        return min(self.max_context, max(self._fed, len(self.tokens)) + more + 2 * self.chunk)
+
+    def _guard(self, more: int) -> None:
+        """Refuse a call that could reach positions this session has not backed."""
+        pool = self.contexts.pool
+        if pool is not None and pool.backed(self.index) < self.reach(more):
+            raise RuntimeError(
+                f"session {self.index}: a call reaching position {self.reach(more)} with "
+                f"{pool.backed(self.index)} backed"
+            )
+
     @property
     def trace(self) -> Any:
         return self.contexts.host(self.index, "trace")
@@ -239,16 +281,19 @@ class SessionRunner(Qwen4Runner):
 
     def feed(self, tokens: Any, following: int | None = None) -> np.ndarray:
         self._hold()
+        self._guard(len(tokens))
         return super().feed(tokens, following)
 
     def feed_sampled(self, token: int, params: Any) -> np.ndarray:
         self._hold()
+        self._guard(0)
         return super().feed_sampled(token, params)
 
     def feed_speculative(
         self, token: int, params: Any, copy: Any = None, verify: int | None = None, draws: Any = None
     ) -> tuple[np.ndarray, int]:
         self._hold()
+        self._guard(0)
         return super().feed_speculative(token, params, copy, verify, draws)
 
     @property
@@ -263,20 +308,75 @@ class SessionRunner(Qwen4Runner):
         raise RuntimeError("the sessions' runners are made after the model's runner has warmed up")
 
 
+def available() -> int:
+    """The machine's free memory (MemAvailable): the GPU's memory is the machine's here."""
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) << 10
+    raise RuntimeError("no MemAvailable in /proc/meminfo")
+
+
+def region(session: Any, kfd: Any) -> Any:
+    """The factory of `Contexts`: a region for a place of `DEMAND`, along its axis of the native context."""
+    from tinyllm.sessions import regions
+
+    def make(place: sessions.Place) -> Any:
+        if place.name not in DEMAND:
+            return None
+        t = getattr(place.owner, place.name)
+        axes = [i for i, n in enumerate(t.shape) if int(n) == session.max_context]
+        if len(axes) != 1:
+            raise ValueError(f"{place.shown}: no single axis of {session.max_context} positions in {t.shape}")
+        return regions.Region(kfd, tuple(int(n) for n in t.shape), t.dtype, axes[0])
+
+    return make
+
+
 def build(runner: Qwen4Runner, count: int) -> tuple[sessions.Contexts, list[SessionRunner]]:
     """`count` sessions over a warmed-up runner's session object, and a runner for each; the first session is the
-    one the runner held (its tensors, its checkpoint slots)."""
+    one the runner held (its tensors, its checkpoint slots). The caches of every session are regions (`DEMAND`),
+    and the pool backs them within the memory left: what is available now, less the 8 GiB floor and the checkpoint
+    slots the sessions have yet to make. The first session backs its first positions (the zeroing kernels compile)."""
+    import time
+
     session = runner.session
+    t = time.perf_counter()
     found, problems = places(session)
+    checked = time.perf_counter() - t
     if problems:
         raise ValueError("the sessions cannot share this model's programs:\n  " + "\n  ".join(problems))
     host = tuple(n for n in HOST if hasattr(session, n))
     from tinygrad import Device
 
-    from tinyllm.tg import default_device
+    from tinyllm.sessions import regions
+    from tinyllm.tg import default_device, synchronize
 
-    allocator = Device[default_device()].allocator
+    device = default_device()
+    allocator = Device[device].allocator
+    runner.forget()  # nothing the warm-up wrote is kept: the first session's caches become empty regions
     contexts = sessions.Contexts(
-        session, session.programs.jits, found, host, fresh(session), before(session), count, allocator.free_cache
+        session,
+        session.programs.jits,
+        found,
+        host,
+        fresh(session),
+        before(session),
+        count,
+        allocator.free_cache,
+        region(session, regions.Kfd(device)),
     )
+    contexts.seconds["check"] = checked
+    synchronize()
+    import gc
+
+    gc.collect()  # the first session's own tensors there, in any cycle, before the memory left is read
+    allocator.free_cache()
+    slots = session.checkpoints * session.checkpoint_bytes
+    pending = sum(slots for i in range(count) if not contexts.host(i, "_slots"))
+    budget = available() - FLOOR - pending
+    contexts.pool = sessions.Pool(contexts.regions, STEP, budget, available, FLOOR, synchronize)
+    if not contexts.pool.grow(0, STEP):
+        raise MemoryError(f"no room for {STEP} positions: {budget >> 20} MiB above the floor")
+    synchronize()
     return contexts, [SessionRunner(runner, contexts, i) for i in range(count)]

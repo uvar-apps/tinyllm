@@ -141,16 +141,30 @@ def main(args: argparse.Namespace, path: Path) -> int:
         size = session.checkpoint_bytes / 2**20
         log.info("%d state checkpoints of %.0f MiB for prompt reuse", runner.checkpoints.slots, size)
 
+    pool = contexts.pool
+    assert pool is not None
     log.info(
-        "%d sessions in %.1fs: %d tensors of %.1f GiB each; %d programs copied, sharing arenas of %.1f GiB",
+        "%d sessions in %.1fs (%s): %d tensors each, %.1f GiB held and %d regions of %.1f GiB backed as positions "
+        "are reached; %d programs copied, sharing arenas of %.1f GiB",
         args.sessions,
         built,
+        ", ".join(f"{stage} {seconds:.1f}s" for stage, seconds in contexts.seconds.items()),
         len(contexts.places),
         contexts.bytes(0) / 2**30,
+        len(contexts.regions[0]),
+        contexts.bytes(0, regions=True) / 2**30,
         len(contexts.programs),
         contexts.arena_bytes / 2**30,
     )
-    engine = Engine(runners, max_waiting=args.max_waiting, call=chunk)
+    log.info(
+        "the sessions' positions: %.1f GiB, %d positions at %.2f KiB each (the native context is %d), %d at a time",
+        pool.budget / 2**30,
+        pool.budget // pool.per_position,
+        pool.per_position / 1024,
+        runner.max_context,
+        pool.step,
+    )
+    engine = Engine(runners, max_waiting=args.max_waiting, call=chunk, pool=pool)
     name = args.name or str(runner.kv.get("general.name") or path.stem)
     config = ServerConfig(name, runner.max_context, sampling_defaults(runner.kv), args.api_key, args.queue_timeout)
     app = create_app(EngineClient(engine), tokenizer, template, config)  # type: ignore[arg-type]
