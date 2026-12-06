@@ -104,8 +104,16 @@ def main(args: argparse.Namespace) -> int:
     path = find_model(args.model)
     from tinyllm import qwen4
 
+    if args.sessions < 1:
+        raise SystemExit(f"--sessions: at least 1, not {args.sessions}")
     if qwen4.handles(path):  # Qwen4-35B-A3B runs on code of its own (tinyllm.qwen4); every other model on this
+        if args.sessions > 1:  # sessions taking turns (tinyllm.sessions)
+            from tinyllm.sessions import serve as sessions_serve
+
+            return sessions_serve.main(args, path)
         return qwen4.run(args, path)
+    if args.sessions != 1:
+        raise SystemExit(f"{path.name}: --sessions is for Qwen4-35B-A3B only")
     arch = architecture(path)
     chunk = args.chunk or ARCH_CHUNK.get(arch, DEFAULT_CHUNK)
     beam = args.beam if args.beam is not None else ARCH_BEAM.get(arch, 0)
@@ -288,6 +296,12 @@ def add_parser(sub: Any) -> None:
         "--max-waiting", type=int, default=16, help="queued requests beyond which 429 (default: %(default)s)"
     )
     sp.add_argument("--queue-timeout", type=float, default=None, help="seconds a request may wait before it starts")
+    sp.add_argument(
+        "--sessions",
+        type=int,
+        default=1,
+        help="requests running at once, each with state of its own, taking turns (Qwen4-35B-A3B; default: 1)",
+    )
     sp.add_argument("--no-chat-template", action="store_true", help="serve /v1/completions only")
     sp.add_argument(
         "--speculative",

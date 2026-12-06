@@ -1,0 +1,193 @@
+"""Sessions taking turns (`tinyllm.sessions`): the engine's scheduling and session choice with predictable runners,
+and the session attributes the host code changes between calls, all classified."""
+
+from __future__ import annotations
+
+import ast
+import queue
+import threading
+import time
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+
+import numpy as np
+import pytest
+from fakes import CountingRunner, SpecCountingRunner
+
+from tinyllm.engine.core import EngineRequest, Event, FinishEvent, TokenEvent
+from tinyllm.engine.sampling import SamplingParams
+from tinyllm.sessions.engine import Engine
+
+GREEDY = SamplingParams(temperature=0)
+SRC = Path(__file__).resolve().parent.parent / "src" / "tinyllm"
+
+
+class LoggedRunner(CountingRunner):
+    """A CountingRunner that notes each feed in a log shared by the sessions: (session, tokens fed)."""
+
+    def __init__(self, index: int, log: list[tuple[int, int]], **kwargs: object) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        self.index, self.log = index, log
+        self.reused = 0
+
+    def begin(self, tokens: Sequence[int]) -> int:
+        start = super().begin(tokens)
+        self.reused = start
+        return start
+
+    def feed(self, tokens: Sequence[int], following: int | None = None) -> np.ndarray:
+        self.log.append((self.index, len(tokens)))
+        return super().feed(tokens, following)
+
+
+def _start(engine: Engine) -> threading.Thread:
+    thread = threading.Thread(target=engine.run, daemon=True)
+    thread.start()
+    return thread
+
+
+def _stop(engine: Engine, thread: threading.Thread) -> None:
+    engine.stop()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+
+
+@pytest.fixture
+def two() -> Iterator[tuple[Engine, list[tuple[int, int]]]]:
+    log: list[tuple[int, int]] = []
+    engine = Engine([LoggedRunner(i, log, delay=0.005) for i in range(2)], max_waiting=2, call=4)
+    thread = _start(engine)
+    yield engine, log
+    _stop(engine, thread)
+
+
+def _collect(events: queue.Queue[Event], timeout: float = 10) -> tuple[list[int], FinishEvent]:
+    tokens = []
+    while True:
+        event = events.get(timeout=timeout)
+        if isinstance(event, FinishEvent):
+            return tokens, event
+        assert isinstance(event, TokenEvent)
+        tokens.append(event.token)
+
+
+def _submit(engine: Engine, request: EngineRequest) -> queue.Queue[Event]:
+    events: queue.Queue[Event] = queue.Queue()
+    assert engine.submit(request, events.put)
+    return events
+
+
+def test_two_requests_run_at_once_each_on_its_session(two: tuple[Engine, list[tuple[int, int]]]) -> None:
+    engine, log = two
+    a = _submit(engine, EngineRequest("a", list(range(10)), GREEDY, max_tokens=30))
+    b = _submit(engine, EngineRequest("b", list(range(100, 106)), GREEDY, max_tokens=30))
+    (ta, da), (tb, db) = _collect(a), _collect(b)
+    assert ta == list(range(10, 40)) and tb == list(range(106, 136))
+    assert (da.reason, db.reason) == ("length", "length")
+    # both decoded at once: their one-token calls interleave
+    steps = [i for i, n in log if n == 1]
+    first_b, last_a = steps.index(1), len(steps) - 1 - steps[::-1].index(0)
+    assert first_b < last_a
+
+
+def test_a_short_prompt_runs_before_the_next_call_of_a_long_one(two: tuple[Engine, list[tuple[int, int]]]) -> None:
+    engine, log = two
+    long = _submit(engine, EngineRequest("long", list(range(80)), GREEDY, max_tokens=2))  # 20 calls of 4
+    deadline = time.monotonic() + 5
+    while sum(1 for i, _ in log if i == 0) < 3 and time.monotonic() < deadline:
+        time.sleep(0.001)
+    arrived = len(log)
+    short = _submit(engine, EngineRequest("short", list(range(200, 210)), GREEDY, max_tokens=2))  # 3 calls
+    _, done = _collect(short)
+    _collect(long)
+    assert done.reason == "length"
+    after = log[arrived:]
+    own = [k for k, (i, _) in enumerate(after) if i == 1]
+    # the short prompt's three calls and its first decode step, after at most the long prompt's call in flight
+    # and one more that may have started before the request was seen
+    assert own[0] <= 2 and own[2] - own[0] == 2
+
+
+def test_a_follow_up_turn_finds_its_session_after_a_side_request(two: tuple[Engine, list[tuple[int, int]]]) -> None:
+    engine, _ = two
+    turn = list(range(20, 40))
+    tokens, done = _collect(_submit(engine, EngineRequest("t1", turn, GREEDY, max_tokens=5)))
+    assert done.cached_tokens == 0
+    _, side = _collect(_submit(engine, EngineRequest("side", [7, 7, 7], GREEDY, max_tokens=3)))
+    assert side.cached_tokens == 0
+    # the next turn holds the reply but its last token (sampled, never fed), then new text
+    _, done = _collect(_submit(engine, EngineRequest("t2", turn + tokens + [1, 2, 3], GREEDY, max_tokens=2)))
+    assert done.cached_tokens == len(turn) + len(tokens) - 1
+
+
+def test_the_queue_holds_max_waiting_beyond_the_sessions() -> None:
+    engine = Engine([CountingRunner(), CountingRunner()], max_waiting=1, call=4)  # not running: nothing starts
+    for i in range(3):
+        assert engine.submit(EngineRequest(str(i), [1], GREEDY), lambda e: None)
+    assert not engine.submit(EngineRequest("x", [1], GREEDY), lambda e: None)
+
+
+def test_cancel_a_running_request_leaves_the_other(two: tuple[Engine, list[tuple[int, int]]]) -> None:
+    engine, _ = two
+    a = _submit(engine, EngineRequest("a", [1, 2], GREEDY, max_tokens=10_000))
+    b = _submit(engine, EngineRequest("b", [5, 6], GREEDY, max_tokens=20))
+    assert isinstance(a.get(timeout=5), TokenEvent)
+    engine.cancel("a")
+    _, done_a = _collect(a)
+    tokens_b, done_b = _collect(b)
+    assert done_a.reason == "cancelled" and done_b.reason == "length" and tokens_b == list(range(7, 27))
+
+
+def test_speculative_cycles_on_two_sessions() -> None:
+    runners = [SpecCountingRunner(speculative=3, wrong=frozenset({12, 40})) for _ in range(2)]
+    engine = Engine(runners, call=4)
+    thread = _start(engine)
+    try:
+        a = _submit(engine, EngineRequest("a", list(range(10)), GREEDY, max_tokens=40))
+        b = _submit(engine, EngineRequest("b", list(range(50, 60)), GREEDY, max_tokens=40))
+        (ta, _), (tb, _) = _collect(a), _collect(b)
+    finally:
+        _stop(engine, thread)
+    assert ta == list(range(10, 50)) and tb == list(range(60, 100))
+    assert all(r.cycles for r in runners)
+
+
+# ---- the session object's host attributes ----------------------------------------------------------------------
+
+
+def _changed(path: Path, classes: set[str]) -> set[str]:
+    """Attributes of `self` that methods of `classes` other than the constructors rebind or change in place."""
+    tree = ast.parse(path.read_text())
+    out: set[str] = set()
+    mutators = {"append", "extend", "clear", "pop", "insert", "remove", "update", "add", "discard"}
+    for cls in (n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in classes):
+        for fn in (n for n in cls.body if isinstance(n, ast.FunctionDef)):
+            if fn.name in ("__init__", "_init_speculative"):
+                continue
+            for node in ast.walk(fn):
+                targets: list[ast.expr] = []
+                if isinstance(node, ast.Assign):
+                    targets = list(node.targets)
+                elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+                    targets = [node.target]
+                elif isinstance(node, ast.Delete):
+                    targets = list(node.targets)
+                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in mutators:
+                    targets = [node.func.value]
+                for target in targets:
+                    for t in ast.walk(target):
+                        if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
+                            out.add(t.attr)
+    return out
+
+
+def test_every_session_attribute_changed_between_calls_is_classified() -> None:
+    import tinyllm.tg  # noqa: F401  (chooses tinygrad's device before Qwen4's modules import tinygrad)
+    from tinyllm.sessions import qwen4 as s_qwen4
+
+    changed = _changed(SRC / "tg" / "upstream.py", {"UpstreamSession"})
+    changed |= _changed(SRC / "qwen4" / "tg" / "session.py", {"Qwen4Session"})
+    # written before a call and read before the next; settings and objects whose attributes `places` covers
+    scratch = {"_decode_in", "_io", "_logits_host", "_sampled_host", "_prefetcher", "_inputs", "_input_ids", "model"}
+    scratch |= {"_forced_verify"}  # set and cleared inside one `speculate`
+    assert changed - set(s_qwen4.HOST) - scratch == set()
