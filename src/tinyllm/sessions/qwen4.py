@@ -336,9 +336,10 @@ def region(session: Any, kfd: Any) -> Any:
 def build(runner: Qwen4Runner, count: int) -> tuple[sessions.Contexts, list[SessionRunner]]:
     """`count` sessions over a warmed-up runner's session object, and a runner for each; the first session is the
     one the runner held (its tensors, its checkpoint slots). The caches of every session are regions (`DEMAND`),
-    and the pool backs them within the memory left: what is available now, less the 8 GiB floor and the checkpoint
-    slots the sessions have yet to make. Each session backs its first STEP positions and captures its zeroing
-    program (`tinyllm.sessions.regions.Zeroing`), so that a later backing replays it."""
+    and the pool backs them within the memory left: what is available now, less the 8 GiB floor, the checkpoint
+    slots the sessions have yet to make and the n-gram layer's host slots. Each session backs its first STEP
+    positions and captures its zeroing program (`tinyllm.sessions.regions.Zeroing`), so that a later backing replays
+    it."""
     import time
 
     session = runner.session
@@ -375,7 +376,12 @@ def build(runner: Qwen4Runner, count: int) -> tuple[sessions.Contexts, list[Sess
     allocator.free_cache()
     slots = session.checkpoints * session.checkpoint_bytes
     pending = sum(slots for i in range(count) if not contexts.host(i, "_slots"))
-    budget = available() - FLOOR - pending
+    # the n-gram layer's host slots, one a position up to the native context, shared: their pages are committed as
+    # positions are reached (1.13 GiB at 1,048,576), so they are counted as taken now
+    ple = session._ple
+    view = getattr(ple.table, "_view", None) if ple is not None else None
+    rows = int(view.nbytes) if view is not None else 0
+    budget = available() - FLOOR - pending - rows
     pool = contexts.pool = sessions.Pool(contexts.regions, STEP, budget, available, FLOOR, synchronize, regions.Zeroing)
     for i in range(count):
         if not pool.grow(i, STEP):

@@ -314,9 +314,9 @@ def kernels(
                 raise ValueError(f"{name}: {len(mine)} kernel argument buffers for {len(progs)} kernels")
             for ka in mine:
                 # one pointer a dispatch, in the order of the commands (kernels with the same arguments share a slice)
-                found = sorted(pointers.pop(ka))
-                dispatched = [(at, n) for _, _, at, n in found]
-                if len(dispatched) != len(progs) or len({where for where, *_ in found}) > 1:
+                pointed = sorted(pointers.pop(ka))
+                dispatched = [(at, n) for _, _, at, n in pointed]
+                if len(dispatched) != len(progs) or len({where for where, *_ in pointed}) > 1:
                     raise ValueError(f"{name}: {len(dispatched)} dispatches for {len(progs)} kernels, or two queues")
                 spans = sorted(set(dispatched))
                 if any(a + n > b for (a, n), (b, _) in itertools.pairwise(spans)):
