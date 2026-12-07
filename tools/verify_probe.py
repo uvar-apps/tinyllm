@@ -79,6 +79,10 @@ def main() -> int:
     ap.add_argument("--chars", type=int, default=9000, help="characters of each prompt")
     ap.add_argument("--time", type=int, default=30, help="timed cycles after the comparisons")
     ap.add_argument("--drafts", type=int, default=None, help="drafts a batched cycle (default: the session's K)")
+    ap.add_argument("--same", action="store_true", help="the teacher-forced pass again in the same order too")
+    ap.add_argument(
+        "--layers", action="store_true", help="only: where a moved session's rows first differ, stage by stage"
+    )
     args = ap.parse_args()
     counts = [int(c) for c in args.rows.split(",")]
     if max(counts) > args.sessions:
@@ -104,6 +108,7 @@ def main() -> int:
     from tinyllm.sessions import qwen4 as s_qwen4
     from tinyllm.sessions import qwen4_batch as qb
     from tinyllm.sessions import qwen4_verify as qv
+    from tinyllm.sessions.rows_alike import rows_alike
     from tinyllm.tg import ngram as tl_ngram
     from tinyllm.tg import synchronize
     from tinyllm.tg.sampler import OUTPUT, PARAMS
@@ -349,8 +354,9 @@ def main() -> int:
         for i in rows:
             prefill(i)
         last = [ref_first[i] for i in rows]
-        for _ in range(2):
-            last = cycle(rows, last)[0]
+        with rows_alike():  # as `VerifyBatch.capture` builds them
+            for _ in range(2):
+                last = cycle(rows, last)[0]
         draft, verify, _, _ = make(B)
         assert draft.captured is not None and verify.captured is not None
         print(f"B={B}: draft and verify programs traced and captured in {time.perf_counter() - t:.1f}s", flush=True)
@@ -484,29 +490,109 @@ def main() -> int:
         print(f"B={len(rows)}: {args.cycles} cycles a session against C1", flush=True)
         return last
 
+    def differences(first: dict[int, list[Any]], second: dict[int, list[Any]]) -> tuple[dict[int, bool], dict, str]:
+        """Each session both passes ran: whether its results are identical over the calls both made, those counts,
+        and where the first difference of each differing session lies (call, row, fields, largest difference)."""
+        both = sorted(set(first) & set(second))
+        # the calls both passes made (a pass ends when one of its sessions reaches the end of its text)
+        common = {i: min(len(first[i]), len(second[i])) for i in both}
+        same, notes = {}, []
+        for i in both:
+            same[i] = True
+            for c, (x, y) in enumerate(zip(first[i][: common[i]], second[i][: common[i]], strict=True)):
+                if np.array_equal(x[0], y[0]) and x[1] == y[1]:
+                    continue
+                same[i] = False
+                rows_off = sorted({int(r) for r in np.argwhere(x[0] != y[0])[:, 0]})
+                fields = sorted({int(f) for f in np.argwhere(x[0] != y[0])[:, 1]})
+                gap = float(np.max(np.abs(x[0].astype(np.float64) - y[0].astype(np.float64))))
+                notes.append(
+                    f"session {i}: call {c} first, rows {rows_off}, fields {fields[:8]}, largest {gap:.3e}, "
+                    f"n {x[1]}/{y[1]}"
+                )
+                break
+        return same, common, "; ".join(notes)
+
+    def layers(rows: list[int]) -> dict[tuple[Any, ...], dict[int, np.ndarray]]:
+        """The verify's forward run step by step outside a program, on each session's prompt and the text's next R
+        tokens: each session's rows after each block's n-gram layer, mixer and feed-forward, and the logits."""
+        from tinygrad import Tensor, dtypes
+        from tinygrad.llm.model import GatedDeltaNetBlock
+
+        B = len(rows)
+        for i in rows:
+            prefill(i)
+        verify_rows = [[int(t) for t in following[i][:R]] for i in rows]
+        before(rows)
+        write_rows(rows, verify_rows)
+        sessions = qb.rows_from(keys, [t for i in rows for t in state_inputs[i]])
+        positions = [vpos[b].bind(int(get(i, "pos"))) for b, i in enumerate(rows)]
+        tokens = Tensor([[t for toks in verify_rows for t in toks]], dtype=dtypes.int32)
+        model, back, P = session.model, qv.Rollback(R), qv.padded(B * R)
+        x = qv._pad_rows(qv._embed(model, tokens).float(), P)
+        x = x.unsqueeze(2).expand(1, P, model.config.hc.count, x.shape[-1]).contiguous().realize()
+        out: dict[tuple[Any, ...], dict[int, np.ndarray]] = {}
+
+        def keep(name: tuple[Any, ...], t: Tensor) -> None:
+            a = t.numpy()
+            out[name] = {i: a[0, b * R : (b + 1) * R].copy() for b, i in enumerate(rows)}
+
+        for li, block in enumerate(model.blk):
+            if hasattr(block, "ple"):
+                x = (x + qv._ple(block.ple, x, sessions, positions, R, slot, back)).contiguous().realize()
+                keep((li, "ple"), x)
+            is_delta = isinstance(block, GatedDeltaNetBlock)
+
+            def attend(h: Tensor, block: Any = block, is_delta: bool = is_delta) -> tuple[Tensor, None]:
+                h = block.attn_norm(h)
+                if is_delta:
+                    return qv._delta(block, h, sessions, positions, R, back), None
+                return qv.attention(block, h, sessions, positions, R), None
+
+            x = block.hc_attn(x, attend)[0].contiguous().realize()
+            keep((li, "delta" if is_delta else "attention"), x)
+            ffn = block.hc_ffn(x, lambda h, block=block: (block._feed_forward(block.ffn_norm(h), None), None))
+            x = ffn[0].contiguous().realize()
+            keep((li, "feed-forward"), x)
+        keep(("head",), qv.head(model, x).reshape(1, P, -1).realize())
+        return out
+
+    if args.layers:
+        for B in counts:
+            rows = list(range(B))
+            other = [(i + 1) % args.sessions for i in rows][::-1]
+            first, second = layers(rows), layers(other)
+            for i in sorted(set(rows) & set(other)):
+                where = "identical at every stage"
+                for name in first:
+                    a, b = first[name][i], second[name][i]
+                    if not np.array_equal(a, b):
+                        off = sorted({int(r) for r in np.argwhere(a != b)[:, 0]})
+                        gap = float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64))))
+                        where = f"first differs at {name}: rows {off}, largest {gap:.3e} (of {np.max(np.abs(a)):.3e})"
+                        break
+                print(f"B={B}: session {i} at places {rows.index(i)} and {other.index(i)}: {where}", flush=True)
+        return 0
+
     for B in counts:
         rows = list(range(B))
         capture(B)
         first = teacher(rows)
+        if args.same:
+            same, common, notes = differences(first, teacher(rows))
+            print(f"B={B}: the same sessions in the same places again, identical {same} over {common} {notes}")
         other = [(i + 1) % args.sessions for i in rows][::-1]
         if other != rows:
             second = teacher(other)
-            both = sorted(set(first) & set(second))
-            # the calls both passes made (a pass ends when one of its sessions reaches the end of its text)
-            common = {i: min(len(first[i]), len(second[i])) for i in both}
-            same = {
-                i: all(
-                    np.array_equal(x[0], y[0]) and x[1] == y[1]
-                    for x, y in zip(first[i][: common[i]], second[i][: common[i]], strict=True)
-                )
-                for i in both
-            }
-            moved = {i: (rows.index(i), other.index(i)) for i in both}
+            same, common, notes = differences(first, second)
+            moved = {i: (rows.index(i), other.index(i)) for i in same}
             print(
                 f"B={B}: a session in another place beside others, results identical {same} over its first "
-                f"{common} calls (places {moved})"
+                f"{common} calls (places {moved}) {notes}"
             )
         last = against_c1(rows)
+        if not args.time:
+            continue
         timing: list[list[float]] = []
         produced = []
         for _ in range(args.time):

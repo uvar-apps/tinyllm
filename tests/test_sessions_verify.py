@@ -22,22 +22,40 @@ K = 2
 
 class FakeVerifyBatch:
     """`tinyllm.sessions.qwen4_verify_step.VerifyBatch` over speculative fakes: a cycle of B sessions runs each
-    session's own cycle as `feed_speculative` would, noting the sessions."""
+    session's own cycle of `K[B]` drafts as `feed_speculative` would, noting the sessions and the drafts."""
 
-    def __init__(self, runners: Sequence[SpecCountingRunner], counts: list[int] | None = None) -> None:
-        self.runners, self.first, self.most, self.K, self.R = list(runners), 2, 8, K, K + 1
+    def __init__(
+        self,
+        runners: Sequence[SpecCountingRunner],
+        counts: list[int] | None = None,
+        drafts: dict[int, int] | None = None,
+    ) -> None:
+        self.runners, self.first, self.most = list(runners), 2, 8
         self.counts = list(range(2, min(8, len(runners)) + 1)) if counts is None else counts
+        self.K = {B: (drafts or {}).get(B, K) for B in self.counts}
+        self.R = max((k + 1 for k in self.K.values()), default=K + 1)
         self.calls: list[list[int]] = []
+        self.drafted = 0  # drafts of the batched cycles, over all sessions
         self.fail = False
 
     def cycle(self, rows: Sequence[int], tokens: Sequence[int], params: Sequence[Any]) -> list[tuple[np.ndarray, int]]:
         assert len(rows) in self.counts
-        assert all(len(p) == self.R for p in params)
-        assert all(len(self.runners[i].tokens) + self.R < self.runners[i].max_context for i in rows)  # fits
+        k = self.K[len(rows)]
+        assert all(len(p) == k + 1 for p in params)
+        assert all(len(self.runners[i].tokens) + k + 1 < self.runners[i].max_context for i in rows)  # fits
         if self.fail:
             raise RuntimeError("device fault")
         self.calls.append(list(rows))
-        return [self.runners[i].feed_speculative(t, p) for i, t, p in zip(rows, tokens, params, strict=True)]
+        self.drafted += k * len(rows)
+        out = []
+        for i, t, p in zip(rows, tokens, params, strict=True):
+            runner = self.runners[i]
+            own, runner.speculative = runner.speculative, k
+            try:
+                out.append(runner.feed_speculative(t, p))
+            finally:
+                runner.speculative = own
+        return out
 
 
 def _runners(n: int, **kwargs: Any) -> list[SpecCountingRunner]:
@@ -51,8 +69,9 @@ def _run(
     counts: list[int] | None = None,
     fail: bool = False,
     params: Sequence[SamplingParams] | None = None,
+    drafts: dict[int, int] | None = None,
 ) -> tuple[list[tuple[list[int], FinishEvent]], FakeVerifyBatch]:
-    batch = FakeVerifyBatch(runners, counts)
+    batch = FakeVerifyBatch(runners, counts, drafts)
     batch.fail = fail
     engine = VerifyEngine(runners, batch, max_waiting=8, call=4)
     sinks = []
@@ -140,6 +159,17 @@ def test_nine_decoding_requests_take_two_cycles_a_round() -> None:
         assert tokens == _counting(prompt, 120)
     sizes = [len(rows) for rows in batch.calls]
     assert max(sizes) <= 8 and any(sorted(pair) == [4, 5] for pair in itertools.pairwise(sizes))
+
+
+def test_a_cycle_drafts_as_many_as_its_count_of_sessions_takes() -> None:
+    prompts = _prompts(3)
+    runners = _runners(3, wrong=frozenset(range(0, 300, 4)))
+    results, batch = _run(runners, prompts, max_tokens=60, drafts={2: 1, 3: 3})
+    for prompt, (tokens, _) in zip(prompts, results, strict=True):
+        assert tokens == _counting(prompt, 60)
+    assert any(len(rows) == 3 for rows in batch.calls)
+    own = sum(len(r.cycles) for r in runners) - sum(len(rows) for rows in batch.calls)  # cycles alone, of K drafts
+    assert sum(done.drafted or 0 for _, done in results) == batch.drafted + K * own
 
 
 def test_a_failing_batched_cycle_ends_its_requests_with_an_error() -> None:

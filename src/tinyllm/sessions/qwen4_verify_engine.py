@@ -81,7 +81,8 @@ class VerifyEngine(Engine):
 
     def _cycle(self, group: list[_Running]) -> None:
         """One batched cycle of `group`'s requests (as many as one of the batch's programs takes)."""
-        R, K = self.batch.R, self.batch.K
+        K = self.batch.K[len(group)]  # drafts a session in a cycle of this many
+        R = K + 1
         params = [a.sampler.device_rows(R) for a in group]
         tokens = [a.last for a in group]
         assert all(t is not None for t in tokens)

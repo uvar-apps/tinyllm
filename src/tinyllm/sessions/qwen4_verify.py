@@ -36,8 +36,9 @@ experts), go through the shared part only, and are dropped: what touches a sessi
 
 A row's bits must not depend on its place in the call, as in C3: the custom kernels that touch a session's state run
 a session at a time, the per-row arithmetic beside them runs once over all the rows on searched kernels that keep
-rows alike or on C3's kernels of fixed code, and each row's sampler and top-k read a copy of its own logits. Decision
-3 of docs/07: a request's text may depend on how many requests decode beside it.
+rows alike or on C3's kernels of fixed code. The sampler too (`_sample_rows`): the log-sum-exp and the draw run once
+over all the rows, and only the top-k (exact) a row at a time. Decision 3 of docs/07: a request's text may depend on
+how many requests decode beside it.
 
 Nothing here is model code that a session's own calls run: this module reads the model's modules and the sessions'
 tensors, and its programs are its own.
@@ -67,7 +68,7 @@ from tinyllm.tg.kernels import deltafuse
 from tinyllm.tg.kernels import hc as tl_hc
 from tinyllm.tg.kernels import qsa as tl_qsa
 from tinyllm.tg.kernels.topk import topk
-from tinyllm.tg.sampler import PARAMS, sample_row
+from tinyllm.tg.sampler import CANDIDATES, PARAMS
 
 # what the programs take of a session: C3's, and what the MTP block reads of the last verify
 STATE = (*qb.STATE, "_vh")
@@ -409,10 +410,40 @@ def commit(back: Rollback, n: Tensor, positions: Sequence[Any], vhs: Sequence[Te
     return writes
 
 
+def _draw_rows(vals: Tensor, ids: Tensor, params: Tensor) -> Tensor:
+    """`tinyllm.tg.sampler._draw` for N rows at once: vals and ids (N, CANDIDATES), params (N, PARAMS); (N,) the
+    tokens, each row's in that function's order of operations."""
+    temperature, top_k, top_p, min_p, u = (params[:, i : i + 1] for i in range(PARAMS))
+    positions = Tensor.arange(CANDIDATES).to(vals.device).reshape(1, CANDIDATES)
+    scaled = (vals - vals[:, :1]) / temperature.maximum(1e-6)
+    p = scaled.exp() * (positions < top_k).float()
+    p = p / p.sum(1, keepdim=True)
+    cum = p.cumsum(1)
+    keep = ((cum - p) < top_p) & (p >= min_p * p[:, :1])  # the smallest prefix reaching top_p; at least the first
+    q = p * keep.float()
+    q = q / q.sum(1, keepdim=True)
+    choice = (q.cumsum(1) <= u).cast(dtypes.int32).sum(1, keepdim=True).minimum(CANDIDATES - 1)
+    return (positions == choice).where(ids, 0).sum(1)
+
+
+def _sample_rows(logits: Tensor, params: Tensor) -> Tensor:
+    """`tinyllm.tg.sampler.sample_row` of N rows, (N, OUTPUT): logits (N, vocab), params (N, PARAMS). The log-sum-exp
+    and the draw run once over all the rows: with a row's own kernels (`sample_row` on each row), the first row's
+    log-sum-exp came out 1 ulp apart from the other rows' at 6 sessions. The top-k (a custom kernel, exact) runs a
+    row at a time."""
+    N = int(logits.shape[0])
+    rows = logits.float()
+    lse = rows.logsumexp(1)
+    found = [topk(rows[i], CANDIDATES) for i in range(N)]
+    vals, ids = Tensor.stack(*(v for v, _ in found)), Tensor.stack(*(i for _, i in found))
+    token = _draw_rows(vals, ids, params)
+    return Tensor.cat(token.float().reshape(N, 1), lse.reshape(N, 1), vals, ids.float(), dim=1)
+
+
 def verify_function(session: Any, keys: Sequence[tuple[int, str]], table: int, B: int, R: int) -> Any:
     """The verify program of B sessions, R rows each: (io_in, io_out, the sessions' tensors at `keys`, B positions).
     io_in (B R (PARAMS + 1),): each row's sampler settings, then its token (the last token, then the K drafts);
-    io_out (B R OUTPUT + B,): each row's `sample_row`, then each session's n."""
+    io_out (B R OUTPUT + B,): each row's `sample_row` (`_sample_rows`), then each session's n."""
     model, per = session.model, len(keys)
     vh_key = (id(session), "_vh")
 
@@ -423,12 +454,7 @@ def verify_function(session: Any, keys: Sequence[tuple[int, str]], table: int, B
         positions = rest[per * B :]
         h, back = verify(model, rows, tokens, positions, R, table)
         logits = head(model, h)  # (B R, vocab)
-        samples = Tensor.stack(
-            *(
-                sample_row(logits[i : i + 1].contiguous(), grid[i // R, i % R, :PARAMS].contiguous())
-                for i in range(B * R)
-            )
-        )  # (B R, OUTPUT)
+        samples = _sample_rows(logits[: B * R], grid[:, :, :PARAMS].reshape(B * R, PARAMS))  # (B R, OUTPUT)
         n = Tensor.stack(
             *(spec.leading_matches(samples[b * R : (b + 1) * R, 0], grid[b, 1:, PARAMS]) for b in range(B))
         )

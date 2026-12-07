@@ -3,7 +3,8 @@ sessions, and a cycle of B sessions' requests with the host's work a cycle does 
 
 A cycle of B sessions takes two programs, as a one-session cycle with the n-gram layer does
 (`UpstreamSession.speculate`):
-- the draft program (`qwen4_verify.draft_function`): each session's K drafts from the MTP block;
+- the draft program (`qwen4_verify.draft_function`): each session's K drafts from the MTP block, K by the count of
+  sessions (`DRAFTS`);
 - between them the host writes each session's verify rows (its last token and its drafts) into its n-gram history,
   and their n-gram rows into the call's slots of the host table;
 - the verify program (`qwen4_verify.verify_function`): each session's K + 1 rows through the model, sampled on the
@@ -26,6 +27,7 @@ own programs, and those activate it.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import time
 from collections.abc import Sequence
@@ -38,6 +40,7 @@ from tinygrad.llm.gguf import GGUFPackedTable
 from tinyllm.runner.upstream import TRACE_KEEP
 from tinyllm.sessions import qwen4_batch as qb
 from tinyllm.sessions import qwen4_verify as qv
+from tinyllm.sessions.rows_alike import rows_alike
 from tinyllm.tg import ngram as tl_ngram
 from tinyllm.tg import programs as tl_programs
 from tinyllm.tg import synchronize
@@ -46,15 +49,18 @@ from tinyllm.tg.upstream import StepRecord, UpstreamSession, _mapped
 
 FIRST = 2  # the fewest decoding requests that take batched cycles; fewer take C1's
 MOST = 8  # sessions a cycle takes at most; more decoding requests take several cycles
+# drafts a session in a cycle of that many sessions, measured (docs/07 17.3); other counts take the session's own
+DRAFTS = {2: 1, 3: 1, 4: 1, 5: 2, 6: 1, 7: 1, 8: 1}
 GREEDY = (0.0, 1.0, 1.0, 0.0, 0.0)  # sampler settings for the calls that build a program
 
 
 def sources_hash() -> str:
     """The sources the programs are made from (the program store's key covers `tinyllm.tg` only): the batched
-    forward (`qwen4_batch`, `qwen4_delta`) and the draft and verify (`qwen4_verify`)."""
+    forward (`qwen4_batch`, `qwen4_delta`), the draft and verify (`qwen4_verify`) and how they are searched
+    (`rows_alike`)."""
     here = Path(__file__).parent
     digest = hashlib.sha256()
-    for name in ("qwen4_batch.py", "qwen4_delta.py", "qwen4_verify.py"):
+    for name in ("qwen4_batch.py", "qwen4_delta.py", "qwen4_verify.py", "rows_alike.py"):
         digest.update((here / name).read_bytes())
     return digest.hexdigest()
 
@@ -71,6 +77,7 @@ class VerifyBatch:
         directory: Path | None,
         first: int = FIRST,
         most: int = MOST,
+        drafts: dict[int, int] | None = None,
     ) -> None:
         session = runner.session
         if getattr(session, "_rotation", None) is not None:
@@ -80,15 +87,19 @@ class VerifyBatch:
             raise ValueError("batched cycles read the n-gram layer's rows from its host table")
         if not session.speculative or session.mtp is None or getattr(session, "dflash", None) is not None:
             raise ValueError("batched cycles draft with the model's MTP block")
-        self.K = int(session.speculative)
-        self.R = self.K + 1
         self.r1 = int(session._chain_rows) + 1  # the rows of `_vh`
-        if most * self.R > session.chunk:
-            raise ValueError(f"{most} sessions of {self.R} rows: the host table has {session.chunk} slots past it")
         self.session, self.contexts, self.runners = session, contexts, list(runners)
         self.ple = ple
         self.first, self.most = first, most
         self.counts = list(range(first, min(most, len(self.runners)) + 1))
+        table = DRAFTS if drafts is None else drafts
+        self.K = {B: int(table.get(B, session.speculative)) for B in self.counts}  # drafts a session, by count
+        for B, k in self.K.items():
+            if not 1 <= k < self.r1:
+                raise ValueError(f"{k} drafts a session: the MTP block keeps {self.r1} rows of a verify")
+            if session.chunk < B * (k + 1):
+                raise ValueError(f"{B} sessions of {k + 1} rows: the host table has {session.chunk} slots past it")
+        self.R = max((k + 1 for k in self.K.values()), default=int(session.speculative) + 1)  # the most rows
         self.max_context = int(runner.max_context)
         self.slot, self.slots = qb.table_slot(self.max_context, 0), self.max_context + session.chunk
         self.keys = qv.state_keys(contexts)
@@ -98,15 +109,18 @@ class VerifyBatch:
         self._state = {i: qb.state_of(contexts, i, self.keys) for i in range(len(self.runners))}
         self._inputs: dict[tuple[str, tuple[int, ...]], list[Any]] = {}  # (program, sessions): its inputs
         self.programs = tl_programs.Programs(session, directory, (UpstreamSession, tl_ngram.FileRows, GGUFPackedTable))
-        K, R, keys = self.K, self.R, self.keys
-        self.drafts = {B: self.programs.jit(f"drafts {B}", qv.draft_function(session, keys, B, K)) for B in self.counts}
+        K, keys = self.K, self.keys
+        self.drafts = {
+            B: self.programs.jit(f"drafts {B}", qv.draft_function(session, keys, B, K[B])) for B in self.counts
+        }
         self.verifies = {
-            B: self.programs.jit(f"verify {B}", qv.verify_function(session, keys, self.slot, B, R)) for B in self.counts
+            B: self.programs.jit(f"verify {B}", qv.verify_function(session, keys, self.slot, B, K[B] + 1))
+            for B in self.counts
         }
         self.io = {
             B: (
-                (_mapped(B * self.r1), _mapped(B * K)),
-                (_mapped(B * R * (PARAMS + 1)), _mapped(B * R * OUTPUT + B)),
+                (_mapped(B * self.r1), _mapped(B * K[B])),
+                (_mapped(B * (K[B] + 1) * (PARAMS + 1)), _mapped(B * (K[B] + 1) * OUTPUT + B)),
             )
             for B in self.counts
         }
@@ -152,6 +166,7 @@ class VerifyBatch:
         """The draft call, then `verify(drafts)` (the host's work, which fills the verify's inputs), then the verify
         call: the drafts (B, K) and the verify's output."""
         B = len(rows)
+        K = self.K[B]
         (d_in, d_out), (v_in, v_out) = self.io[B]
         d_in[1].reshape(B, self.r1)[:] = np.asarray(mtp, dtype=np.float32)
         bound = [
@@ -160,22 +175,23 @@ class VerifyBatch:
             *(v.bind(int(a)) for v, a in zip(self.pos, at, strict=False)),
         ]
         self._call(f"drafts {B}", self.drafts[B], (d_in[0], d_out[0]), rows, bound)
-        drafts = d_out[1].reshape(B, self.K).astype(np.int64)
-        verify(drafts, v_in[1].reshape(B, self.R, PARAMS + 1))
+        drafts = d_out[1].reshape(B, K).astype(np.int64)
+        verify(drafts, v_in[1].reshape(B, K + 1, PARAMS + 1))
         self._call(f"verify {B}", self.verifies[B], (v_in[0], v_out[0]), rows, bound[2 * B :])
         return drafts, v_out[1]
 
     def capture(self) -> list[int]:
         """Build the programs not loaded from disk, each by two calls on sessions 0 .. B - 1 at position 0 while they
-        hold nothing (what those calls write is overwritten by a prompt's first call), and run each loaded one once
-        there, so that its buffers are allocated now, not in a request. A count whose sessions cannot be backed is
+        hold nothing (what those calls write is overwritten by a prompt's first call), searched with no kernel
+        vectorizing its outputs (`rows_alike`), and run each loaded one once there, so that its buffers are allocated
+        now, not in a request. A count whose sessions cannot be backed is
         dropped. Returns the counts built."""
         pool, built = self.contexts.pool, []
         for B in self.counts:
             rows = list(range(B))
             if any(self.runners[i].tokens or self._get(i, "pos") for i in rows):
                 raise RuntimeError("the batched programs are built before any request")
-            if pool is not None and not all(pool.grow(i, self.runners[i].reach(self.R)) for i in rows):
+            if pool is not None and not all(pool.grow(i, self.runners[i].reach(self.K[B] + 1)) for i in rows):
                 continue
             loaded = self.drafts[B].captured is not None and self.verifies[B].captured is not None
 
@@ -183,9 +199,10 @@ class VerifyBatch:
                 grid[:, :, :PARAMS] = GREEDY
                 grid[:, :, PARAMS] = 0.0
 
-            for _ in range(1 if loaded else 2):
-                zeros = [0] * B
-                self._run(rows, np.zeros((B, self.r1)), zeros, zeros, zeros, fill)
+            with contextlib.nullcontext() if loaded else rows_alike():  # built: no kernel vectorizes its rows
+                for _ in range(1 if loaded else 2):
+                    zeros = [0] * B
+                    self._run(rows, np.zeros((B, self.r1)), zeros, zeros, zeros, fill)
             if self.drafts[B].captured is None or self.verifies[B].captured is None:
                 raise RuntimeError(f"the programs of {B} sessions were not captured by their second call")
             if not loaded:
@@ -196,13 +213,16 @@ class VerifyBatch:
 
     def cycle(self, rows: Sequence[int], tokens: Sequence[int], params: Sequence[Any]) -> list[tuple[np.ndarray, int]]:
         """One draft-and-verify cycle of sessions `rows`, session b after its sampled token tokens[b] (not yet fed),
-        its verify rows sampled with params[b] (R rows of `Sampler.device_rows`): each session's rows of sampler
+        its verify rows sampled with params[b] (R = K + 1 rows of `Sampler.device_rows`, K = `self.K[B]`): each
+        session's rows of sampler
         results (R, OUTPUT) and n, the drafts accepted (rows 0..n hold the n + 1 tokens produced), valid until the
         next cycle of as many sessions. Each session's runner holds the token and its accepted drafts afterwards, as
         after `feed_speculative`."""
-        B, K, R = len(rows), self.K, self.R
+        B = len(rows)
         if B not in self.counts:
             raise ValueError(f"no programs of {B} sessions (programs of {self.counts})")
+        K = self.K[B]
+        R = K + 1
         session = self.session
         mtp, prev, row, at = [], [], [], []
         for i, token in zip(rows, tokens, strict=True):

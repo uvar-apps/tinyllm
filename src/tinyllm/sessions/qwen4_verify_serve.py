@@ -183,9 +183,10 @@ def main(args: argparse.Namespace, path: Path) -> int:
         else f"built{f', saved to {batch.programs.path}' if stored else ''}{f' ({note})' if note else ''}"
     )
     log.info(
-        "batched draft-and-verify cycles from %d requests at once: programs of %s sessions, %s in %.1fs, %.1f GiB",
+        "batched draft-and-verify cycles from %d requests at once: programs of %s sessions (drafts a session), %s in "
+        "%.1fs, %.1f GiB",
         batch.first,
-        ", ".join(str(b) for b in batch.counts) or "none",
+        ", ".join(f"{b} ({batch.K[b]})" for b in batch.counts) or "none",
         how,
         batch_seconds,
         taken / 2**30,
