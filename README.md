@@ -17,7 +17,7 @@ harness that checks outputs against tinygrad's own engine and against llama.cpp.
 - [docs/04-qwen3.8-flash-next.md](docs/04-qwen3.8-flash-next.md): Qwen3.8-Flash-Next, research, plan and results
 - [docs/05-qwen4-35b-a3b.md](docs/05-qwen4-35b-a3b.md): Qwen4-35B-A3B, research, plan and results
 - [docs/06-qwen4-own-code.md](docs/06-qwen4-own-code.md): how Qwen4-35B-A3B runs on code of its own, and the proof
-- [docs/07-concurrent-requests.md](docs/07-concurrent-requests.md): serving several requests at once, research and plan; step C0's probes and baselines in its section 13, step C1 (Qwen4's `--sessions`) in section 14, step C2 (Flash-Next's) in section 15 (`tools/concurrent_bench.py`: N users of a server with an agent's side requests; `tools/rows_probe.py`: a decode step's cost against rows and invariance across row counts)
+- [docs/07-concurrent-requests.md](docs/07-concurrent-requests.md): serving several requests at once, research and plan; step C0's probes and baselines in its section 13, step C1 (Qwen4's `--sessions`) in section 14, step C2 (Flash-Next's) in section 15, step C3 (Qwen4's batched decoding, `--batch`) in section 16 (`tools/batch_bench.py`: N requests decoding at once; `tools/concurrent_bench.py`: N users of a server with an agent's side requests; `tools/rows_probe.py`: a decode step's cost against rows and invariance across row counts)
   that no other model changed
 
 ## Setup
@@ -185,10 +185,25 @@ print(reply.choices[0].message.content)
   time), out of what is free at the start less 8 GiB. Each session holds 1.4 GiB besides. When memory runs short,
   idle sessions give theirs up, the one idle longest first, and the oldest running request takes the memory of
   younger running requests, which end with an error. One request decodes at a time, so the total rate is one
-  request's, shared. Give a session per stream: an agent's user makes two, its conversation and its side
-  requests. With 8 sessions and 4 such users, a later turn's first token came after 1.84 s and reused 80% of its
-  prompt, against 36.7 s and nothing reused with one session; with 16 sessions and 8 users, after 2.29 s
-  (docs/07-concurrent-requests.md, section 14). Making the sessions adds to the start: 15 s for 4, 49 s for 16.
+  request's, shared (but see `--batch` below). Give a session per stream: an agent's user makes two, its
+  conversation and its side requests. With 8 sessions and 4 such users, a later turn's first token came after
+  1.84 s and reused 80% of its prompt, against 36.7 s and nothing reused with one session; with 16 sessions and 8
+  users, after 2.29 s (docs/07-concurrent-requests.md, section 14). Making the sessions adds to the start: 15 s for
+  4, 49 s for 16.
+- With `--batch` (and `--sessions 3` or more), when 3 or more requests decode at once, one call decodes them all:
+  the weights and experts are read once for every row, and each row keeps its own session's caches and state.
+  Fewer take turns with drafting, as above, so a request alone ran within 2% of `--sessions 1` (on 2 of 7 starts
+  measured after decoding load, 7% below it; the cause is not traced, docs/07-concurrent-requests.md, section 16).
+  - With N requests decoding at once, the total rate was 89 tok/s at 3, 101 at 4 and 132 at 8, against about
+    79 tok/s taking turns at each count. Each request decoded at 29.6, 25.2 and 16.5 tok/s.
+  - With an agent's users (16 sessions), the total was 75.6 tok/s with 4 users and 75.1 with 8, against 61.6 and
+    60.4 taking turns. Later turns started as soon, or sooner (docs/07-concurrent-requests.md, section 16).
+  - With more than one session, a request's text may depend on how many requests decode beside it: a batched row
+    rounds apart from one-row decoding, as the MTP verify does. A request's text does not depend on which row or
+    neighbours it has.
+  - The batched programs (3 to 8 rows) are built at the first start, which takes about 4 to 5 minutes more, and
+    are kept beside Qwen4's own. Later starts load them in seconds. They take 2.9 GiB of the memory for positions
+    (5.5 GiB in the start that builds them). `--batch` refuses `--yarn`.
 - `tinyllm bench`, `tinyllm inspect`, `tinyllm oracle check`, and `tools/profile_step.py`, `context_bench.py`,
   `spec_check.py` and `verify_rows_check.py` run the other models' code: on a Qwen4 file they do not run Qwen4's.
   Measure it through its server, and check its records as in Commands below.

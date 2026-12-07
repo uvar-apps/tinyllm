@@ -4,6 +4,7 @@ Status: plan, 2026-12-05. Sections 1–8 are the research, section 9 the steps (
 wanted. If it is accepted, it replaces the route of docs/03's phase 2 (decision 1). Step C0 is done (section 13).
 Step C1, Qwen4's `--sessions`, is built (section 14).
 Step C2, Flash-Next's `--sessions`, is built (section 15).
+Step C3, Qwen4's batched decoding (`--batch`), is built (section 16).
 
 Scope: Qwen3.8-Flash-Next and Qwen4-35B-A3B only. Qwen3.8-27B is out of scope since 2026-12-05 (the user: Qwen4
 supersedes it in everything), so no step is planned for it. Its figures in section 4 are kept for comparison.
@@ -1491,3 +1492,252 @@ aside): all 74 pass.
 - 0.4 s behind the side request's prompt call, which runs 243 tokens again because the side session resumes from
   the checkpoint on the 256-token grid;
 - at 4 and 8 users, the pool: on `UD-Q4_K_XL` 8 sessions are what fits, and a session per stream would need 16.
+
+## 16. Step C3: batched decode on Qwen4
+
+Status: built and measured on branch `c3-batched`. `tinyllm serve --sessions N --batch` decodes Qwen4's requests in
+one call when 3 or more decode at once; fewer take C1's turns with drafting. The criteria are in 16.8.
+
+### 16.1 What was added, and what was not touched
+
+- **New files only, behind a new switch.**
+  - `tinyllm.sessions.qwen4_batch`: the forward of B rows, each row one token of its own session at its own
+    position (16.2).
+  - `tinyllm.sessions.qwen4_delta`: the DeltaNet blocks of those rows, on kernels of fixed code (16.2).
+  - `tinyllm.sessions.qwen4_batch_step`: the programs of 3 to 8 rows with the sampler inside, kept on disk, and a
+    step that does each session's host work as a decode step does.
+  - `tinyllm.sessions.qwen4_batch_engine`: C1's engine with batched rounds (16.3).
+  - `tinyllm.sessions.qwen4_batch_serve`: `tinyllm.sessions.serve`'s Qwen4 server with those programs and that
+    engine.
+  - `tools/batch_probe.py`, `tools/batch_rows_check.py`, `tools/batch_bench.py`, `tests/test_sessions_batch.py`.
+- **The one change to an existing file** is `--batch` and its dispatch in `tinyllm.server.serve`. Without it,
+  every path is main's (16.7). Nothing under `tinyllm.qwen4`, `tinyllm.tg`, `tinyllm.runner` or C1's and C2's
+  `tinyllm.sessions` modules changed, so the program keys are main's. `--batch` refuses fewer than 3 sessions,
+  other models and `--yarn`.
+
+### 16.2 One call for B sessions
+
+**What runs once for all rows, and what runs per session.**
+- The B rows go through the model as one sequence of B tokens wherever a row's result depends on that row alone:
+  the embedding, the gated residuals, the norms, every projection, the experts and the head. Their weights are read
+  once for all the rows (13.5). They take the kernels a verify of B rows takes.
+- What reads or writes a session's state runs a row at a time, on that session's tensors at that row's position:
+  - the n-gram layer's convolution, its rows hashed on the host and written to the host table's batch slots (past
+    the context, one per row);
+  - the attention blocks' caches, indexer keys, block keys, selection and attention: the kernels a one-row decode
+    runs (`qsa`);
+  - each DeltaNet block's convolution state and recurrent step.
+- **A session's tensors are the program's inputs** (94 a session): one program of B rows serves any B sessions,
+  given their buffers at each call. C1's way, a copy of each program relinked to a session's buffers, takes 0.16 to
+  2.1 s for each change of the set of decoding sessions. Passing inputs costs 0.3 ms of host time at 1 row and 2.3
+  ms at 8 (752 inputs).
+- **The sampler is in the program:** each row's logits and settings are copied out first and sampled by
+  `sample_row`, as `decode_sampled` samples one row. The tokens and settings go in, and the samples come out,
+  through GPU memory the host maps.
+
+**A program's first two calls never run on a request.** A TinyJit's first call runs its kernels one by one, and its
+second records them. Both write the sessions' state with other bits than the replays: the probe's first runs showed
+differences of 3e-2 to 1.2e-1 from one-row decoding at one row, all from these calls; replayed, a batched program of
+one row gives one-row decoding's logits bit for bit. So the
+programs are built at the start on sessions that hold nothing yet, two calls each at position 0, which a prompt's
+first call overwrites. They are kept on disk beside Qwen4's own (`tinyllm.tg.programs.Programs`, a directory
+"batch"), under Qwen4's key and a hash of their own sources. A start that loads them runs each once on the empty
+sessions, so that their memory is allocated before the sessions' positions are counted.
+
+**A row must not depend on its place in the call.** C0 (13.5) found the shared part row-independent at a fixed row
+count. The per-session parts were C3's to check, and two faults turned up:
+- Each row's own small kernels (rotary, convolutions, norms, gates) had their own ASTs (other offsets, other
+  position variables), so BEAM searched each separately. The searches chose other code (FMA contraction), and rows
+  rounded apart by 1 ulp. That math now runs once over all the rows, and each row keeps only its copies and the
+  custom kernels.
+- BEAM may vectorize a kernel over the rows. The rows of one vector then round apart: rows 1 to 3 of a 4-wide
+  vector differed from row 0 in the DeltaNet values at 8 rows, and a key head's queries at 2 rows. DeltaNet's
+  convolution, norms, gates and step now run on kernels of fixed code (`opts_to_apply=()`, no search) that take the
+  rows as a grid dimension (`qwen4_delta`), in float32 as deltafuse's prefill kernels.
+- What stays on searched kernels kept the rows alike in every set built so far. A new search could differ, so the
+  property belongs to a built set, not to the sources: `tools/batch_rows_check.py` checks a saved set.
+
+**Checked** (`tools/batch_probe.py`, 8 sessions on 8 of tinyllm's sources, prompts of 2.3k–2.9k tokens, fed the text
+that follows each, every row count from 2 to 8; `tools/batch_rows_check.py` on the set the server saved):
+- a session gives the same logits bit for bit in any row and beside any neighbours;
+- two rows of one prompt stay equal at every step, and so do their sessions' 94 tensors;
+- the sessions outside a call keep every bit;
+- on the served set, all B rows on one prompt for 300 steps of each program from 3 to 8 rows, greedy and sampled
+  steps in turn (one uniform number for all rows): every row's samples equal row 0's at every step, and the
+  sessions' state is equal afterwards;
+- a session going from batched steps to C1's draft-and-verify cycles and back keeps its position, tokens, n-gram
+  history and text in order. One-row plain decoding fed the same 1,116 tokens agrees with the next token at 1,113 of
+  1,115 steps.
+
+**Against one-row decoding** (decision 3: a batched row may round apart from one row): the largest difference is
+3e-2 to 1.9e-1 of the step's largest logit. Greedy tokens agree at 15–16 of 16 steps (7–8 of 8 in the second run),
+and the mean negative log-likelihood of the text is level:
+
+| Rows | Greedy agrees (per row) | Mean NLL of the text, batched / one row |
+|---|---|---|
+| 2 | 15, 16 of 16 | 2.156/2.157, 0.798/0.809 |
+| 4 | 15, 15, 16, 16 of 16 | 2.129/2.157, 0.799/0.809, 0.005/0.005, 0.223/0.221 |
+| 8 | 15 and 16 × 7 of 16 | 2.191/2.157, 0.798/0.809, 0.006/0.005, 0.226/0.221, 0.781/0.797, 0.421/0.407, 0.005/0.005, 2.775/2.697 |
+| 3, 5, 6, 7 | 7–8 of 8 | level likewise (1.686/1.679, 0.900/0.926, ...) |
+
+**A step's time** (the probe, each step waited for; positions 2.3k–2.9k; medians of 40 steps):
+
+| Rows | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| Step, ms | 21.00 | 27.43 | 34.34 | 38.21 | 43.20 | 48.84 | 54.83 | 61.60 |
+| Total tok/s | 47.6 | 72.9 | 87.4 | 104.7 | 115.7 | 122.9 | 127.7 | 129.9 |
+| Host before the call, ms | 1.81 | 0.85 | 2.43 | 2.67 | 3.12 | 3.49 | 3.60 | 6.82 |
+| C0's bound (13.5, at 4k), ms | 18.8 | 26.2 | | 39.8 | | | | 68.4 |
+
+Every count from 3 to 8 is on the fast paths: C0 saw 15 and 33 rows fall off them, but no count up to 8 does.
+
+### 16.3 The scheduler
+
+- **Batched from 3 decoding requests.** Two requests taking turns with drafting total 80 tok/s on the decode bench
+  (16.4), more than a batched call of 2 rows (72.9). Three batched total 87–89, more than turns. So a request
+  decoding alone, or beside one other, runs C1's path, with its drafts.
+- **A round** runs one prefill call, as C1's does, then one batched step of the decoding requests. After a prefill
+  call it runs 3 batched steps: in such a round C1 gives each request one draft-and-verify cycle, 2.27 tokens on
+  this bench, in about the time 3 batched steps of 4 rows take.
+- **More than 8 decoding** take several calls of as even sizes as can be (9: 5 and 4; 16: 8 and 8).
+- Requests whose sampling needs the whole row on the host (penalties, logit biases, more candidates than the device
+  sampler keeps) take C1's steps beside the batched call. A batched call that fails ends every request in it with an
+  error.
+- **Drafting after a batched stretch.** A batched step leaves a session as a plain decode step does: its next cycle
+  drafts from a hidden that is some steps old, and the MTP block's cache holds no entries for the batched positions.
+  The output is unaffected. Cycles beside batched stretches accept 41–46% of their drafts, against 55% in C1's
+  turns (16.4); there are few of them.
+
+**Memory and the start.** The six programs take 5.5–5.9 GiB when built and 2.9 GiB when loaded (tinygrad keeps
+some of a build's buffers), taken from the sessions' positions: 41.2 GiB with 8 sessions instead of 46.6.
+Building them takes 229–325 s at the first start; later starts load them in under a second and run each once.
+
+### 16.4 Measured: N requests decoding at once (`tools/batch_bench.py`)
+
+Each of N clients sends one request after another for 180 s: a code prompt of its own (1.5k–2.8k tokens) asking for
+a whole crate back, at most 512 tokens out, greedy. A round's requests start together and the next round starts when
+all have ended, so each round has a stretch where all N decode. The stretch total (its tokens over its length) is
+what C0's milliseconds against rows predict (13.5, at 4k positions). The wall-clock total also counts the prompts.
+One server start per row of runs, Qwen4 `UD-Q4_K_XL`, 8 sessions (C1 at 3 clients: 16 sessions). The batched run
+is A2 below, on the committed code; run A, before the last change (16.3's 3 steps after a prefill call), gave 80.1,
+101.3 and 132.6 at 2, 4 and 8.
+
+| Clients | `--batch`: stretch total | per-request median | wall clock | C1 (`--sessions N`): stretch total | per-request median | wall clock | C0's prediction | 90% of it |
+|---|---|---|---|---|---|---|---|---|
+| 2 | 80.7 | 40.5 | 71.1 | 79.4 | 40.0 | 69.9 | 76.4 (38.2) | 68.8 (34.4) |
+| 3 | 89.0 | 29.6 | 77.2 | 78.8 | 26.4 | 65.5 | | |
+| 4 | 100.9 | 25.2 | 85.9 | 79.6 | 19.8 | 70.3 | 100.6 (25.2) | 90.5 (22.6) |
+| 8 | 132.0 | 16.5 | 107.0 | 78.9 | 9.9 | 69.9 | 116.9 (14.6) | 105.2 (13.2) |
+
+- **Two requests take C1's turns** on both servers: 80 tok/s, with drafting (2.27 tokens a cycle, 55% of drafts
+  accepted).
+- **From 3, one call decodes them all:** the total grows with the rows, as the probe's step times say (16.2), and
+  passes C0's prediction at 8 (C0's bound counted attention for 8 sessions as 8 one-row launches, and the rest of a
+  step once a session).
+- **C1's total stays at one request's rate**, about 79 tok/s at every count: taking turns shares it.
+- Every request in a batched stretch decodes at the same rate (16.4–16.6 at 8 clients): the rows advance together.
+- The few draft-and-verify cycles beside batched stretches (a round's first or last requests) accept 41–46% of
+  their drafts, 1.89–2.05 tokens a cycle (16.3).
+
+### 16.5 Measured: the agent pattern (`tools/concurrent_bench.py`, as in 13.4 and 14.4)
+
+Users of a coding agent, 6 turns each, a side request after every turn and the next turn 0.1 s later, greedy, at
+most 512 tokens a reply; 16 sessions, a session per stream. One server start per pair of runs.
+
+| | 4 users, `--batch` | 4 users, C1 | 8 users, `--batch` | 8 users, C1 |
+|---|---|---|---|---|
+| Later turns: decode median | 18.2 | 16.6 | 8.1 | 6.9 |
+| Later turns: first token median (p90) | 1.84 s (2.32) | 1.84 s (3.90) | 2.24 s (3.84) | 2.39 s (4.89) |
+| Their prompts reused | 80% | 80% | 79% | 80% |
+| Side requests: first token median | 0.28 s | 0.32 s | 0.32 s | 0.45 s |
+| Total tok/s | 75.6 | 61.6 | 75.1 | 60.4 |
+
+- **The totals are 23–24% above C1's.** Less than on the decode bench: here the prompts dominate (later turns'
+  prompts of 11.5k tokens, 80% reused, the rest fed at about 2,200 tok/s), and while one is fed the decoding requests
+  get 3 batched steps a round (16.3).
+- **Reuse is unchanged:** a session that decoded in batched steps resumes its conversation as before. Batched steps
+  keep each session's tokens, n-gram history and checkpoints as a decode step does (16.2).
+- The first turns' first tokens (3.9 s and 6.9 s medians) are their whole prompts behind the other users' prompt
+  calls, on both servers.
+
+### 16.6 Measured: a request alone (`tools/sessions_bench.py`)
+
+Three requests one after another, each a 19k-token prompt and 256 tokens out, as in 14.3, the first thing each
+server ran after its start. Starts of `--sessions 1` (main's path) and of `--sessions 8 --batch` alternated, the
+same afternoon. Each request made the same cycles and accepted the same drafts on every server: a request alone takes
+C1's path, the single-stream path in its session.
+
+| Server | Starts | Decode, per-request median | Prompt, per-request median | Cycle, ms (the three requests) |
+|---|---|---|---|---|
+| `--sessions 1` | 3 | 77.5–77.6 tok/s | 2,281–2,288 tok/s | 28.7, 29.7, 28.7 |
+| `--sessions 1`, an earlier start | 1 | 75.9 | 2,260 | 30.0, 30.3, 29.8 |
+| `--sessions 8 --batch` | 3 | 75.9–76.3 tok/s | 2,242–2,248 tok/s | 29.2, 30.2, 29.3 |
+
+- **Within 3%:** 1.7% below `--sessions 1` in decode and in the prompt, 0.5 ms a cycle. That is C1's sessions path
+  (14.3: 0.8–3.2% between starts); one start of `--sessions 1` itself was 2% slower than its other three.
+- A short request 4 s into a long prompt got its first token after 1.11 s on the batch server (the bound, one call
+  plus its own prompt: 1.52 s), against 6.05 s with one session.
+
+**After load.** The same three requests on 7 starts of `--sessions 8 --batch` after decoding load: 16.4's decode
+bench on 2 starts, 8 clients decoding for 150–180 s on 5. Again every request made the same cycles and accepted the
+same drafts.
+
+| After load | Starts | Decode, per-request median | Prompt, per-request median | Cycle, ms (the three requests) |
+|---|---|---|---|---|
+| `--sessions 8 --batch` | 5 | 76.6–77.1 tok/s | 2,234–2,248 tok/s | 29.0, 30.0, 29.1 |
+| `--sessions 8 --batch` | 2 | 71.8–72.0 tok/s | 2,191–2,202 tok/s | 30.8, 32.2, 30.9 |
+| C1, `--sessions 8` | 1 | 76.6 tok/s | 2,222 tok/s | 29.7, 30.3, 29.0 |
+
+- On 5 of the 7 starts a request alone ran as fast as on a fresh start, or slightly faster: within 1.2% of
+  `--sessions 1`.
+- **On 2 of them every cycle took 1.5–2.5 ms more, and decode was 7% below `--sessions 1`.** The time is the cycles'
+  own: the same cycles and drafts, prompts 2% slower too.
+- The four starts measured with the GPU's and CPU's sensors read during the run were all fast: the GPU at 73–77 °C
+  and 2,519–2,539 MHz, the CPU at about 2.0 GHz during the requests. The 2 slow starts had no sensors logged, so
+  whether a clock or a temperature differed there is not known. The cause is not traced. A request alone runs C1's
+  code in both states; what the batch server adds is the loaded batched programs (2.9 GiB) and, after load, the
+  batched calls that ran before.
+
+### 16.7 Section 7's proof: the paths without `--batch` are main's
+
+- **The code.** Against main (badd186), the branch's sources, tests and tools add 1,978 lines and remove none.
+  Under `tinyllm.qwen4`, `tinyllm.tg`, `tinyllm.runner` and C1's and C2's `tinyllm.sessions` modules the diff is
+  empty. The one existing source file changed is `tinyllm.server.serve`: the `--batch` option, its dispatch to
+  `qwen4_batch_serve` before C1's, and its refusal for other models. Without `--batch`, every model takes the path it took on main. The program
+  keys are main's: every replay below loaded main's saved sets.
+- **The replays.** `tools/agent_bench.py` (8 greedy requests, prompts of 4.3k–22.8k tokens) through `tinyllm serve`,
+  one server start each, with copies of main's saved programs. The counts compared are each request's finish,
+  prompt, reused, output and copied tokens, cycles and accepted drafts.
+
+| Model and sessions | Request lines | Decode, per-request median |
+|---|---|---|
+| Flash-Next `UD-Q4_K_XL`, one session | identical to main's and C2's (15.8) | 57.05 tok/s (main 56.45, C2 57.30) |
+| Flash-Next `UD-Q4_K_XL`, `--sessions 2` | identical to main's, run the same day | 58.30 tok/s (main 57.10) |
+| Qwen4 `UD-Q4_K_XL`, `--sessions 2` | identical to main's, run the same day, and to C1's and C2's | 82.50 tok/s (main 82.45) |
+| Qwen4 `UD-Q4_K_XL`, one session | C1's and C2's lines but the last request's: 2 copied tokens and 168 cycles, against 7 and 163 | 80.40 tok/s (C2 82.60) |
+
+Qwen4's one-session replies vary from start to start on main (15.8: 4 of 7 replays gave C1's lines, one differed in
+its last request by a cycle). This one differs in its last request too. That path's code is main's, untouched here.
+
+**The GPU tests on this branch** (`pytest -m gpu` in runs one after another, tinyllm's cache directory moved aside,
+as in 15.8): all 74 pass.
+- The 51 kernel tests: 30 in 4 min; the checkpoint inside a padded call alone in 14 min 48 s; the other 20 in a run
+  whose list held that test again, which the run's hour cut off after the 20 had passed.
+- The 11 AMD goldens (Flash-Next's `UD-IQ4_XS` and `UD-Q4_K_XL` among them, unchanged), the fixed-length chunks,
+  the two program tests and the server's SDK checks: 15 in 41 min 47 s.
+- Qwen4's 8 (its kernels, its own paths, and its `UD-Q4_K_XL` and `UD-Q8_K_XL` goldens): 25 min 36 s.
+- The CPU tests (302 pass, one is skipped), `ruff` and `mypy` pass.
+
+### 16.8 The C3 criteria
+
+| Criterion (section 9) | Status |
+|---|---|
+| Totals and per-request medians at 2, 4 and 8 sessions within 90% of C0's prediction | met: 80.7 and 40.5 at 2 (targets 68.8 and 34.4), 100.9 and 25.2 at 4 (90.5 and 22.6), 132.0 and 16.5 at 8 (105.2 and 13.2); at 2 by C1's turns, which the scheduler keeps there (16.3, 16.4) |
+| Never below C1's total at the same occupancy | met: on the decode bench 80.7, 89.0, 100.9 and 132.0 against 79.4, 78.8, 79.6 and 78.9 at 2, 3, 4 and 8 (wall clock 71.1, 77.2, 85.9 and 107.0 against 69.9, 65.5, 70.3 and 69.9); on the agent pattern 75.6 and 75.1 against 61.6 and 60.4 at 4 and 8 users (16.4, 16.5) |
+| The scheduler picks batched decoding or C1's turns, whichever gives the larger total | met: turns for 1 and 2 decoding (80 tok/s against 72.9 batched at 2), one call from 3 (87–89 against 79) (16.2–16.4) |
+| Outputs as decision 3 says | met, as decided (a): a request's text may depend on how many requests decode beside it, not on its row or its neighbours (bit for bit at every row count, on the served set too); against one row, greedy tokens agree at 15–16 of 16 steps and the text's NLL is level (16.2) |
+| One session within 3% of `--sessions 1` | met on fresh starts: 1.7% below (16.6). After decoding load, 5 of 7 starts within 1.2%; 2 ran 7% below, with each cycle 1.5–2.5 ms longer, cause not traced (16.6) |
+| Without `--batch`: section 7's proof | met: no change under the models', `tg`'s, `runner`'s or C1's and C2's modules; main's request lines replayed on Flash-Next and on Qwen4 with 2 sessions; main's sets loaded; the 74 GPU tests pass, the goldens among them (16.7) |
+
+**Left as they were** (C1 and C2 reported them): Qwen4's `regions.Zeroing` holds 396 MiB the pool does not count,
+and Qwen4's one-session replies vary from start to start on main (16.7).
