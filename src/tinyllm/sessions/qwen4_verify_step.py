@@ -27,6 +27,7 @@ own programs, and those activate it.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import hashlib
 import time
@@ -54,14 +55,29 @@ DRAFTS = {2: 1, 3: 1, 4: 1, 5: 2, 6: 1, 7: 1, 8: 1}
 GREEDY = (0.0, 1.0, 1.0, 0.0, 0.0)  # sampler settings for the calls that build a program
 
 
+def _code(path: Path) -> bytes:
+    """A source's code without its notes: its syntax tree, docstrings dropped (comments and line numbers are not in
+    it), so that editing a note does not rebuild the programs."""
+    tree = ast.parse(path.read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            first = node.body[0] if node.body else None
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                node.body = node.body[1:] or [ast.Pass()]
+    return ast.dump(tree).encode()
+
+
 def sources_hash() -> str:
-    """The sources the programs are made from (the program store's key covers `tinyllm.tg` only): the batched
-    forward (`qwen4_batch`, `qwen4_delta`), the draft and verify (`qwen4_verify`) and how they are searched
-    (`rows_alike`)."""
+    """The code the programs are made from (the program store's key covers `tinyllm.tg` only): the batched forward
+    (`qwen4_batch`, `qwen4_delta`), the draft and verify (`qwen4_verify`) and how they are searched (`rows_alike`)."""
     here = Path(__file__).parent
     digest = hashlib.sha256()
     for name in ("qwen4_batch.py", "qwen4_delta.py", "qwen4_verify.py", "rows_alike.py"):
-        digest.update((here / name).read_bytes())
+        digest.update(_code(here / name))
     return digest.hexdigest()
 
 
