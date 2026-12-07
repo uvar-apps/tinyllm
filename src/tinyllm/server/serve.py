@@ -108,11 +108,17 @@ def main(args: argparse.Namespace) -> int:
     if sessions < 1:
         raise SystemExit(f"--sessions: at least 1, not {sessions}")
     if qwen4.handles(path):  # Qwen4-35B-A3B runs on code of its own (tinyllm.qwen4); every other model on this
+        if getattr(args, "batch", False):  # batched decoding (tinyllm.sessions.qwen4_batch_serve; 3 sessions or more)
+            from tinyllm.sessions import qwen4_batch_serve
+
+            return qwen4_batch_serve.main(args, path)
         if sessions > 1:  # sessions taking turns (tinyllm.sessions)
             from tinyllm.sessions import serve as sessions_serve
 
             return sessions_serve.main(args, path)
         return qwen4.run(args, path)
+    if getattr(args, "batch", False):
+        raise SystemExit("--batch: Qwen4-35B-A3B with --sessions 3 or more only")
     if sessions > 1:  # sessions taking turns on Qwen3.8-Flash-Next (tinyllm.sessions.flash); it refuses other models
         from tinyllm.sessions import flash_serve
 
@@ -305,6 +311,12 @@ def add_parser(sub: Any) -> None:
         default=1,
         help="requests running at once, each with state of its own, taking turns (Qwen4-35B-A3B and "
         "Qwen3.8-Flash-Next; default: 1)",
+    )
+    sp.add_argument(
+        "--batch",
+        action="store_true",
+        help="with --sessions 3 or more on Qwen4-35B-A3B: when 3 or more requests decode at once, one call decodes "
+        "them all (fewer take turns with drafting)",
     )
     sp.add_argument("--no-chat-template", action="store_true", help="serve /v1/completions only")
     sp.add_argument(
