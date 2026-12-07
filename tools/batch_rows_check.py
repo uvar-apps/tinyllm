@@ -85,6 +85,10 @@ def main() -> int:
     )
     runner.warmup()
     contexts, runners = s_qwen4.build(runner, args.sessions)
+    assert contexts.pool is not None
+    for i in range(args.sessions):  # the positions every part below reaches (the engine backs them as they come)
+        if not contexts.pool.grow(i, 16384):
+            raise SystemExit(f"session {i}: 16,384 positions do not fit")
     free, t = mem_available(), time.perf_counter()
     batch = Batch(runner, contexts, runners, args.batch_programs)
     made = batch.capture()

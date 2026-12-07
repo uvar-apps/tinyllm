@@ -3,6 +3,7 @@ steps run batched, and what a request gets from them."""
 
 from __future__ import annotations
 
+import itertools
 import queue
 import threading
 from collections.abc import Sequence
@@ -14,7 +15,7 @@ from fakes import DeviceCountingRunner
 
 from tinyllm.engine.core import EngineRequest, Event, FinishEvent, TokenEvent
 from tinyllm.engine.sampling import SamplingParams
-from tinyllm.sessions.qwen4_batch_engine import BatchEngine, chunks
+from tinyllm.sessions.qwen4_batch_engine import AFTER_PREFILL, BatchEngine, chunks
 
 GREEDY = SamplingParams(temperature=0)
 
@@ -132,3 +133,49 @@ def test_a_failing_batched_step_ends_its_requests_with_an_error() -> None:
     results, _, _ = _run(3, _prompts(3), fail=True)
     assert [done.reason for _, done in results] == ["error"] * 3
     assert all("device fault" in (done.error or "") for _, done in results)
+
+
+class TimedRunner(DeviceCountingRunner):
+    """Notes each prefill call in a timeline shared with the batch."""
+
+    def __init__(self, index: int, timeline: list[tuple[str, int]], **kwargs: object) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        self.index, self.timeline = index, timeline
+
+    def feed(self, tokens: Sequence[int], following: int | None = None) -> np.ndarray:
+        if len(tokens) > 1:
+            self.timeline.append(("prefill", self.index))
+        return super().feed(tokens, following)
+
+
+def test_a_round_with_a_prefill_call_gives_the_decoding_requests_several_batched_steps() -> None:
+    timeline: list[tuple[str, int]] = []
+    runners = [TimedRunner(i, timeline, delay=0.001) for i in range(4)]
+    batch = FakeBatch(runners)
+    step = batch.step
+
+    def noted(rows: Sequence[int], tokens: Sequence[int], params: Sequence[Any]) -> np.ndarray:
+        timeline.append(("batch", len(rows)))
+        return step(rows, tokens, params)
+
+    batch.step = noted  # type: ignore[method-assign]
+    engine = BatchEngine(runners, batch, call=4)
+    prompts = [*_prompts(3), list(range(200, 240))]  # three short prompts, then a long one of 10 calls
+    sinks = []
+    for k, prompt in enumerate(prompts):
+        events: queue.Queue[Event] = queue.Queue()
+        assert engine.submit(EngineRequest(f"r{k}", prompt, GREEDY, max_tokens=60 if k < 3 else 4), events.put)
+        sinks.append(events)
+    thread = threading.Thread(target=engine.run, daemon=True)
+    thread.start()
+    try:
+        results = [_collect(events) for events in sinks]
+    finally:
+        engine.stop()
+        thread.join(timeout=5)
+    for prompt, (tokens, _) in zip(prompts, results, strict=True):
+        assert tokens[:4] == list(range(prompt[-1] + 1, prompt[-1] + 5))
+    long = [k for k, event in enumerate(timeline) if event == ("prefill", 3)]
+    assert len(long) == 10
+    between = [sum(1 for e in timeline[a:b] if e[0] == "batch") for a, b in itertools.pairwise(long)]
+    assert between == [AFTER_PREFILL] * 9
