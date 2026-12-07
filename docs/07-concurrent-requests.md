@@ -1495,8 +1495,9 @@ aside): all 74 pass.
 
 ## 16. Step C3: batched decode on Qwen4
 
-Status: built and measured on branch `c3-batched`. `tinyllm serve --sessions N --batch` decodes Qwen4's requests in
-one call when 3 or more decode at once; fewer take C1's turns with drafting. The criteria are in 16.8.
+Status: built and measured on branch `c3-batched`, merged into main on 2026-12-07 (4e0fdb2).
+`tinyllm serve --sessions N --batch` decodes Qwen4's requests in one call when 3 or more decode at once; fewer take
+C1's turns with drafting. The criteria are in 16.8.
 
 ### 16.1 What was added, and what was not touched
 
