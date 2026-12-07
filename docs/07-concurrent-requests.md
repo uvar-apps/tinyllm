@@ -1230,9 +1230,9 @@ drafts.
 
 ## 15. Step C2: sessions on Flash-Next, taking turns
 
-Status: built and measured on branch `c2-sessions`. `tinyllm serve --sessions N` now serves Qwen3.8-Flash-Next as
-it serves Qwen4 (section 14), with MTP or the DFlash2 drafter, and with `dynamic` YaRN a factor per session. The
-criteria are in 15.9.
+Status: built and measured on branch `c2-sessions`, merged into main on 2026-12-07 (83ebaa5).
+`tinyllm serve --sessions N` now serves Qwen3.8-Flash-Next as it serves Qwen4 (section 14), with MTP or the
+DFlash2 drafter, and with `dynamic` YaRN a factor per session. The criteria are in 15.9.
 
 ### 15.1 What was copied, and what was not touched
 
