@@ -372,6 +372,11 @@ C3's to check.
 3. **Exactness on Flash-Next and Qwen4** (section 8): (a) document it, (b) fixed kernel family when `--sessions`
    is above 1, or (c) kernels exact for any row count. C0 (sections 13.5, 13.6): (b) holds only as a fixed,
    padded row count, so far for the shared part (the per-session kernels are C3's to check).
+   **Decided on 2026-12-07: (a).** With more than one session, a request's text may depend on how many requests
+   decode beside it. The scheduler picks the faster path for each occupancy, and a request decoding alone runs
+   C1's path. The user chose it after (b)'s costs were set out: a lone request would decode plain in an N-row
+   step (no drafting, at most 37.9 ms a step at 8 rows against 18.8), turns with drafting would be ruled out,
+   and C3's own criteria would fail.
 4. **Memory.** One pool, the first session's native context included, the oldest session first (recommended,
    section 5), or Gufo's equal sessions with a smaller `--context` each. On Flash-Next `UD-Q4_K_XL`: sessions
    sharing the first session's positions, or sessions without batching.
