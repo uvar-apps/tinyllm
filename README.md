@@ -17,7 +17,7 @@ harness that checks outputs against tinygrad's own engine and against llama.cpp.
 - [docs/04-qwen3.8-flash-next.md](docs/04-qwen3.8-flash-next.md): Qwen3.8-Flash-Next, research, plan and results
 - [docs/05-qwen4-35b-a3b.md](docs/05-qwen4-35b-a3b.md): Qwen4-35B-A3B, research, plan and results
 - [docs/06-qwen4-own-code.md](docs/06-qwen4-own-code.md): how Qwen4-35B-A3B runs on code of its own, and the proof
-- [docs/07-concurrent-requests.md](docs/07-concurrent-requests.md): serving several requests at once, research and plan; step C0's probes and baselines in its section 13, step C1 (Qwen4's `--sessions`) in section 14 (`tools/concurrent_bench.py`: N users of a server with an agent's side requests; `tools/rows_probe.py`: a decode step's cost against rows and invariance across row counts)
+- [docs/07-concurrent-requests.md](docs/07-concurrent-requests.md): serving several requests at once, research and plan; step C0's probes and baselines in its section 13, step C1 (Qwen4's `--sessions`) in section 14, step C2 (Flash-Next's) in section 15 (`tools/concurrent_bench.py`: N users of a server with an agent's side requests; `tools/rows_probe.py`: a decode step's cost against rows and invariance across row counts)
   that no other model changed
 
 ## Setup
@@ -80,7 +80,7 @@ print(reply.choices[0].message.content)
 - Sampling: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`,
   `logit_bias`, `seed`, `logprobs` and `top_logprobs`. Unset values default to the model file's recommendation
   (Qwen3.8: temperature 1.0, top-k 20, top-p 0.95).
-- One request runs at a time (Qwen4 can hold several, `--sessions` below). Others wait, at most `--max-waiting` of
+- One request runs at a time (Qwen4 and Flash-Next can hold several, `--sessions` below). Others wait, at most `--max-waiting` of
   them (16 by default); beyond that the server answers 429. A client that disconnects cancels its request.
 - Prompt reuse: a request that extends the previous conversation reuses its state. One that departs from it, as a
   coding agent's next step does when the chat template re-renders the last reply without its reasoning, resumes from
@@ -136,6 +136,21 @@ print(reply.choices[0].message.content)
   default for Flash-Next; `--copy 0` turns it off): when the last 16 tokens occurred before and the MTP block
   drafts what followed there, the next 15 tokens are verified in one pass. A reply that repeats a file with a small
   change decodes at about 110 tok/s, against 62 with MTP drafts alone and 28 plain.
+- Flash-Next can hold several requests at once too (`--sessions N`, default 1), as Qwen4 does (below), with its MTP
+  block or the DFlash2 drafter. With `--yarn dynamic` each session has a YaRN factor of its own: a conversation that
+  grows past 262,144 positions rotates only its own keys again. Memory is tight on `UD-Q4_K_XL`:
+  - the caches are backed as a session's positions grow (29.25 KiB a position, 468 MiB at a time);
+  - each session holds about 1.5 GiB besides (its own state, its 8 checkpoints, its programs' copies), and 5 GiB
+    more with the drafter, whose cache is held whole;
+  - 2 sessions leave 13.0 GiB for positions, 8 leave 4.2 GiB, and 16 do not fit (`UD-IQ4_XS` leaves more: 27 GiB
+    with 2 sessions and the drafter).
+
+  A request alone runs within 2% of one session's rate, with the same tokens. A short request that arrives during
+  a 19,000-token prompt starts after 1.9 s, against 13 s with one session. With an agent's user and its side
+  requests on 2 sessions, a later turn's first token came after 3.06 s and reused 81% of its prompt, against 6.16 s
+  with one session (Gufo: 2.48 s). With 2 users on 4 sessions it came after 3.38 s, and with 4 users on 8 after
+  3.92 s, though some turns lost their conversation to the small pool. Making the sessions adds 11 s to the start
+  for 2, 35 s for 8 (docs/07-concurrent-requests.md, section 15).
 
 - Qwen4-35B-A3B (`UD-Q4_K_XL` and `UD-Q8_K_XL` from `unsloth/Qwen4-35B-A3B-GGUF`, pass the first of the two shards)
   has Flash-Next's `qwen4exp` architecture at half its size, and runs on code of its own (`src/tinyllm/qwen4`):

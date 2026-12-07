@@ -3,6 +3,7 @@
 Status: plan, 2026-12-05. Sections 1–8 are the research, section 9 the steps (C0–C7), section 11 the decisions
 wanted. If it is accepted, it replaces the route of docs/03's phase 2 (decision 1). Step C0 is done (section 13).
 Step C1, Qwen4's `--sessions`, is built (section 14).
+Step C2, Flash-Next's `--sessions`, is built (section 15).
 
 Scope: Qwen3.8-Flash-Next and Qwen4-35B-A3B only. Qwen3.8-27B is out of scope since 2026-12-05 (the user: Qwen4
 supersedes it in everything), so no step is planned for it. Its figures in section 4 are kept for comparison.
@@ -1226,3 +1227,262 @@ drafts.
 | A short request during a 20,000-token prompt: at most one call plus its own prompt | met: 1.10–1.13 s against 1.51–1.61 s (14.3); 1.08 s against 1.51 s with 4 sessions on regions (14.5) |
 | The oldest session reaches 1,048,576 | met: 1,036,178 tokens with 4 sessions, all 1,048,576 positions backed, every passphrase right (14.5) |
 | Later turns' first token at or below Gufo's | not met at 2 and 4 users: with a session per stream 1.66 s against 0.98 s and 1.84 s against 1.29 s, mostly Gufo's faster prefill; met at 8, one run each: 2.29 s on 16 sessions against Gufo's 5.48 s on 8 (14.5). Gufo's total is twice tinyllm's at 8 users (122.1 against 58.9 tok/s): C3's batching |
+
+## 15. Step C2: sessions on Flash-Next, taking turns
+
+Status: built and measured on branch `c2-sessions`. `tinyllm serve --sessions N` now serves Qwen3.8-Flash-Next as
+it serves Qwen4 (section 14), with MTP or the DFlash2 drafter, and with `dynamic` YaRN a factor per session. The
+criteria are in 15.9.
+
+### 15.1 What was copied, and what was not touched
+
+- **New files only.** C1's Qwen4 modules were copied for Flash-Next's runner (`UpstreamRunner` over
+  `UpstreamSession`), not shared with them, so that a change for one model never moves the other:
+  - `tinyllm.sessions.flash`: what a session owns, the check at start, a runner per session, and `build`
+    (a copy of `tinyllm.sessions.qwen4`);
+  - `tinyllm.sessions.flash_yarn`: a YaRN factor per session (15.3);
+  - `tinyllm.sessions.flash_serve`: `tinyllm.server.serve.main`'s Flash-Next path, with the sessions;
+  - `tools/flash_sessions_inventory.py`, `tools/flash_sessions_probe.py`, `tools/flash_yarn_sessions.py` and
+    `tests/test_sessions_flash.py`.
+- **The one change to an existing file** is the dispatch in `tinyllm.server.serve`: more than one session on a
+  model that is not Qwen4 goes to `flash_serve`, which refuses everything but Flash-Next. `--sessions 1`, the
+  default, runs main's code (15.8). Nothing under `tinyllm.sessions`' C1 modules, `tinyllm.qwen4`, `tinyllm.tg` or
+  `tinyllm.runner` changed, so no program key moved: `--sessions N` loads the set `--sessions 1` saved.
+- The mechanism is C1's (14.1): each session's own copy of the 38 captured programs, relinked to its buffers and to
+  the first session's arenas; the host attributes swapped at a switch; the caches as regions backed as positions
+  grow (14.5); the pool and its rules; the engine's one prefill call or one draft-and-verify cycle per step.
+
+**What a session owns** (`tools/flash_sessions_inventory.py`, `UD-Q4_K_XL` with its MTP file). Of 2,950 buffers the
+programs hold, 113 tensors are a session's own, 7.8 GiB at the native 262,144 positions:
+- the attention caches, indexer keys and block keys of the 12 attention blocks and the MTP block (6.5, 0.81 and
+  0.41 GiB);
+- the 36 DeltaNet blocks' recurrent state (108 MiB) and the convolution state of those and of the n-gram layer;
+- what the MTP block reads of the last verify (`_vh`).
+
+The shared scratch is Qwen4's kind: the verify's rollback buffers, a padded call's copy of the state, the MTP
+block's hidden at the last draft, the n-gram rows. The same three kernels read the caches (`qsa_attention`,
+`qsa_attention_group`, `qsa_block_keys`), and the check at start (14.5) finds no other. The caches and indexer keys
+are 26 regions, 29.25 KiB a position, backed 16,384 positions (468 MiB) at a time. Besides them a session holds
+0.5 GiB, and its 8 checkpoint slots (113 MiB each).
+
+**Checkpoint slots made at the start.** The session object makes its slots on first use, one realize per tensor:
+584 realizes, about 6 s. A new session's first request waited for them (a side request's first token: 7.8 s in
+15.3's first run). `build` now makes every session's slots in one realize: 0.6–1.7 s at the start.
+
+**Memory on `UD-Q4_K_XL`.** After the warm-up, 15.7 GiB are available (the arenas take 5.9 GiB). Making the
+sessions frees the first session's caches. With 2 sessions the pool's budget is 13.0 GiB (466,641 positions), and
+each further session takes about 1.5 GiB of it (its 0.5 GiB, its slots and its programs' copies): 4.2 GiB with 8
+sessions (150,510 positions). 16 do not fit. Gufo refuses more than 3 sessions at this context (13.4).
+
+**The zeroing program's own memory.** The first run with 8 sessions was stopped by the memory watchdog, 40 s into
+the agent bench, right after a session's first backing. Available memory logged at each stage of the start showed
+each session's first step taking 0.91 GiB, not the 0.46 GiB the pool counts. The rest is C1's zeroing program
+(`tinyllm.sessions.regions.Zeroing`):
+- each store's source is a zeros tensor of the unit's size, and tinygrad makes it real: one kernel writes the zeros
+  to a new buffer, a second copies them into the region;
+- the captured program keeps those buffers as its scratch, one step's worth (0.46 GiB on Flash-Next), and its first
+  call, before the capture, leaves as much in tinygrad's cache of freed buffers;
+- the pool checks the machine's memory before a backing, and the zeroing runs after the check.
+
+Flash-Next's sessions have a zeroing of their own (`flash.Zeroing`): each store reads a zero row one position long,
+realized once per shape (a few KiB a session), broadcast along the positions. A store is one kernel; the program and
+its first call take no memory (measured on the GPU: 0.000 GiB against 0.133 GiB for the original's two calls at the
+test's shapes), and both zero exactly their positions. Qwen4's sessions keep the original, untouched: its 396 MiB a
+session are the 2 GiB that 14.5 could not trace with 4 sessions (4 × 396 MiB, and the cache's).
+
+### 15.2 Measured: two sessions (`tools/flash_sessions_probe.py`)
+
+The probe of 14.2: conversations A (greedy) and B (sampled, top-k 20) of three turns each, alone on the first
+session, then taking turns call by call on two sessions, then A alone on the second; and A on today's runner fed in
+slices of four calls.
+
+| Model, drafting | Result | A second session | A switch | Pool (2 sessions) |
+|---|---|---|---|---|
+| `UD-Q4_K_XL`, MTP | PASS: every turn the same tokens and reuse as alone (4,865 of 5,029; 2,818 of 2,923; resumes at 4,865 and 2,560) | 0.52 GiB, slots 1.7 s | 26 µs | 14.3 GiB |
+| `UD-IQ4_XS`, MTP, 524,288 with `dynamic` YaRN | PASS | 0.92 GiB | 25 µs | 25.4 GiB |
+| `UD-IQ4_XS`, DFlash2 drafter | PASS (reuse 5,017 of 5,029 with the drafter) | 5.52 GiB, slots 0.6 s | 24 µs | 27.0 GiB |
+
+In each run nothing outside the sessions' own state changed while they took turns, or only the n-gram reader's
+counters.
+- The figures are from runs on the committed code, after step 4's zeroing (15.1). Each probe passed before steps 3
+  and 4 too, with the same results.
+- The YaRN probe's first run had 5.0 GiB less pool (20.4 GiB). That run built its programs in the process (warm-up
+  1,105 s against 18.8 s loaded).
+
+### 15.3 YaRN: a factor per session
+
+With `--yarn dynamic` past the native context (docs/04), the factor follows the conversation's length: when a
+prompt goes past 262,144 positions, every cached key is rotated again for the new factor
+(`tinyllm.tg.yarn.Rotation`). One factor on the session object would let one conversation's length change another's
+keys. So each session holds a rotation of its own (`flash_yarn.SessionRotation`, a host attribute swapped at a
+switch):
+- a change rotates the session's keys at the positions its regions have backed only (past them nothing is backed);
+- the rotary tables stay one shared set, and follow the session held (`Tables.follow` after each switch), written
+  from a copy kept per factor, the model's own for factor 1.
+
+A CPU test checks that a change rotates the backed positions only, as `rerotated` gives, and that the tables follow
+another session back to the model's own bit for bit.
+
+**Through the server** (`tools/flash_yarn_sessions.py`, `UD-IQ4_XS` at `--ctx 524288 --yarn dynamic --sessions 3`,
+greedy; on `UD-Q4_K_XL` the warm-up holds whole caches twice the native ones, 7.8 GiB more than at 262,144, where
+15.7 GiB are left):
+- Turn 1: 137,295 tokens at factor 1, both passphrases right.
+- Turn 2: 335,508 tokens, 137,216 of them reused. Its session took factor 2: "the keys of 13 attention layers at
+  344,064 positions rotated again in 770 ms" (696 ms in the first run). All three passphrases right; prefill 882
+  tok/s.
+- A side request on another session (2,490 tokens, 96 out) at factor 1: the same reply, by hash, as the same request
+  alone on a fresh server.
+- Turn 3 on the first session: no factor change in the log, 335,360 tokens reused, the passphrases right in reverse
+  order; first token in 0.71 s.
+- All of it ran on the committed code, after step 4. A run before steps 3 and 4 gave the same answers, reuse and
+  side-request hash.
+
+### 15.4 The DFlash2 drafter
+
+With `--draft-model`, a session's own are the drafter's cache too: a tensor per drafter layer, in a list
+(`session.dflash.cache`; `_Item` makes each a place). It holds position p at index p plus the drafter's window and
+block, so its positions axis is not the native context's and its ranges do not end on the 2 MiB a region's must:
+it is held whole, 5.04 GiB a session at 262,144 positions. The drafter has no `_vh`, no extended chains and no
+copied blocks, and no padded prefill calls (they need the MTP block), so the program that copies a padded call's
+state never runs and is not required to be captured.
+- On `UD-IQ4_XS` the probe passed (15.2): 5.52 GiB a session.
+- On `UD-Q4_K_XL` the drafter's warm-up goes below the 8 GiB floor, on main as on the branch, so it was not run
+  there.
+- The drafter is slower than MTP on Flash-Next (docs/04), and each session holds its 5 GiB whole: MTP stays the
+  default.
+
+### 15.5 Measured: a request alone, and a short one during a long prompt (`tools/sessions_bench.py`)
+
+14.3's run on Flash-Next `UD-Q4_K_XL` (MTP, the server's defaults), port 8011, programs restored from a copy of
+main's set, greedy: a short request alone (1,512 prompt tokens), three long ones (19,014–19,491 tokens, 256 out), and
+one more long one with a short one (1,685 tokens) sent 4 s into its prompt.
+
+**A request alone.** Two pairs of server starts; the prompt rate is the median of the three long requests, measured
+by the client from each request's start to its first token:
+
+| Pair | `--sessions 1` | `--sessions 2` | Gap |
+|---|---|---|---|
+| 1 (1 first) | 1,286 tok/s | 1,271 tok/s | 1.2% |
+| 2 (2 first) | 1,296 tok/s | 1,272 tok/s | 1.9% |
+| after 15.1's zeroing | | 1,272 tok/s | |
+
+- Decoding: 47.7 and 49.6 tok/s at 1 session, 48.1, 47.4 and 47.6 at 2 (medians of the three).
+- **The same tokens:** every reply was hashed (reasoning, text and tool calls). All six, the overlapping pair's
+  included, are the same at 1 and at 2 sessions, in every run.
+
+**A short request during a long prompt:**
+
+| | `--sessions 1` | `--sessions 2` |
+|---|---|---|
+| The short request's first token | 13.19–13.39 s (queued 11.8–12.1 s) | 1.94–1.95 s |
+| The bound: one call plus its own prompt alone | | 2.86 s |
+| The long request's first token | 14.69–14.89 s | 16.63–16.70 s |
+| The short request's decode | 60.2–60.4 tok/s | 2.8–2.9 tok/s |
+
+- The long prompt pays 1.8 s: the short prompt (1.25 s alone) and the short request's draft-and-verify cycles
+  between its calls.
+- The short request decodes one cycle per prefill call of the long prompt (1.35 s each), as on Qwen4 (14.3): C6's.
+
+### 15.6 Measured: the agent pattern (`tools/concurrent_bench.py`, as in 13.4)
+
+C0's bench (13.4): users of a coding agent, 6 turns each, a side request after every turn and the next turn 0.1 s
+later, greedy, at most 512 tokens a reply. One server start per run, Flash-Next `UD-Q4_K_XL`, the server's defaults
+(4 MTP drafts, chains continued by 3, copied blocks of 15, the native 262,144 context).
+
+| Users | Sessions | Later turns: first token median (p90) | Their prompts reused | Side requests: first token median | Later turns: decode median | Total tok/s |
+|---|---|---|---|---|---|---|
+| 1 | 2 | 3.06 s (3.24) | 81% | 0.48 s | 34.9 | 39.0 |
+| 2 | 4 | 3.38 s (6.70) | 81% | 0.60 s | 16.5 | 39.0 |
+| 4 | 8 | 3.92 s (22.63) | 59% | 0.86 s | 8.4 | 35.2 |
+| 8 | 8 | 48.81 s (95.52) | 9% | 31.63 s | 4.8 | 27.5 |
+
+C0 (`--sessions 1`, 13.4): 6.16, 30.07, 63.50 and 129.92 s at 1, 2, 4 and 8 users; 76% reused alone, nothing from
+2 users on; 22.6–35.9 tok/s in total. Gufo at 616aafff (13.4, at `--context 65536`: it refuses more than 3 sessions
+at the native context): 2.48, 2.35, 2.62 and 12.23 s, 79–81% reused, 45.4, 54.6, 64.5 and 71.7 tok/s in total.
+
+- **1 user: 3.06 s, against Gufo's 2.48 s on this bench and its 2.7 s on the user's test of 2026-11-28** (tinyllm's
+  was 6.9 s there, 6.16 s here in C0). Each later turn ran on session 0 and each side request on session 1. A later
+  turn's first token is:
+  - 0.39–0.57 s in the queue: the side request's prompt call is in flight when the turn arrives. That call runs 243
+    of its 499 tokens: the side session resumes from its checkpoint at 256, on the 256-token grid, because the state
+    after the last side request holds that request's reply too;
+  - its own 1,452–3,233 new tokens at 1,094–1,209 tok/s (the engine's count), 2.5–2.7 s for the usual 2,700–3,200;
+  - the side request's draft-and-verify cycles between its calls.
+
+  Gufo reuses the same share of each turn's prompt (80%). Its side requests start from its cache (0.01 s), so
+  nothing waits for them.
+- **2 users on 4 sessions:** a session per stream, every turn finds its conversation (81%), 3.38 s against Gufo's
+  2.35 s.
+- **4 users on 8 sessions:** the budget, 4.1 GiB, is 9 steps of 16,384 positions for 8 sessions. Idle sessions gave
+  their positions up 16 times (no request ended with an error), so some turns ran their prompts again: 59% reused,
+  p90 22.6 s. The median, 3.92 s, against Gufo's 2.62 s.
+- **8 users on 8 sessions:** 16 streams on 8 sessions, as 14.4's 2 users on 2 sessions: side requests take
+  conversations' sessions, 45 give-ups, 9% reused, the queue's median 30 s. 48.8 s against C0's 129.9 s and Gufo's
+  12.2 s (8 sessions too, but its host-RAM cache restores conversations into any of them, 14.5). 16 sessions do not
+  fit on `UD-Q4_K_XL` (15.1).
+- **The totals are one stream's, shared** (27.5–39.0 tok/s, Gufo 45.4–71.7): C3–C5's batching.
+
+### 15.7 The oldest session at 262,144
+
+`tools/yarn_needle.py` through `tinyllm serve --sessions 4` on `UD-Q4_K_XL` at the native context (`--native 262144
+--first 0.5 --total 246000`): two turns of one greedy conversation of llama.cpp's sources, with passphrases in
+comments.
+- **Turn 1:** 137,295 tokens, prefill 1,165 tok/s; both passphrases right.
+- **Turn 2:** 247,576 tokens, 137,216 of them reused. Its session backed all 262,144 positions in 204 ms (the
+  prompt, its 96 tokens out and two calls, in whole steps; 8.7 GiB held by the four sessions). Prefill 967 tok/s over
+  the 110,360 new tokens; all three passphrases right, in order.
+- The lowest available memory was 9.4 GiB.
+
+### 15.8 Section 7's proof: `--sessions 1` replays main
+
+- **The code.** Against main (1a35e84), the branch adds new files and changes one existing one,
+  `tinyllm.server.serve`: the refusal of `--sessions` for models other than Qwen4 becomes the dispatch to
+  `flash_serve` (which refuses every model but Flash-Next), and the help text names Flash-Next. With one session,
+  both models run main's code: Qwen4 returns before the changed lines, and Flash-Next passes them. Nothing under
+  `tinyllm.qwen4`, `tinyllm.tg`, `tinyllm.runner` or C1's `tinyllm.sessions` modules changed, so the program keys
+  are main's.
+- **The replay.** `tools/agent_bench.py` (8 greedy requests, prompts of 4.3k–22.8k tokens) went through `tinyllm
+  serve` with its default arguments, one server start each, from main and from the branch, with copies of main's
+  saved programs. The counts compared are each request's finish, prompt, reused, output and copied tokens, cycles
+  and accepted drafts.
+
+| Model | Request lines | Programs | Prefill, per-request median | Decode, per-request median |
+|---|---|---|---|---|
+| Flash-Next `UD-Q4_K_XL` | identical in every logged count, and to C1's four replays (14.6) | main's set loaded by both (ready 17.9 s, the branch 18.2 s) | 1,138 tok/s (main 1,114) | 57.30 tok/s (main 56.45) |
+| Qwen4 `UD-Q4_K_XL` | identical to C1's replays of main and of C1's branch (14.6); main's own runs differ from start to start (below) | main's set loaded by both (ready 4.5 s) | 2,156 tok/s (main 2,126) | 82.60 tok/s (main 79.55) |
+
+**Qwen4's replies vary from start to start, on main.** Main's code gave three different sets of request lines in
+three starts today: C1's lines once, and lines that differ from the second request on in one start and from the
+sixth in another. The branch gave C1's lines in one start; in another, its last request took one cycle more. In all,
+4 of 7 Qwen4 replays give C1's lines.
+- The programs were loaded from the same saved set each time, greedy, on the same prompts. Flash-Next's six replays
+  (C1's four and these two) are all identical.
+- So a computation in Qwen4's single-stream path does not give the same result from one start to the next. That is
+  main's code, which C2 does not touch; it is not traced here.
+
+**The GPU tests on this branch** (`pytest -m gpu` in five runs, one after another, tinyllm's cache directory moved
+aside): all 74 pass.
+- The 51 kernel tests, in three runs: 30 in 4 min, 20 in under an hour, and the checkpoint inside a padded call
+  alone in 14 min 49 s.
+- The 11 AMD goldens (Flash-Next's `UD-IQ4_XS` and `UD-Q4_K_XL` among them, unchanged), the fixed-length chunks,
+  the two program tests and the server's SDK checks: 15 in 39 min 34 s.
+- Qwen4's 8 (its kernels, its own paths, and its `UD-Q4_K_XL` and `UD-Q8_K_XL` goldens): 25 min 6 s.
+
+### 15.9 The C2 criteria
+
+| Criterion (section 9) | Status |
+|---|---|
+| `--sessions 1`: section 7's proof | met: main's request lines replayed exactly on Flash-Next, and on Qwen4 as C1 recorded them (main's own Qwen4 replies vary between starts, 15.8); main's sets loaded; Flash-Next's and Qwen4's goldens unchanged, with the rest of the GPU tests (15.8) |
+| A side request leaves the conversation's state intact | met: the probe with MTP, with `dynamic` YaRN and with the drafter (15.2); every later turn at 1 and 2 users reused 81% (15.6) |
+| One request alone within 3% of `--sessions 1` | met: 1.2% and 1.9% between server starts, every reply the same (15.5) |
+| A short request during a 20,000-token prompt: at most one call plus its own prompt | met: 1.94–1.95 s against 2.86 s (15.5) |
+| The oldest session reaches 262,144 | met: 247,576 tokens with 4 sessions, all 262,144 positions backed, every passphrase right (15.7) |
+| YaRN factor per session (`--yarn`) | met: a conversation took factor 2 on its session; a side request at factor 1 gave the reply it gives alone (15.3) |
+| The DFlash2 drafter's state (`--draft-model`) | met on `UD-IQ4_XS` (15.2, 15.4); on `UD-Q4_K_XL` the drafter's warm-up goes below the floor, on main too |
+| Later turns' first token at or below Gufo's, and its 2.7 s on the 2026-11-28 test | not met: 3.06 s at 1 user against 2.48 s (and 2.7 s), 3.38 s at 2 users against 2.35 s, 3.92 s at 4 against 2.62 s; at 8 users on the 8 sessions that fit, 48.8 s against 12.2 s (15.6). Halved from C0's 6.16 s at 1 user |
+
+**What stands between the later turns and Gufo's** (15.6), in order of size:
+- the turn's own prefill, about 2.5 s for its 2,700–3,200 new tokens at about 1,200 tok/s;
+- 0.4 s behind the side request's prompt call, which runs 243 tokens again because the side session resumes from
+  the checkpoint on the 256-token grid;
+- at 4 and 8 users, the pool: on `UD-Q4_K_XL` 8 sessions are what fits, and a session per stream would need 16.
