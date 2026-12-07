@@ -192,15 +192,17 @@ print(reply.choices[0].message.content)
   4, 49 s for 16.
 - With `--batch` (and `--sessions 3` or more), when 3 or more requests decode at once, one call decodes them all:
   the weights and experts are read once for every row, and each row keeps its own session's caches and state.
-  Fewer take turns with drafting, as above, so a request alone ran within 2% of `--sessions 1` (on 2 of 7 starts
-  measured after decoding load, 7% below it; the cause is not traced, docs/07-concurrent-requests.md, section 16).
+  Fewer take turns with drafting, as above, so a request alone ran 1.7% below `--sessions 1`. After decoding load
+  it ran 7% below on 2 of 9 starts, and plain `--sessions 8` slowed too on 1 of 5 (the cause is not traced,
+  docs/07-concurrent-requests.md, section 16).
   - With N requests decoding at once, the total rate was 89 tok/s at 3, 101 at 4 and 132 at 8, against about
     79 tok/s taking turns at each count. Each request decoded at 29.6, 25.2 and 16.5 tok/s.
   - With an agent's users (16 sessions), the total was 75.6 tok/s with 4 users and 75.1 with 8, against 61.6 and
     60.4 taking turns. Later turns started as soon, or sooner (docs/07-concurrent-requests.md, section 16).
   - With more than one session, a request's text may depend on how many requests decode beside it: a batched row
     rounds apart from one-row decoding, as the MTP verify does. A request's text does not depend on which row or
-    neighbours it has.
+    neighbours it has: that held for every set built so far, and since a new kernel search could choose other
+    code, `tools/batch_rows_check.py` checks a newly built set.
   - The batched programs (3 to 8 rows) are built at the first start, which takes about 4 to 5 minutes more, and
     are kept beside Qwen4's own. Later starts load them in seconds. They take 2.9 GiB of the memory for positions
     (5.5 GiB in the start that builds them). `--batch` refuses `--yarn`.

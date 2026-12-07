@@ -1678,33 +1678,36 @@ C1's path, the single-stream path in its session.
 - A short request 4 s into a long prompt got its first token after 1.11 s on the batch server (the bound, one call
   plus its own prompt: 1.52 s), against 6.05 s with one session.
 
-**After load.** The same three requests on 7 starts of `--sessions 8 --batch` after decoding load: 16.4's decode
-bench on 2 starts, 8 clients decoding for 150–180 s on 5. Again every request made the same cycles and accepted the
-same drafts.
+**After load.** The same three requests after decoding load: 16.4's decode bench on 2 starts, 8 clients decoding for
+150–180 s on the others. Starts of `--sessions 8 --batch` and of C1's `--sessions 8` (no batched programs), the last
+six interleaved. Again every request made the same cycles and accepted the same drafts.
 
 | After load | Starts | Decode, per-request median | Prompt, per-request median | Cycle, ms (the three requests) |
 |---|---|---|---|---|
-| `--sessions 8 --batch` | 5 | 76.6–77.1 tok/s | 2,234–2,248 tok/s | 29.0, 30.0, 29.1 |
+| `--sessions 8 --batch` | 7 | 76.6–77.1 tok/s | 2,234–2,248 tok/s | 28.9–29.3, 29.9–30.5, 28.8–29.5 |
 | `--sessions 8 --batch` | 2 | 71.8–72.0 tok/s | 2,191–2,202 tok/s | 30.8, 32.2, 30.9 |
-| C1, `--sessions 8` | 1 | 76.6 tok/s | 2,222 tok/s | 29.7, 30.3, 29.0 |
+| C1, `--sessions 8` | 4 | 76.6–77.0 tok/s | 2,222–2,233 tok/s | 28.8–29.7, 30.0–30.3, 28.8–29.0 |
+| C1, `--sessions 8` | 1 | 74.4 tok/s | 2,202 tok/s | 30.6, 30.9, 30.4 |
 
-- On 5 of the 7 starts a request alone ran as fast as on a fresh start, or slightly faster: within 1.2% of
+- On 7 of the 9 `--batch` starts a request alone ran as fast as on a fresh start, or slightly faster: within 1.2% of
   `--sessions 1`.
 - **On 2 of them every cycle took 1.5–2.5 ms more, and decode was 7% below `--sessions 1`.** The time is the cycles'
   own: the same cycles and drafts, prompts 2% slower too.
-- The four starts measured with the GPU's and CPU's sensors read during the run were all fast: the GPU at 73–77 °C
-  and 2,519–2,539 MHz, the CPU at about 2.0 GHz during the requests. The 2 slow starts had no sensors logged, so
-  whether a clock or a temperature differed there is not known. The cause is not traced. A request alone runs C1's
-  code in both states; what the batch server adds is the loaded batched programs (2.9 GiB) and, after load, the
-  batched calls that ran before.
+- **C1's path shows a slower state too:** 1 of its 5 starts after the same load ran its cycles 0.9–1.7 ms longer than
+  its other starts, its prompts at the slow `--batch` starts' 2,200 tok/s, and decoded 3.4% below them. Without
+  `--batch` no batched program is loaded or called. So the state is not `--batch`'s. Like `--sessions 1`'s own spread
+  between starts (75.9 against 77.5 tok/s), it comes on code main runs.
+- The four `--batch` starts measured with the GPU's and CPU's sensors read during the run were all fast: the GPU at
+  73–77 °C and 2,519–2,539 MHz, the CPU at about 2.0 GHz during the requests. So were 3 of the 5 without. The
+  cause is not traced.
 
 ### 16.7 Section 7's proof: the paths without `--batch` are main's
 
 - **The code.** Against main (badd186), the branch's sources, tests and tools add 1,978 lines and remove none.
   Under `tinyllm.qwen4`, `tinyllm.tg`, `tinyllm.runner` and C1's and C2's `tinyllm.sessions` modules the diff is
   empty. The one existing source file changed is `tinyllm.server.serve`: the `--batch` option, its dispatch to
-  `qwen4_batch_serve` before C1's, and its refusal for other models. Without `--batch`, every model takes the path it took on main. The program
-  keys are main's: every replay below loaded main's saved sets.
+  `qwen4_batch_serve` before C1's, and its refusal for other models. Without `--batch`, every model takes the path
+  it took on main. The program keys are main's: every replay below loaded main's saved sets.
 - **The replays.** `tools/agent_bench.py` (8 greedy requests, prompts of 4.3k–22.8k tokens) through `tinyllm serve`,
   one server start each, with copies of main's saved programs. The counts compared are each request's finish,
   prompt, reused, output and copied tokens, cycles and accepted drafts.
@@ -1736,7 +1739,7 @@ as in 15.8): all 74 pass.
 | Never below C1's total at the same occupancy | met: on the decode bench 80.7, 89.0, 100.9 and 132.0 against 79.4, 78.8, 79.6 and 78.9 at 2, 3, 4 and 8 (wall clock 71.1, 77.2, 85.9 and 107.0 against 69.9, 65.5, 70.3 and 69.9); on the agent pattern 75.6 and 75.1 against 61.6 and 60.4 at 4 and 8 users (16.4, 16.5) |
 | The scheduler picks batched decoding or C1's turns, whichever gives the larger total | met: turns for 1 and 2 decoding (80 tok/s against 72.9 batched at 2), one call from 3 (87–89 against 79) (16.2–16.4) |
 | Outputs as decision 3 says | met, as decided (a): a request's text may depend on how many requests decode beside it, not on its row or its neighbours (bit for bit at every row count, on the served set too); against one row, greedy tokens agree at 15–16 of 16 steps and the text's NLL is level (16.2) |
-| One session within 3% of `--sessions 1` | met on fresh starts: 1.7% below (16.6). After decoding load, 5 of 7 starts within 1.2%; 2 ran 7% below, with each cycle 1.5–2.5 ms longer, cause not traced (16.6) |
+| One session within 3% of `--sessions 1` | met: 1.7% below on fresh starts; after decoding load, 7 of 9 starts within 1.2%, while 2 ran 7% below, each cycle 1.5–2.5 ms longer. C1's path without `--batch` slowed likewise on 1 of 5 starts after the same load (3.4%), so the slow state is not `--batch`'s; its cause is not traced (16.6) |
 | Without `--batch`: section 7's proof | met: no change under the models', `tg`'s, `runner`'s or C1's and C2's modules; main's request lines replayed on Flash-Next and on Qwen4 with 2 sessions; main's sets loaded; the 74 GPU tests pass, the goldens among them (16.7) |
 
 **Left as they were** (C1 and C2 reported them): Qwen4's `regions.Zeroing` holds 396 MiB the pool does not count,
