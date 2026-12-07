@@ -348,6 +348,15 @@ C3's to check.
 | C6. Prompts beside decoders | A long prompt's call split into layer groups, with a decode round between them (Gufo: 512-token units, 250 ms decoder wait). Per model, in its own code. | While a 20,000-token prompt runs, no decoding session waits more than the target. A short request's first token within 1.5 s (docs/03). A lone prompt's rate unchanged. |
 | C7. Documents | README: `--sessions`, memory, the numbers; docs/03's phase 2 pointing here; the llama-swap entries, if the user wants sessions there. | README covers it before any tag or push. |
 
+**The files each step is checked on** (the user, 2026-12-07). Every step must serve all four required files:
+Flash-Next `UD-IQ4_XS` and `UD-Q4_K_XL`, Qwen4 `UD-Q4_K_XL` and `UD-Q8_K_XL`. C0 to C3 were checked on one file per
+model (Qwen4 `UD-Q4_K_XL`, Flash-Next mostly `UD-Q4_K_XL`), and Qwen4 `UD-Q8_K_XL` has not run `--sessions` or
+`--batch`. In the user's order:
+- C4 to C7 are built and checked on Flash-Next `UD-IQ4_XS` and Qwen4 `UD-Q4_K_XL`. A Flash-Next criterion set
+  against a `UD-Q4_K_XL` figure (C0's table and baselines, C2's numbers) is measured again on `UD-IQ4_XS`.
+- Then a last pass brings in Flash-Next `UD-Q4_K_XL` and Qwen4 `UD-Q8_K_XL` for every step. Each step's criteria
+  are checked on those two as well.
+
 ## 10. Order and reasons
 
 - **C0 first.** The mechanism (section 5) and the targets (section 4) both depend on numbers that do not exist yet.
