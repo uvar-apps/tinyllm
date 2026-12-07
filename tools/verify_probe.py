@@ -20,7 +20,8 @@ The runner is built and warmed up as `tinyllm serve` builds it, and N sessions a
    b. The same on the same sessions in another order: each session's results must be identical bit for bit.
 3. Cycles against C1: each session alone, its prompt then `--cycles` greedy cycles of K drafts (`feed_speculative`
    with the count forced: no copied block, no continued chain); then the same sessions batched (the draft program,
-   the n-gram rows, the verify program). Per cycle, while the two texts agree: the drafts, n and the tokens.
+   the n-gram rows, the verify program). Per cycle, while the two texts agree: the drafts, n and the tokens. With
+   `--drafts` a count C1 does not verify, the batched cycles alone.
 4. `--time` batched cycles from where 3 left the sessions, each waited for: milliseconds in the draft call, the
    host's work between, the verify call and the host's work after; tokens a cycle; tokens a second.
 """
@@ -77,6 +78,7 @@ def main() -> int:
     ap.add_argument("--cycles", type=int, default=16, help="cycles compared with C1")
     ap.add_argument("--chars", type=int, default=9000, help="characters of each prompt")
     ap.add_argument("--time", type=int, default=30, help="timed cycles after the comparisons")
+    ap.add_argument("--drafts", type=int, default=None, help="drafts a batched cycle (default: the session's K)")
     args = ap.parse_args()
     counts = [int(c) for c in args.rows.split(",")]
     if max(counts) > args.sessions:
@@ -144,7 +146,7 @@ def main() -> int:
         f"{args.sessions} sessions in {time.perf_counter() - t:.1f}s; available {mem_available():.1f} GiB", flush=True
     )
 
-    K = int(session.speculative)
+    K = args.drafts or int(session.speculative)
     R = K + 1
     r1 = int(session._chain_rows) + 1
     print(f"K={K} drafts a cycle, verify of R={R} rows; the MTP block's catch-up over {r1} rows")
@@ -426,6 +428,14 @@ def main() -> int:
 
     def against_c1(rows: list[int]) -> list[int]:
         """3: each session alone with C1's cycles, then batched; returns each session's next token after."""
+        if K not in session.verify_counts:  # C1 verifies only its own counts: the batched cycles alone
+            print(f"B={len(rows)}: C1 verifies {session.verify_counts} drafts, not {K}: no comparison")
+            last = [ref_first[i] for i in rows]
+            for i in rows:
+                prefill(i)
+            for _ in range(args.cycles):
+                last = cycle(rows, last)[0]
+            return last
         params = np.tile(np.asarray(GREEDY, dtype=np.float32), (int(session.speculative_rows), 1))
         c1: dict[int, list[tuple[list[int], int, list[int]]]] = {}
         for i in rows:

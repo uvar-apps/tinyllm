@@ -28,6 +28,12 @@ each session's previous verify rows (the cache written for all of them, the feed
 then K - 1 steps of one row a session; each draft the draft head's most likely token, the head read once for all
 the sessions.
 
+The rows the shared part runs on are padded (`padded`): over 8 rows, a count that is not a multiple of 16 sends
+every quantized projection and the head to tinygrad's decode kernel with one row a wave, each row reading the
+weights again (`amd_gguf._quant_decode_kernel`: `token_tile` is the row count up to 8 rows, else 1), where a
+multiple of 16 runs on the matrix-core kernels. The extra rows copy the last real row (a copy routes to the same
+experts), go through the shared part only, and are dropped: what touches a session reads its real rows.
+
 A row's bits must not depend on its place in the call, as in C3: the custom kernels that touch a session's state run
 a session at a time, the per-row arithmetic beside them runs once over all the rows on searched kernels that keep
 rows alike or on C3's kernels of fixed code, and each row's sampler and top-k read a copy of its own logits. Decision
@@ -66,6 +72,23 @@ from tinyllm.tg.sampler import PARAMS, sample_row
 # what the programs take of a session: C3's, and what the MTP block reads of the last verify
 STATE = (*qb.STATE, "_vh")
 ROW_TILE = qwen4_delta.ROW_TILE
+DECODE_ROWS = 8  # tinygrad's decode kernel reads a weight once for up to this many rows
+MMA_ROWS = 16  # the matrix-core kernels take multiples of this many rows
+
+
+def padded(rows: int) -> int:
+    """The rows the shared part of a call of `rows` runs on: up to DECODE_ROWS as they are, else the next multiple
+    of MMA_ROWS (between, each row would read every quantized weight again)."""
+    return rows if rows <= DECODE_ROWS or rows % MMA_ROWS == 0 else -(-rows // MMA_ROWS) * MMA_ROWS
+
+
+def _pad_rows(t: Tensor, P: int) -> Tensor:
+    """t with its rows (axis 1) padded to P with copies of its last row."""
+    T = int(t.shape[1])
+    if P == T:
+        return t
+    last = t[:, T - 1 : T]
+    return t.cat(last.expand(*(P - T if i == 1 else s for i, s in enumerate(last.shape))), dim=1)
 
 
 def state_keys(contexts: Any) -> list[tuple[int, str]]:
@@ -196,7 +219,7 @@ def _freqs(table: Tensor, positions: Sequence[Any], R: int) -> Tensor:
 def verify(
     model: Any, rows: Sequence[qb.Row], tokens: Tensor, positions: Sequence[Any], R: int, table: int
 ) -> tuple[Tensor, Rollback]:
-    """The streams before the final mixer, (1, B x R, count, dim), of tokens (1, B x R) int32: session b's rows
+    """The streams before the final mixer, (1, padded(B x R), count, dim), of tokens (1, B x R) int32: session b's rows
     b R .. b R + R - 1 at positions[b] .. positions[b] + R - 1 (positions[b] a bound variable), on the state in
     rows[b], its n-gram rows read from the host table's slots table + b R ..; and what `commit` writes once the
     accepted counts are known."""
@@ -204,15 +227,16 @@ def verify(
     assert int(tokens.shape[1]) == B * R and len(positions) == B
     hc = model.config.hc
     back = Rollback(R)
-    x = _embed(model, tokens).float()
-    x = x.unsqueeze(2).expand(1, B * R, hc.count, x.shape[-1]).contiguous()
+    P = padded(B * R)
+    x = _pad_rows(_embed(model, tokens).float(), P)
+    x = x.unsqueeze(2).expand(1, P, hc.count, x.shape[-1]).contiguous()
     for block in model.blk:
         x = _block(block, x, rows, positions, R, table, back)
     return x, back
 
 
 def head(model: Any, h: Tensor) -> Tensor:
-    """Logits (rows, vocab) float32 of `verify`'s streams, as C3's head (`qwen4_batch.forward`)."""
+    """Logits (rows, vocab) float32 of `verify`'s streams (padded rows too), as C3's head (`qwen4_batch.forward`)."""
     x = model.output_hc.mix(h)[0]
     return model.output(model.output_norm(x))[0].float()
 
@@ -240,19 +264,20 @@ def _ple(
     """The n-gram layer (C3's `qwen4_batch._ple`) for R rows of each session: its convolution over the session's
     previous inputs and its rows; `commit` writes the state after the accepted rows."""
     B, n = len(rows), len(ple.ple.multipliers)
-    emb = ple.table.read(table, B * R, xs.device).reshape(1, B * R, -1).float()
+    T, P = B * R, int(xs.shape[1])
+    emb = _pad_rows(ple.table.read(table, T, xs.device).reshape(1, T, -1).float(), P)
     if tl_hc.stream_rms_norm(ple.norm_query, xs, check=True) is None:
         s = (ple.norm_key(ple.key(emb).reshape(xs.shape)) * ple.norm_query(xs)).sum(-1, keepdim=True) * ple.dim**-0.5
     else:
         s = ple._score(emb, xs)
     gated = ple.value(emb).unsqueeze(2) * (s.sign() * s.abs().clamp(min_=1e-6).sqrt()).sigmoid()
     states = [row.of(ple, "conv_state") for row in rows]
-    window = _windows(states, ple.norm_conv(gated).flatten(2), positions, R)  # (B, hist + R, C)
+    window = _windows(states, ple.norm_conv(gated[:, :T]).flatten(2), positions, R)  # (B, hist + R, C)
     back.windows.append((states, window))
     weight = ple.conv1d["weight"]
     taps = (window[:, i * n : i * n + R] * weight[:, i] for i in range(weight.shape[1]))  # `short_conv`'s
     conv = functools.reduce(operator.add, taps).silu()
-    return (gated + conv.reshape(gated.shape)).contiguous()
+    return (gated + _pad_rows(conv.reshape(1, T, *gated.shape[2:]), P)).contiguous()
 
 
 def attention(block: Any, x: Tensor, rows: Sequence[qb.Row], positions: Sequence[Any], R: int) -> Tensor:
@@ -262,9 +287,9 @@ def attention(block: Any, x: Tensor, rows: Sequence[qb.Row], positions: Sequence
     cfg, ind = block.config, block.indexer
     idx = ind.idx
     B = len(rows)
-    T = B * R
+    T, P = B * R, int(x.shape[1])  # x's rows past T: padding (`padded`)
     assert cfg.attn_output_gate and cfg.qk_norm == cfg.head_dim, "Qwen4's attention: gated output, per-head norms"
-    q, k, v = block.attn_q(x), block.attn_k(x), block.attn_v(x)
+    q, k, v = (proj(x)[:, :T] for proj in (block.attn_q, block.attn_k, block.attn_v))
     qg = q.reshape(1, T, cfg.n_heads, 2, cfg.head_dim)
     q, gate = qg[:, :, :, 0, :], qg[:, :, :, 1, :].reshape(1, T, cfg.n_heads * cfg.head_dim)
     q = block.attn_q_norm(q.reshape(1, T, cfg.n_heads, cfg.head_dim).transpose(1, 2))
@@ -274,8 +299,8 @@ def attention(block: Any, x: Tensor, rows: Sequence[qb.Row], positions: Sequence
     q = apply_rope(q[..., : cfg.rope_dim], freqs).cat(q[..., cfg.rope_dim :], dim=-1).contiguous()
     k = apply_rope(k[..., : cfg.rope_dim], freqs).cat(k[..., cfg.rope_dim :], dim=-1)
     kv_rows = Tensor.stack(k, v).contiguous()  # (2, 1, kv heads, B R, head dim)
-    keys = ind.attn_k(x).contiguous()
-    iqs = ind.q_norm(ind.attn_q_b(x).reshape(1, T, idx.n_heads, idx.head_dim))
+    keys = ind.attn_k(x)[:, :T].contiguous()
+    iqs = ind.q_norm(ind.attn_q_b(x)[:, :T].reshape(1, T, idx.n_heads, idx.head_dim))
     iqs = apply_rope(iqs.transpose(1, 2), freqs, idx.rope_interleave).transpose(1, 2).float().contiguous()
     kpool, topb = idx.kpool, idx.top_k // idx.kpool
     weight = ind.k_norm.weight.float()
@@ -292,7 +317,7 @@ def attention(block: Any, x: Tensor, rows: Sequence[qb.Row], positions: Sequence
         sel = q4_qsa.select(iqs[:, lo:hi].contiguous(), blk, pos, R, kpool, topb)
         outs.append(tl_qsa.attend(q[:, :, lo:hi].contiguous(), kv, sel, pos, R, kpool, topb, None))
     attn = outs[0].cat(*outs[1:], dim=2).transpose(1, 2).reshape(1, T, -1)
-    return block.attn_output(attn * gate.sigmoid())
+    return block.attn_output(_pad_rows(attn * gate.sigmoid(), P))
 
 
 def _delta(block: Any, x: Tensor, rows: Sequence[qb.Row], positions: Sequence[Any], R: int, back: Rollback) -> Tensor:
@@ -303,13 +328,13 @@ def _delta(block: Any, x: Tensor, rows: Sequence[qb.Row], positions: Sequence[An
     ssm = block.config.ssm
     assert not ssm.kda
     B = len(rows)
-    T = B * R
+    T, P = B * R, int(x.shape[1])  # x's rows past T: padding (`padded`)
     heads, v_dim, k_heads, k_dim = block.num_v_heads, block.head_v_dim, block.num_k_heads, block.head_k_dim
     assert k_dim % WARP_SIZE == 0 and v_dim % WARP_SIZE == 0
     x = x.half()
     states = [row.of(block, "conv_state") for row in rows]
     hist = int(states[0].shape[1])
-    window = _windows(states, block.attn_qkv(x), positions, R)  # (B, hist + R, channels)
+    window = _windows(states, block.attn_qkv(x)[:, :T], positions, R)  # (B, hist + R, channels)
     back.windows.append((states, window))
     # each row's own window, (B R, hist + 1, channels): what C3's kernels read of one row
     per_row = Tensor.cat(*(window[b : b + 1, j : j + hist + 1] for b in range(B) for j in range(R)), dim=0)
@@ -319,8 +344,8 @@ def _delta(block: Any, x: Tensor, rows: Sequence[qb.Row], positions: Sequence[An
     kn, kq = Tensor.empty_like(qn), Tensor.empty(T, k_heads, dtype=dtypes.float32, device=x.device)
     fxn = functools.partial(qwen4_delta._qk_kernel, heads=k_heads, dim=k_dim)
     qn, kn, kq = Tensor.custom_kernel(qn, kn, kq, per_row, weight, fxn=fxn)[:3]
-    beta_in = block.ssm_beta(x).contiguous().reshape(T, heads)
-    alpha_in = block.ssm_alpha(x).contiguous().reshape(T, heads)
+    beta_in = block.ssm_beta(x)[:, :T].contiguous().reshape(T, heads)
+    alpha_in = block.ssm_alpha(x)[:, :T].contiguous().reshape(T, heads)
     v = Tensor.empty(T, heads, v_dim, dtype=dtypes.float32, device=x.device)
     beta = Tensor.empty(T, heads, dtype=dtypes.float32, device=x.device)
     alpha = Tensor.empty_like(beta)
@@ -343,18 +368,18 @@ def _delta(block: Any, x: Tensor, rows: Sequence[qb.Row], positions: Sequence[An
         params = tuple(UOp.placeholder_like(t, slot=i) for i, t in enumerate(contig))
         kernel = _scan_kernel(*params, None, position.uop.unbound(), b * R, R, k_heads)
         core = core.after(kernel.call(*contig))
-    gate = block.attn_gate(x).float().contiguous().reshape(T, heads * v_dim)
+    gate = block.attn_gate(x)[:, :T].float().contiguous().reshape(T, heads * v_dim)
     norm = block.ssm_norm
     z = Tensor.empty(T, heads * v_dim, dtype=dtypes.half, device=x.device)
     fxn = functools.partial(deltafuse._out_kernel, eps=norm.eps, silu=bool(ssm.silu_gate), tile=0)
     z = Tensor.custom_kernel(z, Tensor(core), gate, norm.weight.contiguous(), fxn=fxn)[0]
-    return block.ssm_out(z.cast(x.dtype).reshape(1, T, -1))
+    return block.ssm_out(_pad_rows(z.cast(x.dtype).reshape(1, T, -1), P))
 
 
 def commit(back: Rollback, n: Tensor, positions: Sequence[Any], vhs: Sequence[Tensor], h: Tensor) -> list[UOp]:
     """The writes that leave each session as after its row n_b (n (B,) int32 on the device): the recurrent states
     replayed over the accepted rows, the convolution states from their windows, and `_vh` (vhs[b], (1, r + 1,
-    count, dim)) from the rows' streams h (1, B R, count, dim), the first R of its rows, the others zero, as
+    count, dim)) from the rows' streams h (1, padded(B R), count, dim), the first R of its rows, the others zero, as
     `UpstreamSession._checked` keeps them. The uops a program's output must come after."""
     R, B = back.R, int(n.shape[0])
     writes: list[UOp] = []
@@ -490,7 +515,8 @@ def drafts(
     B = len(rows)
     r1 = int(vhs[0].shape[1])
     h = vhs[0].cat(*vhs[1:], dim=1) if B > 1 else vhs[0]  # (1, B r1, count, dim)
-    g = _mtp_rows(mtp, _mtp_input(model, mtp, tokens, h), tokens, rows, prevs, r1, picked)
+    x = _pad_rows(_mtp_input(model, mtp, tokens, h), padded(B * r1))
+    g = _mtp_rows(mtp, x, tokens, rows, prevs, r1, picked)
     out = [_draft_tokens(session, g)]
     for j in range(1, K):
         last = out[-1].reshape(1, B)
