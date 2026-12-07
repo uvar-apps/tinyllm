@@ -111,7 +111,7 @@ def main() -> int:
     from tinyllm.sessions.rows_alike import rows_alike
     from tinyllm.tg import ngram as tl_ngram
     from tinyllm.tg import synchronize
-    from tinyllm.tg.sampler import OUTPUT, PARAMS
+    from tinyllm.tg.sampler import CANDIDATES, OUTPUT, PARAMS
     from tinyllm.tg.upstream import _mapped
     from tinyllm.weights import gguf
 
@@ -505,10 +505,16 @@ def main() -> int:
                 same[i] = False
                 rows_off = sorted({int(r) for r in np.argwhere(x[0] != y[0])[:, 0]})
                 fields = sorted({int(f) for f in np.argwhere(x[0] != y[0])[:, 1]})
-                gap = float(np.max(np.abs(x[0].astype(np.float64) - y[0].astype(np.float64))))
+                # fields: the token, the log-sum-exp, the candidates' logits, then their ids
+                gap = np.abs(x[0].astype(np.float64) - y[0].astype(np.float64))
+                values = gap[:, 1 : 2 + CANDIDATES]
+                worst = np.unravel_index(int(np.argmax(values)), values.shape)
+                size = abs(float(x[0][worst[0], 1 + worst[1]]))
                 notes.append(
-                    f"session {i}: call {c} first, rows {rows_off}, fields {fields[:8]}, largest {gap:.3e}, "
-                    f"n {x[1]}/{y[1]}"
+                    f"session {i}: call {c} first, rows {rows_off}, fields {fields[:8]}, tokens differ "
+                    f"{int(np.sum(gap[:, 0] > 0))}, log-sum-exp gap {float(np.max(gap[:, 1])):.3e}, largest logit "
+                    f"gap {float(np.max(values)):.3e} (of {size:.3e}), ids differ "
+                    f"{int(np.sum(gap[:, 2 + CANDIDATES :] > 0))}, n {x[1]}/{y[1]}"
                 )
                 break
         return same, common, "; ".join(notes)

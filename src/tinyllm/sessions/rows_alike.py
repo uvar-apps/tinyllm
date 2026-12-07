@@ -4,8 +4,9 @@ A batched call runs the rows of several sessions through one kernel wherever a r
 alone. tinygrad's search may vectorize such a kernel over its outputs (an UPCAST of an output axis, or matrix cores),
 and the outputs that share a vector then round apart: a row's bits come to depend on its place in the call. C3 found
 this at up to 8 rows and kept the sets that happened to avoid it (16.2). C4's calls run up to 48 rows, and its sets
-are built inside `rows_alike()` so that no search can choose it; the cycles of a set built so ran as fast as those of
-a set built without it (docs/07, 17).
+are built inside `rows_alike()`, so that the search does not choose it; the cycles of a set built so ran as fast as
+those of a set built without it (docs/07, 17). Kernels left to tinygrad's heuristics (no search) are not filtered:
+as in C3, that a set's rows are alike is a property of the set, checked on it (`tools/verify_rows_check.py`).
 
 While programs are built inside `rows_alike()`, the search keeps only candidates that vectorize no output axis
 (`tinygrad.codegen.opt.search.get_kernel_actions`): each output is computed by the same scalar code as every other.

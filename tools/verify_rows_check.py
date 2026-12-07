@@ -17,7 +17,7 @@ server given `--program-cache DIR` keeps them in DIR/verify).
    sessions' state (positions below the end) must be equal afterwards. The counts run from the most sessions down,
    so that the sessions of a count share their history: a verify of R rows rewrites R of `_vh`'s rows, and the MTP
    block's catch-up reads all of them, the others as the session's earlier cycles left them (a prefill leaves them
-   be). A session's own history may change its drafts; its place in a call may not.
+   be). What a session's draft block holds may depend on its own history; nothing may depend on its place.
 2. Back and forth: session 0 between batched cycles (sessions 0, 2, 3) and C1's cycles alone (`feed_speculative`,
    greedy), twice. After each part its position, its runner's tokens, its n-gram history and its text agree; every
    token it produced is then checked against session 1 fed the same tokens by one-row plain decoding.
@@ -51,6 +51,12 @@ def main() -> int:
     ap.add_argument("--chars", type=int, default=9000, help="characters of the prompt")
     ap.add_argument("--alone", type=int, default=40, help="C1 cycles in each part of the back and forth")
     ap.add_argument("--counts", default=None, help="the counts of sessions to check (default: all built)")
+    ap.add_argument(
+        "--drafts",
+        default=None,
+        help="B:K,... a set of these counts with these drafts instead of the served one (`DRAFTS`); keep it in its "
+        "own --verify-programs directory",
+    )
     args = ap.parse_args()
 
     from tinyllm import qwen4
@@ -96,7 +102,11 @@ def main() -> int:
         if not contexts.pool.grow(i, 16384):
             raise SystemExit(f"session {i}: 16,384 positions do not fit")
     free, t = mem_available(), time.perf_counter()
-    batch = VerifyBatch(runner, contexts, runners, args.verify_programs)
+    if args.drafts is None:
+        batch = VerifyBatch(runner, contexts, runners, args.verify_programs)
+    else:
+        table = {int(b): int(k) for b, k in (pair.split(":") for pair in args.drafts.split(","))}
+        batch = VerifyBatch(runner, contexts, runners, args.verify_programs, min(table), max(table), drafts=table)
     made = batch.capture()
     saved = batch.programs.save() if made else False
     print(
