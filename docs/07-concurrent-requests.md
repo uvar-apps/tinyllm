@@ -1981,11 +1981,11 @@ it on Flash-Next, and five of the branch's six starts gave main's lines on Qwen4
 `--sessions 2` on Qwen4 (main's and the branch's) were also the slow ones, prompts at 2,061–2,084 tok/s against
 2,167–2,177. That path's code is main's, untouched here; its cause is not traced.
 
-**The branch's first one-session start on Qwen4 slowed mid-run:** its cycles took 30 ms over the first two
-requests, then 40–60 ms, and its prompts slowed too (1,516–2,027 tok/s), with every count main's. It ran right after
-three hours of GPU tests. Main's start just after it, and the branch's second start, held 27.7–31.2 ms a cycle
-throughout, request for request within 0.1 ms of each other. A slow state of the machine, as in 16.6, not the
-branch's: the path is main's code.
+**One of the branch's two one-session starts on Qwen4 slowed mid-run:** its cycles took 30 ms over the first two
+requests, then 40–60 ms (decode median 46.0 tok/s against 82.9), and its prompts slowed too (1,516–2,027 tok/s),
+with every count main's. It ran right after three hours of GPU tests. Main's start just after it, and the branch's
+second start, held 27.7–31.2 ms a cycle throughout, request for request within 0.1 ms of each other. The path is
+main's code; the cause is not traced. 17.7's measurement of a request alone is separate and unaffected.
 
 **The GPU tests on this branch** (`pytest -m gpu` in runs one after another, tinyllm's cache directory moved aside,
 as in 16.7): 73 of the 74 pass in the runs, and the one that failed passes alone, on main's tree and on the branch.
