@@ -125,8 +125,10 @@ def main(args: argparse.Namespace) -> int:
         return qwen4.run(args, path)
     if getattr(args, "batch", False):
         raise SystemExit("--batch: Qwen4-35B-A3B with --sessions 3 or more only")
-    if getattr(args, "batch_verify", False):
-        raise SystemExit("--batch-verify: Qwen4-35B-A3B with --sessions 2 or more only")
+    if getattr(args, "batch_verify", False):  # batched cycles on Flash-Next (tinyllm.sessions.flash_verify_serve,
+        from tinyllm.sessions import flash_verify_serve  # which refuses other models)
+
+        return flash_verify_serve.main(args, path)
     if sessions > 1:  # sessions taking turns on Qwen3.8-Flash-Next (tinyllm.sessions.flash); it refuses other models
         from tinyllm.sessions import flash_serve
 
@@ -329,8 +331,9 @@ def add_parser(sub: Any) -> None:
     sp.add_argument(
         "--batch-verify",
         action="store_true",
-        help="with --sessions 2 or more on Qwen4-35B-A3B: when 2 or more requests decode at once, one call drafts "
-        "for them all and one call verifies their drafts (a request alone takes its own draft-and-verify cycle)",
+        help="with --sessions 2 or more on Qwen4-35B-A3B or Qwen3.8-Flash-Next: when 2 or more requests decode at "
+        "once, one call drafts for them all and one call verifies their drafts (a request alone takes its own "
+        "draft-and-verify cycle)",
     )
     sp.add_argument("--no-chat-template", action="store_true", help="serve /v1/completions only")
     sp.add_argument(
