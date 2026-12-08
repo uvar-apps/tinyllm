@@ -2025,10 +2025,10 @@ failing once in a run and passing alone on main's tree (17.8).
 
 ## 18. Step C5: batched draft and verify on Flash-Next
 
-Status: built and measured on branch `c5-flash-batched`. `tinyllm serve --sessions N --batch-verify` on
-Qwen3.8-Flash-Next runs its decoding requests in batched draft-and-verify cycles when 2 or more decode at once, as C4
-does on Qwen4; a request alone takes C1's cycles. Checked on Flash-Next `UD-IQ4_XS`; `UD-Q4_K_XL` comes in the last
-pass (section 9). The criteria are in 18.9.
+Status: built and measured on branch `c5-flash-batched`, merged into main on 2026-12-08 (e3d25af).
+`tinyllm serve --sessions N --batch-verify` on Qwen3.8-Flash-Next runs its decoding requests in batched
+draft-and-verify cycles when 2 or more decode at once, as C4 does on Qwen4; a request alone takes C1's cycles.
+Checked on Flash-Next `UD-IQ4_XS`; `UD-Q4_K_XL` comes in the last pass (section 9). The criteria are in 18.9.
 
 ### 18.1 What was added, and what was not touched
 
@@ -2057,7 +2057,7 @@ pass (section 9). The criteria are in 18.9.
   its prediction (16.4), which here would give about 49, 62 and 79, against the batched cycles' 62.4, 78.7 and 107.0
   (18.5). It is an estimate, not a measurement, and it rests on Qwen4's ratio: the shared part alone at 8 rows
   (66.3 ms, 18.2) would allow up to about 120 tok/s, so the bound does not rule `--batch` out. `--batch` on
-  Flash-Next is still refused, as on main.
+  Flash-Next is still refused, as on main. Left out by the user's choice (2026-12-08).
 
 ### 18.2 One cycle for B sessions
 
@@ -2292,7 +2292,7 @@ Checked on Flash-Next `UD-IQ4_XS`; `UD-Q4_K_XL` comes in the last pass (section 
 | One session within 3% of today | **met**: on alternated starts the second and third requests' cycles within 2% either way of `--sessions 1`'s and the prompts within 1.6%, with the same cycles and accepted drafts. The decode bench's start ran 1.2–4.3% slower a cycle than C2's reference start (68.3 against 65.5 ms on the third request) and 3.6–6.6% slower than the alternated starts of the same path; the two `--sessions 1` starts differ from each other by 4% (65.3 and 62.8 ms, 66.0 and 63.2 ms). A short request during a long prompt gets its first token in 2.06–2.07 s against 13.5–13.7 s (18.7) |
 | Without `--batch-verify` on Flash-Next: section 7's proof | **met**: no change under the models', `tg`'s, `runner`'s or C1's to C4's modules; main's request lines replayed on Flash-Next `UD-IQ4_XS` (one session and 2) and on Qwen4 (one session and C4's `--sessions 8 --batch-verify`), the one line that differed being start-to-start variation that main's tree shows too; main's sets loaded, C4's batched set among them; all 74 GPU tests pass (18.8) |
 | If decision 4 leaves `UD-Q4_K_XL` room for the programs | for the last pass: the programs take 1.5 to 2.2 GiB of the positions after the start that builds them (5.8 GiB there). With 8 sessions C2 left 4.2 GiB for positions on `UD-Q4_K_XL` (15.1) |
-| C3's batched decoding alone on Flash-Next | not added (18.1): about 49, 62 and 79 tok/s at 2, 4 and 8 by an estimate from Qwen4's ratio, against the batched cycles' 62.4, 78.7 and 107.0; not measured, and the shared part's bound (about 120 at 8) does not rule it out |
+| C3's batched decoding alone on Flash-Next | not added, the user's choice (18.1): about 49, 62 and 79 tok/s at 2, 4 and 8 by an estimate from Qwen4's ratio, against the batched cycles' 62.4, 78.7 and 107.0; not measured, and the shared part's bound (about 120 at 8) does not rule it out |
 
 **Left as they were:** main's `tools/verify_batch_rows_check.py` (18.4), and the start-to-start variation of request
 lines on main's paths (18.8), as C1 to C4 reported it.
