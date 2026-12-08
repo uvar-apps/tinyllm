@@ -2055,7 +2055,9 @@ pass (section 9). The criteria are in 18.9.
   batched cycles are served, C3's modules being their parts. C0's prediction for decoding one token a session a
   call on this file is 46.5, 61.4 and 70.2 tok/s at 2, 4 and 8 sessions (18.2). On Qwen4, C3 came out 0.3–13% above
   its prediction (16.4), which here would give about 49, 62 and 79, against the batched cycles' 62.4, 78.7 and 107.0
-  (18.5). It is an estimate, not a measurement. `--batch` on Flash-Next is still refused, as on main.
+  (18.5). It is an estimate, not a measurement, and it rests on Qwen4's ratio: the shared part alone at 8 rows
+  (66.3 ms, 18.2) would allow up to about 120 tok/s, so the bound does not rule `--batch` out. `--batch` on
+  Flash-Next is still refused, as on main.
 
 ### 18.2 One cycle for B sessions
 
@@ -2143,8 +2145,10 @@ that follows each, greedy, 30 timed cycles), total tok/s:
 - **One difference between sessions, not reproduced.** In the third of four runs, at 3 sessions, cycle 145 (a sampled
   one), session 0's second verify row differed from sessions 1 and 2 in its log-sum-exp and candidates, with the
   same token and the same inputs; the same programs on the same prompts passed in the other three runs, and in 25
-  more segments of 150 cycles (8, 3 and 2 sessions, 3,750 cycles). In all, one difference in about 7,950 checked
-  cycles. It is not traced; it is of a kind with the start-to-start variation of main's paths (15.8, 16.7, 17.8).
+  more segments of 150 cycles (8, 3 and 2 sessions, 3,750 cycles, the last of them with the check as committed).
+  In all, one difference in about 7,950 checked cycles. It came within one process, between the rows of one call,
+  and the session that differed was session 0, the one whose `_vh` rows past the accepted ones hold the warm-up's
+  work (above); whether that is the cause is not known. It is not traced.
 
 ### 18.5 Measured: N requests decoding at once (`tools/batch_bench.py`, as in 16.4)
 
@@ -2230,9 +2234,11 @@ server.
 | `--sessions 8`, C2's reference start (18.5) | 52.8 tok/s | 1,251 tok/s | 67.2, 65.4, 65.5 |
 
 - **Within 3%:** the second and third requests' cycles are within 2% either way of `--sessions 1`'s, and the prompts
-  within 1.6%; the first request ran slower on both of `--sessions 1`'s starts (77–79 ms a cycle). The decode
-  bench's start ran 1–4% slower a cycle than C2's reference start and than the alternated starts: start-to-start
-  variation of the same path.
+  within 1.6%; the first request ran slower on both of `--sessions 1`'s starts (77–79 ms a cycle).
+- **The decode bench's start was slower:** 1.2–4.3% a cycle against C2's reference start, and 3.6–6.6% against the
+  two alternated starts of the same path, which agree with each other within 0.5%. The code is the same; the two
+  `--sessions 1` starts differ from each other by 4% too (65.3 and 62.8 ms, 66.0 and 63.2 ms). The cause is not
+  traced.
 - **A short request 4 s into a long prompt** got its first token after 2.06–2.07 s (the bound, one call plus its
   own prompt alone: 2.77–3.06 s), against 13.5–13.7 s with one session.
 
@@ -2283,10 +2289,10 @@ Checked on Flash-Next `UD-IQ4_XS`; `UD-Q4_K_XL` comes in the last pass (section 
 | The draft count by occupancy | 2, 1, 3, 2, 3, 3 and 3 drafts a session at 2 to 8 sessions: the fewest within 3% of the most on the bench's prompts (18.3) |
 | Each session's chain and copied blocks verified in one call | the chains: one draft-and-verify cycle for 2 to 8 sessions. Copied blocks and continued chains (`--extend`) are not in batched cycles; a request takes them while it decodes alone (18.2, 18.3) |
 | Outputs as decision 3 says | met on the served set at every count, with one exception: a session's samples do not depend on its place or its neighbours; between batched and one-session cycles a session keeps its position, history and text (18.4). The MTP block's cache past the last verify's first row may differ between sessions; it steers drafts only. **Open:** one difference between sessions at 3, in about 7,950 checked cycles, not reproduced and not traced (18.4) |
-| One session within 3% of today | **met**: on alternated starts the second and third requests' cycles within 2% either way of `--sessions 1`'s and the prompts within 1.6%, with the same cycles and accepted drafts; a short request during a long prompt gets its first token in 2.06–2.07 s against 13.5–13.7 s (18.7) |
+| One session within 3% of today | **met**: on alternated starts the second and third requests' cycles within 2% either way of `--sessions 1`'s and the prompts within 1.6%, with the same cycles and accepted drafts. The decode bench's start ran 1.2–4.3% slower a cycle than C2's reference start (68.3 against 65.5 ms on the third request) and 3.6–6.6% slower than the alternated starts of the same path; the two `--sessions 1` starts differ from each other by 4% (65.3 and 62.8 ms, 66.0 and 63.2 ms). A short request during a long prompt gets its first token in 2.06–2.07 s against 13.5–13.7 s (18.7) |
 | Without `--batch-verify` on Flash-Next: section 7's proof | **met**: no change under the models', `tg`'s, `runner`'s or C1's to C4's modules; main's request lines replayed on Flash-Next `UD-IQ4_XS` (one session and 2) and on Qwen4 (one session and C4's `--sessions 8 --batch-verify`), the one line that differed being start-to-start variation that main's tree shows too; main's sets loaded, C4's batched set among them; all 74 GPU tests pass (18.8) |
 | If decision 4 leaves `UD-Q4_K_XL` room for the programs | for the last pass: the programs take 1.5 to 2.2 GiB of the positions after the start that builds them (5.8 GiB there). With 8 sessions C2 left 4.2 GiB for positions on `UD-Q4_K_XL` (15.1) |
-| C3's batched decoding alone on Flash-Next | not added (18.1): about 49, 62 and 79 tok/s at 2, 4 and 8 by estimate, against the batched cycles' 62.4, 78.7 and 107.0 |
+| C3's batched decoding alone on Flash-Next | not added (18.1): about 49, 62 and 79 tok/s at 2, 4 and 8 by an estimate from Qwen4's ratio, against the batched cycles' 62.4, 78.7 and 107.0; not measured, and the shared part's bound (about 120 at 8) does not rule it out |
 
 **Left as they were:** main's `tools/verify_batch_rows_check.py` (18.4), and the start-to-start variation of request
 lines on main's paths (18.8), as C1 to C4 reported it.
