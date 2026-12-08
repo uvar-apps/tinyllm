@@ -1757,10 +1757,10 @@ and Qwen4's one-session replies vary from start to start on main (16.7).
 
 ## 17. Step C4: batched draft and verify on Qwen4
 
-Status: built and measured on branch `c4-batched-verify`, not merged. `tinyllm serve --sessions N --batch-verify`
-runs Qwen4's decoding requests in batched draft-and-verify cycles when 2 or more decode at once; a request alone
-takes C1's cycles. Checked on Qwen4 `UD-Q4_K_XL`; `UD-Q8_K_XL` comes in the last pass (section 9). The criteria
-are in 17.9.
+Status: built and measured on branch `c4-batched-verify`, merged into main on 2026-12-08 (36c1032). `tinyllm serve
+--sessions N --batch-verify` runs Qwen4's decoding requests in batched draft-and-verify cycles when 2 or more decode
+at once; a request alone takes C1's cycles. Checked on Qwen4 `UD-Q4_K_XL`; `UD-Q8_K_XL` comes in the last pass
+(section 9). The criteria are in 17.9.
 
 ### 17.1 What was added, and what was not touched
 
