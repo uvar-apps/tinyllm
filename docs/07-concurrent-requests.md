@@ -5,6 +5,8 @@ wanted. If it is accepted, it replaces the route of docs/03's phase 2 (decision 
 Step C1, Qwen4's `--sessions`, is built (section 14).
 Step C2, Flash-Next's `--sessions`, is built (section 15).
 Step C3, Qwen4's batched decoding (`--batch`), is built (section 16).
+Step C4, Qwen4's batched draft and verify (`--batch-verify`), is built (section 17).
+Step C5, Flash-Next's batched draft and verify (`--batch-verify`), is built (section 18).
 
 Scope: Qwen3.8-Flash-Next and Qwen4-35B-A3B only. Qwen3.8-27B is out of scope since 2026-12-05 (the user: Qwen4
 supersedes it in everything), so no step is planned for it. Its figures in section 4 are kept for comparison.
@@ -2020,3 +2022,277 @@ Checked on Qwen4 `UD-Q4_K_XL`; `UD-Q8_K_XL` comes in the last pass (section 9).
 **Left as they were:** Qwen4's `regions.Zeroing` (396 MiB the pool does not count) and the start-to-start variation
 of request lines on main's paths (17.8), as C1 to C3 reported them; and, found here, Flash-Next's program-load test
 failing once in a run and passing alone on main's tree (17.8).
+
+## 18. Step C5: batched draft and verify on Flash-Next
+
+Status: built and measured on branch `c5-flash-batched`. `tinyllm serve --sessions N --batch-verify` on
+Qwen3.8-Flash-Next runs its decoding requests in batched draft-and-verify cycles when 2 or more decode at once, as C4
+does on Qwen4; a request alone takes C1's cycles. Checked on Flash-Next `UD-IQ4_XS`; `UD-Q4_K_XL` comes in the last
+pass (section 9). The criteria are in 18.9.
+
+### 18.1 What was added, and what was not touched
+
+- **New files only, behind the switch C4 added.** Flash-Next's own copies of C3's and C4's modules, in
+  `tinyllm.sessions`:
+  - `flash_batch` and `flash_delta` (C3's `qwen4_batch` and `qwen4_delta`: the per-session state, the n-gram slots,
+    the head, the DeltaNet kernels of fixed code);
+  - `flash_verify`, `flash_verify_step`, `flash_verify_engine` and `flash_rows_alike` (C4's `qwen4_verify`,
+    `qwen4_verify_step`, `qwen4_verify_engine` and `rows_alike`);
+  - `flash_verify_serve`: C2's `flash_serve` with C4's additions.
+  - `tools/flash_verify_probe.py`, `tools/flash_verify_rows_check.py`, `tests/test_sessions_flash_verify.py`.
+- **What the copies change.** Without their notes, the copies' code differs from Qwen4's in the imports, the
+  sparse attention's block selection (Flash-Next's own, `tinyllm.tg.kernels.qsa.select`, where Qwen4's code calls
+  `tinyllm.qwen4.tg.kernels.qsa.select`), an assertion's message, the draft table (18.3), and the names of the files
+  the set's key hashes; `chunks` is copied into the engine. Nothing imports a `qwen4_*` module, so Qwen4's code and
+  sets are untouched: C4's set kept its key (18.8).
+- **The one change to an existing file** is in `tinyllm.server.serve` (7 lines added, 4 removed): `--batch-verify` on
+  Flash-Next now goes to `flash_verify_serve` where it was refused, and the option's help names both models. Every
+  other path is main's (18.8).
+- **The server** builds the runner and the sessions as C2's does, then the batched programs. It refuses
+  `--draft-model` (batched cycles draft with the MTP block), `--yarn` (the programs read the model's own rotation
+  table) and `--speculative 0`.
+- **Not added: C3's batched decoding alone (`--batch`) on Flash-Next.** Section 9 lists C3 and C4 copied; only the
+  batched cycles are served, C3's modules being their parts. C0's prediction for decoding one token a session a
+  call on this file is 46.5, 61.4 and 70.2 tok/s at 2, 4 and 8 sessions (18.2). On Qwen4, C3 came out 0.3–13% above
+  its prediction (16.4), which here would give about 49, 62 and 79, against the batched cycles' 62.4, 78.7 and 107.0
+  (18.5). It is an estimate, not a measurement, and it rests on Qwen4's ratio: the shared part alone at 8 rows
+  (66.3 ms, 18.2) would allow up to about 120 tok/s, so the bound does not rule `--batch` out. `--batch` on
+  Flash-Next is still refused, as on main.
+
+### 18.2 One cycle for B sessions
+
+As C4's (17.2): a draft program (the MTP block's catch-up over each session's previous verify rows, then K - 1 steps
+of one row a session, the draft head read once for all), the host's n-gram rows, and a verify program (each session's
+K + 1 rows, sampled in the program, the accepted drafts counted, each session's state written as after its accepted
+rows). The projections, experts and head run once for all the rows; the caches, indexer, attention, DeltaNet and
+n-gram convolutions per session, on that session's tensors.
+
+- **Every tensor of a session goes through the programs.** A Flash-Next session has 113: per attention block (12) its
+  `cache_kv`, `cache_kg` and `cache_blk`, per DeltaNet block (36) its `recurrent_state` and `conv_state`, the n-gram
+  layer's `conv_state`, the MTP block's three caches, and `_vh`. The programs take all 113
+  (`tools/flash_verify_rows_check.py` lists them).
+- **Padding.** Over 8 rows, a row count that is not a multiple of 16 sends the projections to tinygrad's decode kernel
+  with one row a wave, as on `UD-Q4_K_XL` (C0) and on Qwen4 (17.2). `tools/rows_probe.py` on `UD-IQ4_XS`:
+
+| Rows | 1 | 2 | 4 | 8 | 9 | 12 | 15 | 16 | 20 | 24 | 32 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Shared part, ms | 24.8 | 31.1 | 41.4 | 66.3 | 156.8 | 204.5 | 253.4 | 95.0 | 313.0 | 365.4 | 122.4 |
+
+  So the shared part runs on the next multiple of 16 (`flash_verify.padded`), as Qwen4's does. The per-session part
+  is 5.95 ms at 4,096 positions and 6.88 at 32,768. C0's prediction on this file (13.5's method): 46.5, 61.4 and
+  70.2 tok/s in total at 2, 4 and 8 sessions at 4,096 positions (on `UD-Q4_K_XL`, 13.6: 42.3, 58.4 and 66.4).
+- **Memory and the start.** The 14 programs (2 to 8 sessions) are built at the first start in 1,263 s and take
+  5.8 GiB then (the sessions' positions: 14.2 GiB with 8 sessions); later starts load them in about 7 s, 1.5 to
+  2.2 GiB, taken from the positions: 17.8 to 18.0 GiB with 8 sessions against C2's 19.7 to 20.2, and 6.7 GiB with
+  16 against C2's 8.0. Their key is Flash-Next's program key, the draft table and a hash of their sources'
+  code (`flash_batch`, `flash_delta`, `flash_verify`, `flash_rows_alike`).
+
+### 18.3 The draft count by occupancy
+
+Flash-Next's draft head is right more often than Qwen4's past its first draft, so more drafts pay here than in
+17.3. Measured with `tools/flash_verify_probe.py` (prompts of 2.3k–2.8k tokens of tinyllm's sources, then the text
+that follows each, greedy, 30 timed cycles), total tok/s:
+
+| Sessions | 1 draft | 2 drafts | 3 drafts | 4 drafts |
+|---|---|---|---|---|
+| 2 | 61.8 | 74.6 | 69.3 | 61.1 |
+| 3 | 75.5 | 73.6 | 76.5 | 84.9 |
+| 4 | 80.7 | 83.2 | 97.3 | 86.6 |
+| 5 | 77.7 | 93.8 | 98.2 | 102.1 |
+| 6 | 86.0 | | 107.4 | 104.3 |
+| 7 | 90.4 | | 116.0 | 101.0 |
+| 8 | 93.6 | 113.4 | 122.4 | 104.7 |
+
+- **The drafts are accepted less often on `tools/batch_bench.py`'s prompts** (a code prompt and a request for a Rust
+  crate, through the chat template). `--bench` runs the probe on them: at 8 sessions and 4 drafts, 100 cycles,
+  a session's tokens a cycle with k drafts are 1.79, 2.36, 2.80 and 3.13 (on the sources: 1.87, 2.63, 3.16 and 3.47).
+  A greedy cycle of k drafts accepts the first min(n, k) of a longer chain's drafts, so these give every count's rate
+  from the cycle times above: 65.2 and 65.7 at 2 sessions (2 and 3 drafts), 70.1, 69.6 and 71.1 at 3 (1, 3 and 4),
+  81.2 at 4 (3), 85.9, 86.0 and 87.3 at 5 (2, 3 and 4), 93.0 and 96.3 at 6 (3 and 4), 102.4 at 7 (3), 108.3 at 8 (3).
+- **`DRAFTS`:** the fewest drafts within 3% of the most on the bench's prompts, as a sampled request accepts fewer:
+  2, 1, 3, 2, 3, 3 and 3 at 2 to 8 sessions. At 6, three drafts are 3.4% under four on that estimate and were ahead
+  on the sources. The verify then runs 6, 6, 16, 15, 24, 28 and 32 rows: at most 8, or near a multiple of 16.
+- **Batched cycles start at 2 requests:** at 2 sessions every count gives more than C2's 45.8 tok/s.
+- **A round** is C4's: one prefill call, then one batched cycle of the decoding requests; more than 8 take several
+  cycles of as even sizes as can be. A request alone, requests whose sampling needs the whole row on the host, and a
+  request near the end of the context take C1's cycles.
+
+### 18.4 Rows alike, and the MTP block's rows past the accepted ones
+
+- **`tools/flash_verify_probe.py`:** at every count and draft count probed, a session moved to another place, beside
+  sessions on other prompts, gave the same results bit for bit; sessions outside a call kept every bit; the greedy
+  tokens of the batched rows agreed with one-row decoding at 97–98% of the rows (decision 3); with 4 drafts, C1's
+  drafts and accepted counts were the batched cycles' until the texts parted.
+- **`tools/flash_verify_rows_check.py` on the served set:** for each count, all sessions on one prompt, 150 cycles,
+  greedy and sampled in turn: every session's samples and accepted counts equal session 0's at every cycle, and the
+  states equal at the accepted rows; then a session between batched and C1's cycles keeps its position, history and
+  text.
+- **The MTP block's rows past the accepted ones.** The first run failed at 4 and 7 sessions: the MTP block's caches
+  differed between sessions below their position. The draft program's catch-up runs over all 8 rows of `_vh` and
+  `_mtp_tokens` (`_chain_rows` + 1, from `--extend`) and writes all 8 into the MTP block's cache from the previous
+  verify's first row on. A batched verify writes K + 1 of those rows; the others hold the session's own earlier
+  work, and session 0 is the one the warm-up's cycles ran on. Their cache entries land past the accepted rows: past
+  the position, or between the last verify's first row and the position. The next catch-up starts at that first row
+  and rewrites them before reading; a prefill reads them, as it reads the rejected rows' entries after C1's cycles.
+  They steer drafts, not outputs.
+  - The check now compares the MTP block below the last verify's first row (the other tensors below the position),
+    and up to the last catch-up's end it requires sessions that held the same rows for the catch-up to hold the
+    same cache. At every count, session 0 alone held other rows, sessions 1 to B - 1 held the same ones, and nowhere
+    did two of them differ; the differences from session 0 were all at or past the last verify's first row.
+  - C4's `tools/verify_batch_rows_check.py` compares Qwen4's MTP caches below the position, so it can meet the same
+    difference (Qwen4's `_vh` has 6 rows, 2 drafts and `--extend` 3); its runs passed (17.4), for a reason not
+    traced. It is main's tool and is left as it is.
+- **One difference between sessions, not reproduced.** In the third of four runs, at 3 sessions, cycle 145 (a sampled
+  one), session 0's second verify row differed from sessions 1 and 2 in its log-sum-exp and candidates, with the
+  same token and the same inputs; the same programs on the same prompts passed in the other three runs, and in 25
+  more segments of 150 cycles (8, 3 and 2 sessions, 3,750 cycles, the last of them with the check as committed).
+  In all, one difference in about 7,950 checked cycles. It came within one process, between the rows of one call,
+  and the session that differed was session 0, the one whose `_vh` rows past the accepted ones hold the warm-up's
+  work (above); whether that is the cause is not known. It is not traced.
+
+### 18.5 Measured: N requests decoding at once (`tools/batch_bench.py`, as in 16.4)
+
+Each client sends one request after another for 180 s, a code prompt of about 1,500 tokens asking for a long answer,
+at most 512 tokens out, greedy; the total and per-request rates are taken while all N decode. One server start each,
+8 sessions, `UD-IQ4_XS`.
+
+| Clients | C5 total | C5 per-request median | C2 total | C2 per-request median | C0's prediction |
+|---|---|---|---|---|---|
+| 2 | 62.4 | 31.1 | 45.8 | 22.7 | 46.5 |
+| 3 | 69.3 | 23.1 | 46.8 | 15.5 | |
+| 4 | 78.7 | 19.4 | 47.3 | 11.7 | 61.4 |
+| 8 | 107.0 | 13.4 | 47.0 | 5.8 | 70.2 |
+
+- Wall clock (prompts included): 51.0, 56.1, 61.6 and 77.3 tok/s against C2's 39.4, 40.4, 40.6 and 40.8.
+- Tokens a session a cycle: 2.29, 1.76, 2.57 and 2.64, against the probe's 2.36, 1.79, 2.80 and 2.80 on the same
+  prompts; the rounds' ends mix in smaller counts and lone requests.
+- Gufo (section 4, 2026-12-01, `UD-Q4_K_XL`, chat prompts, 8 greedy sessions): 90.3 tok/s with MTP and 102.7 with
+  DFlash2. C0's Gufo baseline (13.4, `UD-Q4_K_XL`, the agent bench): 54.6, 64.5 and 71.7 at 2, 4 and 8 users. Gufo at
+  616aafff does not read `UD-IQ4_XS`.
+
+### 18.6 Measured: the agent pattern (`tools/concurrent_bench.py`, as in 17.6)
+
+Users of a coding agent, 6 turns each, a side request after every turn and the next turn 0.1 s later, greedy, at
+most 512 tokens a reply; 16 sessions, a session per stream. One server start for C5's three runs, on the set the
+rows check passed, and one for C2's (`--sessions 16`, main's path), both on `UD-IQ4_XS` (C2's own runs in 15.6 were
+on `UD-Q4_K_XL`, where 16 sessions do not fit).
+
+| | 2 users | 4 users | 8 users |
+|---|---|---|---|
+| Later turns: decode median | 21.3 | 12.6 | 4.4 |
+| Later turns: first token median (p90) | 3.24 s (6.43) | 3.35 s (5.18) | 9.50 s (44.39) |
+| Their prompts reused | 81% | 80% | 31% |
+| Side requests: first token median | 0.57 s | 0.64 s | 1.00 s |
+| Total tok/s | 45.8 | 53.5 | 39.6 |
+| C2 on `UD-IQ4_XS`: decode median, first token, reused, total | 15.7, 3.52 s, 80%, 36.3 | 9.0, 2.40 s, 83%, 35.8 | 3.4, 5.35 s, 59%, 33.0 |
+| Gufo at 616aafff on `UD-Q4_K_XL` (13.4): total | 54.6 | 64.5 | 71.7 |
+
+- **Above C2 in total** (26%, 49% and 20%) and in the later turns' decode medians (36%, 40% and 29%).
+- **The later turns start later than C2's at 4 and 8 users.** Two things:
+  - memory: with 16 sessions the batched programs leave 6.7 GiB for positions, against C2's 8.0, so idle sessions
+    gave theirs up 73 times against 47, and at 8 users a later turn reused 31% of its prompt against 59%;
+  - the prompts: a round runs one prefill call and then one batched cycle, which takes longer than one session's
+    cycle, so a prompt gets its calls less often while others decode. Feeding prompts beside decoders is C6's step.
+- **Copied blocks** run only while a request decodes alone: 5 of C5's requests copied (26 tokens), against 70 of
+  C2's (1,347 tokens).
+- **Below Gufo in total** (84%, 83% and 55% of 54.6, 64.5 and 71.7, on `UD-Q4_K_XL`, which Gufo needs).
+- The free memory went down to 8.0 GiB, the pool's margin, at 8 users (C2: 8.8 GiB).
+
+Sampled (temperature 0.7, the requests' drafts drawn at it), 2 and 4 users, 8 sessions; one start of
+`--sessions 8` (C2, main's path) and then one of `--sessions 8 --batch-verify`, both on `UD-IQ4_XS`:
+
+| | C5, 2 users | C2, 2 users | C5, 4 users | C2, 4 users |
+|---|---|---|---|---|
+| Later turns: decode median | 19.6 | 16.7 | 13.4 | 8.7 |
+| Later turns: first token median (p90) | 3.28 s (6.57) | 3.45 s (3.86) | 2.17 s (3.84) | 3.52 s (4.38) |
+| Their prompts reused | 79% | 80% | 81% | 80% |
+| Side requests: first token median | 0.56 s | 0.60 s | 0.57 s | 0.72 s |
+| Total tok/s | 42.0 | 37.2 | 55.1 | 43.2 |
+| Wall clock of the run | 103.8 s | 127.1 s | 209.3 s | 259.4 s |
+
+- **Above C2 when sampled too:** 13% and 28% in total, 17% and 54% in the later turns' decode medians. Sampled
+  drafts are accepted less often than greedy ones, so a cycle carries fewer tokens. The batched cycle still costs
+  less than the separate cycles it replaces.
+- Batched cycles: 1,697, at 3.69 sessions a cycle. Copied blocks: 2 of C5's requests copied, against 33 of C2's.
+- With 8 sessions memory was not short: positions 18.0 GiB against C2's 20.2, the free memory at least 20.4 GiB,
+  no session gave its positions up.
+
+### 18.7 Measured: a request alone (`tools/sessions_bench.py`, as in 17.7)
+
+Three requests one after another, each a 19k-token prompt and 256 tokens out, the first thing each server ran after
+its start; then a short request 4 s into a long prompt. Starts of `--sessions 1` (main's path) and of
+`--sessions 8 --batch-verify` alternated. Each request made the same cycles and accepted the same drafts on every
+server.
+
+| Server | Decode, per-request median | Prompt, per-request median | Cycle, ms (the three requests) |
+|---|---|---|---|
+| `--sessions 1`, first start | 47.1 tok/s | 1,265 tok/s | 79.0, 65.3, 66.0 |
+| `--sessions 8 --batch-verify`, first start | 54.0 tok/s | 1,264 tok/s | 65.4, 63.9, 64.1 |
+| `--sessions 1`, second start | 49.3 tok/s | 1,280 tok/s | 76.9, 62.8, 63.2 |
+| `--sessions 8 --batch-verify`, second start | 53.8 tok/s | 1,259 tok/s | 65.5, 64.1, 64.4 |
+| `--sessions 8 --batch-verify`, the decode bench's start (18.5) | 52.2 tok/s | 1,242 tok/s | 69.0, 66.2, 68.3 |
+| `--sessions 8`, C2's reference start (18.5) | 52.8 tok/s | 1,251 tok/s | 67.2, 65.4, 65.5 |
+
+- **Within 3%:** the second and third requests' cycles are within 2% either way of `--sessions 1`'s, and the prompts
+  within 1.6%; the first request ran slower on both of `--sessions 1`'s starts (77–79 ms a cycle).
+- **The decode bench's start was slower:** 1.2–4.3% a cycle against C2's reference start, and 3.6–6.6% against the
+  two alternated starts of the same path, which agree with each other within 0.5%. The code is the same; the two
+  `--sessions 1` starts differ from each other by 4% too (65.3 and 62.8 ms, 66.0 and 63.2 ms). The cause is not
+  traced.
+- **A short request 4 s into a long prompt** got its first token after 2.06–2.07 s (the bound, one call plus its
+  own prompt alone: 2.77–3.06 s), against 13.5–13.7 s with one session.
+
+### 18.8 Section 7's proof: the paths without Flash-Next's `--batch-verify` are main's
+
+- **The code.** Against main (6de45e0), the branch adds ten files (2,987 lines: seven modules in
+  `tinyllm.sessions`, two tools, one test file) and changes one: `tinyllm.server.serve`, 7 lines added and 4
+  removed, the dispatch of `--batch-verify` on Flash-Next and the option's help. Under `tinyllm.qwen4`, `tinyllm.tg`,
+  `tinyllm.runner`, `tinyllm.sessions`'s existing modules, `tests` and `tools` the diff is empty. Without
+  `--batch-verify`, and with it on Qwen4, every model takes the path it took on main. The program keys are main's:
+  main's tree and the branch loaded the same saved sets in every replay below, Qwen4's C4 set among them.
+
+- **The replays,** as in 17.8: `tools/agent_bench.py` (8 greedy requests, prompts of 4.3k–22.8k tokens) through
+  `tinyllm serve`, one server start each, with copies of main's saved programs, the branch's tree and main's started
+  in turn. The counts compared are each request's finish, prompt, reused, output and copied tokens, cycles and
+  accepted drafts.
+
+| Model and sessions | Request lines | Decode, per-request median |
+|---|---|---|
+| Flash-Next `UD-IQ4_XS`, one session | identical to main's, and to C4's lines (17.8) | 57.85 tok/s (main 58.85) |
+| Flash-Next `UD-IQ4_XS`, `--sessions 2` | identical to the one-session lines and to main's second start; main's first start differed in one request (the second: 111 cycles and 291 accepted drafts, against 107 and 293) | 58.75 tok/s (main 58.40 and 58.70) |
+| Qwen4 `UD-Q4_K_XL`, one session | identical to main's, and to C4's lines | 79.60 tok/s (main 82.65) |
+| Qwen4 `UD-Q4_K_XL`, `--sessions 8 --batch-verify` (C4) | identical to main's, and to the one-session lines | 82.95 tok/s (main 82.85) |
+
+The one request that differed is start-to-start variation of main's path: main's own second start gave the
+branch's lines. The branch's one-session start on Qwen4, the first Qwen4 start after the Flash-Next replays, ran
+its cycles 1–5% slower than main's, with every count equal; its path is main's code.
+
+**The GPU tests on this branch** (`pytest -m gpu` in runs one after another, tinyllm's cache directory moved aside,
+as in 17.8): all 74 pass.
+- The 51 kernel tests: 30 in 4 min 5 s; the checkpoint inside a padded call alone in 15 min 3 s; 15 kernels in
+  12 min 54 s; the five Flash-Next tests in 38 min 55 s.
+- Qwen4's 8 (its kernels, its own paths, and its `UD-Q4_K_XL` and `UD-Q8_K_XL` goldens): 25 min 46 s.
+- The 11 AMD goldens (Flash-Next's `UD-IQ4_XS` and `UD-Q4_K_XL` among them, unchanged), the fixed-length chunks, the
+  two program tests (Flash-Next's program load among them, which failed once in 17.8's runs) and the server's SDK
+  checks: 15 in 40 min 56 s.
+- The CPU tests (321 pass, one is skipped), `ruff` and `mypy` pass.
+
+### 18.9 The C5 criteria
+
+Checked on Flash-Next `UD-IQ4_XS`; `UD-Q4_K_XL` comes in the last pass (section 9). Gufo's figures are on
+`UD-Q4_K_XL`, which is all it reads.
+
+| Criterion (section 9) | Status |
+|---|---|
+| Per-request medians and totals against Gufo's chat-prompt rows and C0's Gufo baseline, or against C0's prediction, whichever is lower | the lower is C0's prediction at every count (46.5, 61.4 and 70.2 at 2, 4 and 8 sessions, against Gufo's 54.6, 64.5 and 71.7 on the agent pattern and 90.3 and 102.7 on chat prompts at 8): **met**, on the decode bench 62.4, 78.7 and 107.0 tok/s in total, per-request medians 31.1, 19.4 and 13.4 (18.5). Against Gufo: above its chat-prompt rows at 8 (107.0 against 90.3 with MTP and 102.7 with DFlash2, on other prompts), below its agent-pattern baseline (45.8, 53.5 and 39.6 against 54.6, 64.5 and 71.7: 84%, 83% and 55%; the later turns' decode medians 21.3, 12.6 and 4.4 against 22.3, 16.1 and 10.1 (13.4); the later turns started after C2's at 4 and 8 users, the prompts being C6's step (18.6) |
+| Never below C2's total at the same occupancy | **met**: on the decode bench 62.4, 69.3, 78.7 and 107.0 against 45.8, 46.8, 47.3 and 47.0 at 2, 3, 4 and 8 (wall clock 51.0, 56.1, 61.6 and 77.3 against 39.4, 40.4, 40.6 and 40.8); on the agent pattern 45.8, 53.5 and 39.6 against 36.3, 35.8 and 33.0 greedy, 42.0 and 55.1 against 37.2 and 43.2 sampled (18.5, 18.6) |
+| The draft count by occupancy | 2, 1, 3, 2, 3, 3 and 3 drafts a session at 2 to 8 sessions: the fewest within 3% of the most on the bench's prompts (18.3) |
+| Each session's chain and copied blocks verified in one call | the chains: one draft-and-verify cycle for 2 to 8 sessions. Copied blocks and continued chains (`--extend`) are not in batched cycles; a request takes them while it decodes alone (18.2, 18.3) |
+| Outputs as decision 3 says | met on the served set at every count, with one exception: a session's samples do not depend on its place or its neighbours; between batched and one-session cycles a session keeps its position, history and text (18.4). The MTP block's cache past the last verify's first row may differ between sessions; it steers drafts only. **Open:** one difference between sessions at 3, in about 7,950 checked cycles, not reproduced and not traced (18.4) |
+| One session within 3% of today | **met**: on alternated starts the second and third requests' cycles within 2% either way of `--sessions 1`'s and the prompts within 1.6%, with the same cycles and accepted drafts. The decode bench's start ran 1.2–4.3% slower a cycle than C2's reference start (68.3 against 65.5 ms on the third request) and 3.6–6.6% slower than the alternated starts of the same path; the two `--sessions 1` starts differ from each other by 4% (65.3 and 62.8 ms, 66.0 and 63.2 ms). A short request during a long prompt gets its first token in 2.06–2.07 s against 13.5–13.7 s (18.7) |
+| Without `--batch-verify` on Flash-Next: section 7's proof | **met**: no change under the models', `tg`'s, `runner`'s or C1's to C4's modules; main's request lines replayed on Flash-Next `UD-IQ4_XS` (one session and 2) and on Qwen4 (one session and C4's `--sessions 8 --batch-verify`), the one line that differed being start-to-start variation that main's tree shows too; main's sets loaded, C4's batched set among them; all 74 GPU tests pass (18.8) |
+| If decision 4 leaves `UD-Q4_K_XL` room for the programs | for the last pass: the programs take 1.5 to 2.2 GiB of the positions after the start that builds them (5.8 GiB there). With 8 sessions C2 left 4.2 GiB for positions on `UD-Q4_K_XL` (15.1) |
+| C3's batched decoding alone on Flash-Next | not added (18.1): about 49, 62 and 79 tok/s at 2, 4 and 8 by an estimate from Qwen4's ratio, against the batched cycles' 62.4, 78.7 and 107.0; not measured, and the shared part's bound (about 120 at 8) does not rule it out |
+
+**Left as they were:** main's `tools/verify_batch_rows_check.py` (18.4), and the start-to-start variation of request
+lines on main's paths (18.8), as C1 to C4 reported it.
