@@ -17,7 +17,7 @@ harness that checks outputs against tinygrad's own engine and against llama.cpp.
 - [docs/04-qwen3.8-flash-next.md](docs/04-qwen3.8-flash-next.md): Qwen3.8-Flash-Next, research, plan and results
 - [docs/05-qwen4-35b-a3b.md](docs/05-qwen4-35b-a3b.md): Qwen4-35B-A3B, research, plan and results
 - [docs/06-qwen4-own-code.md](docs/06-qwen4-own-code.md): how Qwen4-35B-A3B runs on code of its own, and the proof
-- [docs/07-concurrent-requests.md](docs/07-concurrent-requests.md): serving several requests at once, research and plan; step C0's probes and baselines in its section 13, step C1 (Qwen4's `--sessions`) in section 14, step C2 (Flash-Next's) in section 15, step C3 (Qwen4's batched decoding, `--batch`) in section 16 (`tools/batch_bench.py`: N requests decoding at once; `tools/concurrent_bench.py`: N users of a server with an agent's side requests; `tools/rows_probe.py`: a decode step's cost against rows and invariance across row counts)
+- [docs/07-concurrent-requests.md](docs/07-concurrent-requests.md): serving several requests at once, research and plan; step C0's probes and baselines in its section 13, step C1 (Qwen4's `--sessions`) in section 14, step C2 (Flash-Next's) in section 15, step C3 (Qwen4's batched decoding, `--batch`) in section 16, step C4 (Qwen4's batched draft and verify, `--batch-verify`) in section 17 (`tools/verify_probe.py`: a batched cycle's cost and rows alike; `tools/verify_batch_rows_check.py`: a built set's rows alike; `tools/batch_bench.py`: N requests decoding at once; `tools/concurrent_bench.py`: N users of a server with an agent's side requests; `tools/rows_probe.py`: a decode step's cost against rows and invariance across row counts)
   that no other model changed
 
 ## Setup
@@ -185,8 +185,8 @@ print(reply.choices[0].message.content)
   time), out of what is free at the start less 8 GiB. Each session holds 1.4 GiB besides. When memory runs short,
   idle sessions give theirs up, the one idle longest first, and the oldest running request takes the memory of
   younger running requests, which end with an error. One request decodes at a time, so the total rate is one
-  request's, shared (but see `--batch` below). Give a session per stream: an agent's user makes two, its
-  conversation and its side requests. With 8 sessions and 4 such users, a later turn's first token came after
+  request's, shared (but see `--batch` and `--batch-verify` below). Give a session per stream: an agent's user makes
+  two, its conversation and its side requests. With 8 sessions and 4 such users, a later turn's first token came after
   1.84 s and reused 80% of its prompt, against 36.7 s and nothing reused with one session; with 16 sessions and 8
   users, after 2.29 s (docs/07-concurrent-requests.md, section 14). Making the sessions adds to the start: 15 s for
   4, 49 s for 16.
@@ -206,6 +206,25 @@ print(reply.choices[0].message.content)
   - The batched programs (3 to 8 rows) are built at the first start, which takes about 4 to 5 minutes more, and
     are kept beside Qwen4's own. Later starts load them in seconds. They take 2.9 GiB of the memory for positions
     (5.5 GiB in the start that builds them). `--batch` refuses `--yarn`.
+- With `--batch-verify` (and `--sessions 2` or more; not with `--batch`), when 2 or more requests decode at once,
+  each cycle drafts for them all in one call and verifies their drafts in another: one draft a request (two when 5
+  decode), the weights and experts read once for every row. A request alone takes its own draft-and-verify cycle,
+  as with `--sessions` alone: on alternated starts it ran within 1.9% of `--sessions 1`.
+  - With N requests decoding at once, the total rate was 94.8 tok/s at 2, 115 at 3, 132 at 4 and 170 at 8, against
+    81, 89, 101 and 132 with `--batch`. Each request decoded at 47.3, 38.3, 33.0 and 21.3 tok/s.
+  - With an agent's users (16 sessions), the total was 66.1 tok/s with 2 users, 82.8 with 4 and 88.2 with 8,
+    against 55.6 taking turns, 75.6 and 75.1 with `--batch`; later turns started after 1.70 to 1.89 s. Gufo gave
+    83.0, 98.7 and 122.1: what is left is the prompts, fed a call at a time (docs/07-concurrent-requests.md,
+    section 17).
+  - Drafts are exact: a sampled request keeps a draft when its own sample is that token, so its text has the
+    distribution it would have alone. Copied blocks and continued chains (`--extend`) run only while a request
+    decodes alone.
+  - As with `--batch`, a request's text may depend on how many requests decode beside it, not on its place or its
+    neighbours: that held for the set served, and `tools/verify_batch_rows_check.py` checks a newly built set.
+  - The programs (2 to 8 sessions) are built at the first start, which takes about 7 to 10 minutes more, and are
+    kept beside Qwen4's own. Later starts load them in about 9 s. They take 5.3 GiB of the memory for positions
+    (12.2 GiB in the start that builds them). `--batch-verify` refuses `--yarn` and `--speculative 0`.
+  - Checked on `UD-Q4_K_XL`; `UD-Q8_K_XL` has not run it yet.
 - `tinyllm bench`, `tinyllm inspect`, `tinyllm oracle check`, and `tools/profile_step.py`, `context_bench.py`,
   `spec_check.py` and `verify_rows_check.py` run the other models' code: on a Qwen4 file they do not run Qwen4's.
   Measure it through its server, and check its records as in Commands below.

@@ -107,7 +107,13 @@ def main(args: argparse.Namespace) -> int:
     sessions = getattr(args, "sessions", 1)  # callers that build their own arguments run one
     if sessions < 1:
         raise SystemExit(f"--sessions: at least 1, not {sessions}")
+    if getattr(args, "batch", False) and getattr(args, "batch_verify", False):
+        raise SystemExit("--batch and --batch-verify: one or the other")
     if qwen4.handles(path):  # Qwen4-35B-A3B runs on code of its own (tinyllm.qwen4); every other model on this
+        if getattr(args, "batch_verify", False):  # batched cycles (tinyllm.sessions.qwen4_verify_serve)
+            from tinyllm.sessions import qwen4_verify_serve
+
+            return qwen4_verify_serve.main(args, path)
         if getattr(args, "batch", False):  # batched decoding (tinyllm.sessions.qwen4_batch_serve; 3 sessions or more)
             from tinyllm.sessions import qwen4_batch_serve
 
@@ -119,6 +125,8 @@ def main(args: argparse.Namespace) -> int:
         return qwen4.run(args, path)
     if getattr(args, "batch", False):
         raise SystemExit("--batch: Qwen4-35B-A3B with --sessions 3 or more only")
+    if getattr(args, "batch_verify", False):
+        raise SystemExit("--batch-verify: Qwen4-35B-A3B with --sessions 2 or more only")
     if sessions > 1:  # sessions taking turns on Qwen3.8-Flash-Next (tinyllm.sessions.flash); it refuses other models
         from tinyllm.sessions import flash_serve
 
@@ -317,6 +325,12 @@ def add_parser(sub: Any) -> None:
         action="store_true",
         help="with --sessions 3 or more on Qwen4-35B-A3B: when 3 or more requests decode at once, one call decodes "
         "them all (fewer take turns with drafting)",
+    )
+    sp.add_argument(
+        "--batch-verify",
+        action="store_true",
+        help="with --sessions 2 or more on Qwen4-35B-A3B: when 2 or more requests decode at once, one call drafts "
+        "for them all and one call verifies their drafts (a request alone takes its own draft-and-verify cycle)",
     )
     sp.add_argument("--no-chat-template", action="store_true", help="serve /v1/completions only")
     sp.add_argument(
