@@ -7,6 +7,7 @@ Step C2, Flash-Next's `--sessions`, is built (section 15).
 Step C3, Qwen4's batched decoding (`--batch`), is built (section 16).
 Step C4, Qwen4's batched draft and verify (`--batch-verify`), is built (section 17).
 Step C5, Flash-Next's batched draft and verify (`--batch-verify`), is built (section 18).
+Step C6, prompts beside decoders, was tried on Flash-Next and shelved by the user (section 19).
 
 Scope: Qwen3.8-Flash-Next and Qwen4-35B-A3B only. Qwen3.8-27B is out of scope since 2026-12-05 (the user: Qwen4
 supersedes it in everything), so no step is planned for it. Its figures in section 4 are kept for comparison.
@@ -347,7 +348,7 @@ C3's to check.
 | C3. Batched decode, Qwen4 | One call decodes every decoding session: shared projections and experts, attention, DeltaNet, mixers and n-gram rows per session. Row buckets from C0. The scheduler picks, per occupancy, batched plain decoding or C1's turns with drafting, whichever C0's tables give the larger total. The exactness rule of decision 3. | Totals and per-request medians at 2, 4 and 8 sessions within 90% of C0's milliseconds-against-rows prediction, and never below C1's total at the same occupancy. Outputs as decision 3 says. One session within 3% of `--sessions 1`. |
 | C4. Batched draft and verify, Qwen4 | Each session's MTP chain (and copied blocks) verified in one call. The draft count by occupancy. | Per-request medians and totals against C0's Gufo baseline on Qwen4 at 2, 4 and 8 users (Gufo publishes no concurrent Qwen4 figures), and against C0's prediction. Never below C3's total at the same occupancy. One session within 3% of today. |
 | C5. Batched decode and verify, Flash-Next | C3 and C4 copied to Flash-Next, if decision 4 leaves `UD-Q4_K_XL` room for the programs (`UD-IQ4_XS` has it). | Per-request medians and totals against Gufo's chat-prompt rows (2026-12-01: 90.3 MTP and 102.7 DFlash2 at 8 greedy sessions) and C0's Gufo baseline, or against C0's prediction, whichever is lower. Never below C2's total at the same occupancy. One session within 3% of today. |
-| C6. Prompts beside decoders | A long prompt's call split into layer groups, with a decode round between them (Gufo: 512-token units, 250 ms decoder wait). Per model, in its own code. | While a 20,000-token prompt runs, no decoding session waits more than the target. A short request's first token within 1.5 s (docs/03). A lone prompt's rate unchanged. |
+| C6. Prompts beside decoders (tried on Flash-Next, shelved: section 19) | A long prompt's call split into layer groups, with a decode round between them (Gufo: 512-token units, 250 ms decoder wait). Per model, in its own code. | While a 20,000-token prompt runs, no decoding session waits more than the target. A short request's first token within 1.5 s (docs/03). A lone prompt's rate unchanged. |
 | C7. Documents | README: `--sessions`, memory, the numbers; docs/03's phase 2 pointing here; the llama-swap entries, if the user wants sessions there. | README covers it before any tag or push. |
 
 **The files each step is checked on** (the user, 2026-12-07). Every step must serve all four required files:
@@ -2296,3 +2297,79 @@ Checked on Flash-Next `UD-IQ4_XS`; `UD-Q4_K_XL` comes in the last pass (section 
 
 **Left as they were:** main's `tools/verify_batch_rows_check.py` (18.4), and the start-to-start variation of request
 lines on main's paths (18.8), as C1 to C4 reported it.
+
+## 19. Step C6: prompts beside decoders, tried on Flash-Next and shelved
+
+Status: built and measured on Flash-Next `UD-IQ4_XS` on branch `c6-prompts` (commit 18e7114, kept, not merged).
+Shelved by the user on 2026-12-09, for both models. It met the criteria it was set (section 9), but on the user's
+agent pattern later turns got their first token later (19.3).
+
+### 19.1 What was built
+
+`tinyllm serve --sessions N --batch-verify --prompt-groups`, new files only beside C5's
+(`tinyllm.sessions.flash_groups`, `flash_groups_engine`, `flash_groups_serve`, `tools/flash_groups_probe.py`,
+`tools/prompt_groups_bench.py`), with the switch's dispatch in `tinyllm.server.serve`:
+- **A call in groups.** While requests decode, a prompt's fixed-length call (384 to 2,048 rows) runs as 3 to 9
+  programs, each a group of consecutive layers, one group a round, then C5's decode round. What crosses a boundary
+  (the residual streams, the last block's output and gates) is held in buffers of the server's own. The groups give
+  the whole call's logits and every session tensor bit for bit, at all ten lengths, with other sessions' work run
+  between them. Each group took 143–211 ms (the longest, 1,792 rows' at 18,432 positions), so a decoding request
+  waited about 250 ms at most.
+- **Around the groups.** The n-gram rows of a prompt's next pieces are read ahead from the file. A last piece of 256
+  tokens or fewer is joined to the one before (2,048 + R runs as 1,792 and 256 + R). A prompt with 256 tokens or
+  fewer left still runs as one call of about 0.5 s: grouping it needs programs of its own. A padded 384-row call
+  keeps its checkpoint at row 256, past the real rows.
+- **Cost.** 53 programs, built in about 15 minutes at the first start and loaded in 10 s after that. They take
+  1.4 GiB, which comes out of the positions: 16.6 GiB against C5's 17.9 GiB at 8 sessions, and 5.3 against 6.7 GiB
+  at 16.
+- **Exactness.** `tools/agent_bench.py` replays gave main's request lines with and without the switch. On prompts
+  whose last piece was joined, one of five lengths gave a different reply from C5's (decision 3 (a)).
+
+### 19.2 Measured: its own bench (`tools/prompt_groups_bench.py`)
+
+A 19,000-token prompt while 3 requests decode; a short request (500 tokens, or 1,300–1,700 of text) arriving
+during it, with and without decoders; lone prompts. One start each of `--sessions 8 --batch-verify` with and without
+`--prompt-groups`, fresh seeds, `UD-IQ4_XS`.
+
+| | C5 | C6 |
+|---|---|---|
+| Decoders' longest gap between tokens while the prompt runs | 1,744–1,786 ms | 284–339 ms |
+| The prompt beside 3 decoders | 1,078–1,139 tok/s | 789–856 tok/s |
+| A short request beside them, first token: 500 tokens / text | 0.87–2.07 s / 1.29–2.62 s | 0.96–1.03 s / 2.11–2.27 s |
+| No decoders, a short request during the prompt: 500 tokens / text | 1.66–2.10 s / 2.30–3.00 s | 0.61–0.65 s / 1.31–1.46 s |
+| Lone prompts (alternated starts, per-request medians) | 1,254 and 1,260 tok/s | 1,263 and 1,267 tok/s |
+
+### 19.3 Measured: the agent pattern (`tools/concurrent_bench.py`, as in 18.6)
+
+8 sessions, 2 and 4 users, greedy; two starts of each path. The longest gap is each reply's longest time between two
+streamed pieces, taken on replies without a tool call (a tool call is streamed when it is complete).
+
+| | C5, 2 users | C6, 2 users | C5, 4 users | C6, 4 users |
+|---|---|---|---|---|
+| Later turns: first token median | 3.23 s, 3.21 s | 4.28 s, 4.37 s | 3.32 s, 3.32 s | 5.27 s, 4.90 s |
+| Later turns: first token p90 | 6.41 s, 6.36 s | 7.18 s, 4.93 s | 4.80 s, 4.85 s | 11.45 s, 11.48 s |
+| Side requests: first token median | 0.56 s, 0.57 s | 0.57 s, 0.57 s | 0.63 s, 0.62 s | 0.63 s, 0.60 s |
+| Total tok/s | 45.8, 47.1 | 45.3, 42.1 | 54.0, 53.9 | 53.2, 54.3 |
+| Side requests: longest gap, median (max) | 1,673 ms (1,724) | 300 ms (562) | 1,783 ms (1,989) | 505 ms (682) |
+
+At 16 sessions C6's later turns started after 4.31, 5.07 and 62.3 s at 2, 4 and 8 users, against 18.6's 3.24,
+3.35 and 9.50 s. At 8 users the smaller pool made idle sessions give their positions up 80 times, and later turns
+reused 14% of their prompts.
+
+### 19.4 Why it was shelved
+
+With a 250 ms target, a prompt runs one group of about 180 ms, then every decoder takes a step. About nine decode
+rounds then fall inside each 2,048-token call of a turn's prompt, where C5 runs one. That is the 1.1 s at 2 users
+and 1.6–1.9 s at 4. In exchange, the decoders' stalls went from 1.4–2.3 s to 0.3–0.7 s. In the agent pattern the
+replies decoding beside a turn are mostly side requests and the other users' replies, so the turn pays for them. The
+user chose the turns' first token.
+
+Not tried:
+- a target of about 500 ms (roughly half the cost);
+- splitting only very long prompts;
+- grouping the calls of 256 tokens or fewer, which held decoders about 0.5 s each in the agent pattern.
+
+Found on the way, left for the user: C5's start at 16 sessions on `UD-IQ4_XS` fell below the 8 GiB floor once
+(7.9 GiB, 2026-12-09; 18.6's start bottomed at 8.0). The start backs each session's first positions, then loads the
+batched programs on top. C6's start gave the idle sessions' first positions up before loading; main's C5 path is
+unchanged. `tools/concurrent_bench.py` reports each request's longest gap between tokens since this step.

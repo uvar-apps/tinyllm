@@ -19,7 +19,9 @@ start --stagger seconds apart. Greedy by default (--temperature).
 
 Prints each request as it ends; then, per kind (the first turn, later turns, side requests), the per-request median
 and range of the decode rate (tokens after the first over the time after the first) and of the time to the first
-token, which includes any wait in the server's queue; and the totals: every token generated over the wall time.
+token, which includes any wait in the server's queue; each request's longest gap between two streamed pieces of
+its reply (median, p90 and max: how long its decoding stood still, behind other requests' prompts); and the
+totals: every token generated over the wall time.
 With --clients given more than once the runs follow one another. --out writes every request as JSON.
 """
 
@@ -177,6 +179,7 @@ def request(url: str, body: dict[str, Any]) -> dict[str, Any]:
     )
     start = time.perf_counter()
     first = last = None
+    gap = 0.0  # the longest time between two streamed pieces of the reply
     usage: dict[str, Any] = {}
     finish = None
     content: list[str] = []
@@ -203,6 +206,7 @@ def request(url: str, body: dict[str, Any]) -> dict[str, Any]:
                 if delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"):
                     now = time.perf_counter()
                     first = first or now
+                    gap = max(gap, now - (last or now))
                     last = now
                 finish = choice.get("finish_reason") or finish
     end = time.perf_counter()
@@ -216,6 +220,7 @@ def request(url: str, body: dict[str, Any]) -> dict[str, Any]:
         "output": out,
         "ttft": (first or end) - start,
         "decode": (out - 1) / (last - first) if first and last and last > first and out > 1 else 0.0,
+        "gap": gap,
         "finish": finish,
         "content": "".join(content),
         "reasoning": "".join(reasoning),
@@ -312,6 +317,12 @@ def summary(label: str, rows: list[dict[str, Any]]) -> None:
             f"p90 {p90:.2f}, max {ttfts[-1]:.2f}; prompt median {statistics.median(r['prompt'] for r in part):.0f}, "
             f"cached {sum(r['cached'] for r in part) / max(1, sum(r['prompt'] for r in part)):.0%}"
         )
+        gaps = sorted(1e3 * r["gap"] for r in part if r["output"] > 1)
+        if gaps:
+            print(
+                f"  {'':12s} longest gap between tokens: median {statistics.median(gaps):.0f} ms, "
+                f"p90 {gaps[min(len(gaps) - 1, int(0.9 * len(gaps)))]:.0f}, max {gaps[-1]:.0f}"
+            )
 
     if not rows:
         print(f"  {label}: no request completed")
