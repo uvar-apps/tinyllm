@@ -17,7 +17,7 @@ harness that checks outputs against tinygrad's own engine and against llama.cpp.
 - [docs/04-qwen3.8-flash-next.md](docs/04-qwen3.8-flash-next.md): Qwen3.8-Flash-Next, research, plan and results
 - [docs/05-qwen4-35b-a3b.md](docs/05-qwen4-35b-a3b.md): Qwen4-35B-A3B, research, plan and results
 - [docs/06-qwen4-own-code.md](docs/06-qwen4-own-code.md): how Qwen4-35B-A3B runs on code of its own, and the proof
-- [docs/07-concurrent-requests.md](docs/07-concurrent-requests.md): serving several requests at once, research and plan; step C0's probes and baselines in its section 13, step C1 (Qwen4's `--sessions`) in section 14, step C2 (Flash-Next's) in section 15, step C3 (Qwen4's batched decoding, `--batch`) in section 16, step C4 (Qwen4's batched draft and verify, `--batch-verify`) in section 17, step C5 (Flash-Next's, `--batch-verify`) in section 18, step C6 (prompts beside decoders, tried and shelved) in section 19, the last pass on Qwen4 `UD-Q8_K_XL` in section 20 (`tools/flash_verify_probe.py` and `tools/flash_verify_rows_check.py`: Flash-Next's own; `tools/verify_probe.py`: a batched cycle's cost and rows alike; `tools/verify_batch_rows_check.py`: a built set's rows alike; `tools/batch_bench.py`: N requests decoding at once; `tools/concurrent_bench.py`: N users of a server with an agent's side requests; `tools/rows_probe.py`: a decode step's cost against rows and invariance across row counts)
+- [docs/07-concurrent-requests.md](docs/07-concurrent-requests.md): serving several requests at once, research and plan; step C0's probes and baselines in its section 13, step C1 (Qwen4's `--sessions`) in section 14, step C2 (Flash-Next's) in section 15, step C3 (Qwen4's batched decoding, `--batch`) in section 16, step C4 (Qwen4's batched draft and verify, `--batch-verify`) in section 17, step C5 (Flash-Next's, `--batch-verify`) in section 18, step C6 (prompts beside decoders, tried and shelved) in section 19, the last pass on Qwen4 `UD-Q8_K_XL` in section 20 and on Flash-Next `UD-Q4_K_XL` in section 21 (`tools/flash_verify_probe.py` and `tools/flash_verify_rows_check.py`: Flash-Next's own; `tools/verify_probe.py`: a batched cycle's cost and rows alike; `tools/verify_batch_rows_check.py`: a built set's rows alike; `tools/batch_bench.py`: N requests decoding at once; `tools/concurrent_bench.py`: N users of a server with an agent's side requests; `tools/rows_probe.py`: a decode step's cost against rows and invariance across row counts)
   that no other model changed
 
 ## Setup
@@ -171,7 +171,13 @@ print(reply.choices[0].message.content)
     beside Flash-Next's own. Later starts load them in about 7 s. They take about 2 GiB of the memory for positions
     (5.8 GiB in the start that builds them). `--batch-verify` refuses `--draft-model`, `--yarn` and
     `--speculative 0`.
-  - Checked on `UD-IQ4_XS`; `UD-Q4_K_XL` has not run it yet.
+  - On `UD-Q4_K_XL` (docs/07-concurrent-requests.md, section 21), 8 sessions leave no room for the programs: use
+    `--sessions 4`. The programs of 2 to 4 sessions take about 9 minutes to build at the first start (free memory
+    down to 9.9 GiB) and 0.8 GiB once loaded, leaving 9.2 GiB for positions. With N requests decoding at once, the
+    total was 59.6 tok/s at 2, 65.5 at 3 and 78.9 at 4, against about 45 with `--sessions` alone; each request
+    decoded at 29.8, 21.8 and 19.7 tok/s. With 2 agent users the total was 44.6 tok/s against 38.9, later turns
+    starting after 3.10 s against 3.38 s. 4 users make 8 streams, more than 4 sessions hold, so their conversations
+    push each other out.
 
 - Qwen4-35B-A3B (`UD-Q4_K_XL` and `UD-Q8_K_XL` from `unsloth/Qwen4-35B-A3B-GGUF`, pass the first of the two shards)
   has Flash-Next's `qwen4exp` architecture at half its size, and runs on code of its own (`src/tinyllm/qwen4`):
