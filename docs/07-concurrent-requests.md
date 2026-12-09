@@ -2557,10 +2557,15 @@ user's choice (21.3).
 | Side requests: first token median (18.6) | 0.57 s (0.57) | 0.64 s (0.64) | 2.51 s (1.00) |
 | Total tok/s (18.6) | 45.2 (45.8) | 53.5 (53.5) | 34.4 (39.6) |
 
-  - **8 users ran worse,** and the cause is not established. The programs took 2.0 GiB of the positions at this start
-    against 1.5 GiB in 18.6's; main's own starts range from 1.5 to 2.2 GiB. That left 6.1 GiB for positions against
-    6.7, and idle sessions gave theirs up 75 times against 73. Main was not rerun the same day, so the difference is
-    not attributed.
+  - **8 users ran worse,** and the cause is not established.
+    - A second branch start gave later turns after 19.97 s (p90 49.75), 21% of their prompts reused, 37.8 tok/s in
+      total, with 59 give-ups.
+    - Main's 16-session start, tried the same night as a control, was stopped at its start at 7.8 GiB: the fault
+      this change fixes. So main has no same-day run beside 18.6's.
+    - The programs took 2.0 and 2.2 GiB of the positions at the branch's two starts, against 1.5 at 18.6's. Main's
+      own starts range from 1.5 to 2.2 GiB, and at 8 sessions main and the branch both took 2.2 (17.8 GiB left for
+      positions on both). That left 6.1–6.2 GiB for positions against 6.7: about one conversation fewer, at a load
+      where 16 streams already give positions up all the time.
 - **Replays** (`tools/agent_bench.py`, 8 greedy requests, `--sessions 8 --batch-verify`). Main's start, main's start
   again and the branch's second start gave identical request lines. The branch's first start was one token off from
   the first request (101 against 102 tokens out on the same prompt) and so diverged after it. Its second start shows

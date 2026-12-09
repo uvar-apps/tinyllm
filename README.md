@@ -173,7 +173,7 @@ print(reply.choices[0].message.content)
     `--speculative 0`.
   - On `UD-Q4_K_XL` (docs/07-concurrent-requests.md, section 21), 8 sessions leave no room for the programs: use
     `--sessions 4`. The programs of 2 to 4 sessions take about 9 minutes to build at the first start (free memory
-    down to 9.9 GiB) and 0.8 GiB once loaded, leaving 9.2 GiB for positions. With N requests decoding at once, the
+    down to 8.4–9.9 GiB) and 0.8 GiB once loaded, leaving 9.2 GiB for positions. With N requests decoding at once, the
     total was 59.6 tok/s at 2, 65.5 at 3 and 78.9 at 4, against about 45 with `--sessions` alone; each request
     decoded at 29.8, 21.8 and 19.7 tok/s. With 2 agent users the total was 44.6 tok/s against 38.9, later turns
     starting after 3.10 s against 3.38 s. 4 users make 8 streams, more than 4 sessions hold, so their conversations
