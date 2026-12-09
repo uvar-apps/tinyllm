@@ -10,8 +10,11 @@ Step C5, Flash-Next's batched draft and verify (`--batch-verify`), is built (sec
 Step C6, prompts beside decoders, was tried on Flash-Next and shelved by the user (section 19).
 The last pass checked C1, C3 and C4 on Qwen4 `UD-Q8_K_XL` (section 20) and C5 on Flash-Next `UD-Q4_K_XL`, at 4
 sessions, with two changes to C5's start (section 21); merged into main on 2026-12-09 (b65acf9).
-Step C7, the documents: the README covers the switches and their numbers, and docs/03's phase 2 points here; no
-llama-swap entries, the user's choice (2026-12-09).
+Step C7, the documents: the README covers the switches and their numbers, and docs/03's phase 2 points here. The
+user then had the flags added to the four tinyllm entries of their llama-swap configuration, outside this repository
+(2026-12-09): `--sessions 4 --batch-verify` on Flash-Next `UD-Q4_K_XL`, `--sessions 8 --batch-verify` on the other
+three. Each entry's command started from saved programs within llama-swap's 600 s (64 to 230 s) and ran two requests
+at once in batched cycles.
 
 Scope: Qwen3.8-Flash-Next and Qwen4-35B-A3B only. Qwen3.8-27B is out of scope since 2026-12-05 (the user: Qwen4
 supersedes it in everything), so no step is planned for it. Its figures in section 4 are kept for comparison.
