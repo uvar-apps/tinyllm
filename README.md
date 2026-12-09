@@ -17,7 +17,7 @@ harness that checks outputs against tinygrad's own engine and against llama.cpp.
 - [docs/04-qwen3.8-flash-next.md](docs/04-qwen3.8-flash-next.md): Qwen3.8-Flash-Next, research, plan and results
 - [docs/05-qwen4-35b-a3b.md](docs/05-qwen4-35b-a3b.md): Qwen4-35B-A3B, research, plan and results
 - [docs/06-qwen4-own-code.md](docs/06-qwen4-own-code.md): how Qwen4-35B-A3B runs on code of its own, and the proof
-- [docs/07-concurrent-requests.md](docs/07-concurrent-requests.md): serving several requests at once, research and plan; step C0's probes and baselines in its section 13, step C1 (Qwen4's `--sessions`) in section 14, step C2 (Flash-Next's) in section 15, step C3 (Qwen4's batched decoding, `--batch`) in section 16, step C4 (Qwen4's batched draft and verify, `--batch-verify`) in section 17, step C5 (Flash-Next's, `--batch-verify`) in section 18 (`tools/flash_verify_probe.py` and `tools/flash_verify_rows_check.py`: Flash-Next's own; `tools/verify_probe.py`: a batched cycle's cost and rows alike; `tools/verify_batch_rows_check.py`: a built set's rows alike; `tools/batch_bench.py`: N requests decoding at once; `tools/concurrent_bench.py`: N users of a server with an agent's side requests; `tools/rows_probe.py`: a decode step's cost against rows and invariance across row counts)
+- [docs/07-concurrent-requests.md](docs/07-concurrent-requests.md): serving several requests at once, research and plan; step C0's probes and baselines in its section 13, step C1 (Qwen4's `--sessions`) in section 14, step C2 (Flash-Next's) in section 15, step C3 (Qwen4's batched decoding, `--batch`) in section 16, step C4 (Qwen4's batched draft and verify, `--batch-verify`) in section 17, step C5 (Flash-Next's, `--batch-verify`) in section 18, step C6 (prompts beside decoders, tried and shelved) in section 19, the last pass on Qwen4 `UD-Q8_K_XL` in section 20 and on Flash-Next `UD-Q4_K_XL` in section 21 (`tools/flash_verify_probe.py` and `tools/flash_verify_rows_check.py`: Flash-Next's own; `tools/verify_probe.py`: a batched cycle's cost and rows alike; `tools/verify_batch_rows_check.py`: a built set's rows alike; `tools/batch_bench.py`: N requests decoding at once; `tools/concurrent_bench.py`: N users of a server with an agent's side requests; `tools/rows_probe.py`: a decode step's cost against rows and invariance across row counts)
   that no other model changed
 
 ## Setup
@@ -171,7 +171,13 @@ print(reply.choices[0].message.content)
     beside Flash-Next's own. Later starts load them in about 7 s. They take about 2 GiB of the memory for positions
     (5.8 GiB in the start that builds them). `--batch-verify` refuses `--draft-model`, `--yarn` and
     `--speculative 0`.
-  - Checked on `UD-IQ4_XS`; `UD-Q4_K_XL` has not run it yet.
+  - On `UD-Q4_K_XL` (docs/07-concurrent-requests.md, section 21), 8 sessions leave no room for the programs: use
+    `--sessions 4`. The programs of 2 to 4 sessions take about 9 minutes to build at the first start (free memory
+    down to 8.4–9.9 GiB) and 0.8 GiB once loaded, leaving 9.2 GiB for positions. With N requests decoding at once, the
+    total was 59.6 tok/s at 2, 65.5 at 3 and 78.9 at 4, against about 45 with `--sessions` alone; each request
+    decoded at 29.8, 21.8 and 19.7 tok/s. With 2 agent users the total was 44.6 tok/s against 38.9, later turns
+    starting after 3.10 s against 3.38 s. 4 users make 8 streams, more than 4 sessions hold, so their conversations
+    push each other out.
 
 - Qwen4-35B-A3B (`UD-Q4_K_XL` and `UD-Q8_K_XL` from `unsloth/Qwen4-35B-A3B-GGUF`, pass the first of the two shards)
   has Flash-Next's `qwen4exp` architecture at half its size, and runs on code of its own (`src/tinyllm/qwen4`):
@@ -245,7 +251,11 @@ print(reply.choices[0].message.content)
   - The programs (2 to 8 sessions) are built at the first start, which takes about 7 to 10 minutes more, and are
     kept beside Qwen4's own. Later starts load them in about 9 s. They take 5.3 GiB of the memory for positions
     (12.2 GiB in the start that builds them). `--batch-verify` refuses `--yarn` and `--speculative 0`.
-  - Checked on `UD-Q4_K_XL`; `UD-Q8_K_XL` has not run it yet.
+  - On `UD-Q8_K_XL` (docs/07-concurrent-requests.md, section 20), with N requests decoding at once, the total was
+    73.0 tok/s at 2, 86.1 at 3, 99.5 at 4 and 123.0 at 8, against 53.7, 67.9, 79.2 and 104.7 with `--batch` and
+    about 55 taking turns; each request decoded at 36.5, 28.6, 24.9 and 15.3 tok/s. With an agent's users (16
+    sessions), the total was 53.3 tok/s with 2 users, 59.7 with 4 and 65.9 with 8; later turns started after 2.12
+    to 2.38 s. Its programs took 15.4 minutes to build (10.7 GiB in that start) and load in 6.2 s, 6.5 GiB.
 - `tinyllm bench`, `tinyllm inspect`, `tinyllm oracle check`, and `tools/profile_step.py`, `context_bench.py`,
   `spec_check.py` and `verify_rows_check.py` run the other models' code: on a Qwen4 file they do not run Qwen4's.
   Measure it through its server, and check its records as in Commands below.

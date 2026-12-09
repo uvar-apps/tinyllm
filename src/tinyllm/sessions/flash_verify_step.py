@@ -206,6 +206,12 @@ class VerifyBatch:
         vectorizing its outputs (`rows_alike`), and run each loaded one once there, so that its buffers are allocated
         now, not in a request. A count whose sessions cannot be backed is
         dropped. Returns the counts built."""
+        import gc
+
+        from tinygrad import Device
+
+        from tinyllm.tg import default_device
+
         pool, built = self.contexts.pool, []
         for B in self.counts:
             rows = list(range(B))
@@ -227,6 +233,12 @@ class VerifyBatch:
                 raise RuntimeError(f"the programs of {B} sessions were not captured by their second call")
             if not loaded:
                 built.append(B)
+            # what the count's calls left in tinygrad's cache of freed buffers (its first call's buffers, the kernel
+            # search's) goes back now, not after the last count: on `UD-Q4_K_XL` each count left about 1.8 GiB there,
+            # and the next count's build on top of it took the machine below the floor (docs/07 21)
+            synchronize()
+            gc.collect()
+            Device[default_device()].allocator.free_cache()
         self.counts = [B for B in self.counts if self.drafts[B].captured is not None]
         self.most = max(self.counts, default=0)
         return built

@@ -160,6 +160,11 @@ def main(args: argparse.Namespace, path: Path) -> int:
     allocator.free_cache()
     pool = contexts.pool
     assert pool is not None
+    # the first positions `build` backed for every session it had room for, given up but the first session's: the
+    # batched programs back theirs again (`VerifyBatch.capture`, sessions 0 .. B - 1), and what the programs take
+    # comes on top; on top of 16 sessions' first positions it took the machine below the floor (docs/07 19, 21)
+    for i in range(1, len(runners)):
+        pool.release(i)
     free, backed, t = s_flash.available(), pool.used(), time.perf_counter()
     base = None if args.program_cache == "0" else args.program_cache or tl_programs.directory()
     batch = VerifyBatch(runner, contexts, runners, None if base is None else Path(base).expanduser() / "verify")
