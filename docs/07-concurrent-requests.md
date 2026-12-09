@@ -9,7 +9,9 @@ Step C4, Qwen4's batched draft and verify (`--batch-verify`), is built (section 
 Step C5, Flash-Next's batched draft and verify (`--batch-verify`), is built (section 18).
 Step C6, prompts beside decoders, was tried on Flash-Next and shelved by the user (section 19).
 The last pass checked C1, C3 and C4 on Qwen4 `UD-Q8_K_XL` (section 20) and C5 on Flash-Next `UD-Q4_K_XL`, at 4
-sessions, with two changes to C5's start (section 21).
+sessions, with two changes to C5's start (section 21); merged into main on 2026-12-09 (b65acf9).
+Step C7, the documents: the README covers the switches and their numbers, and docs/03's phase 2 points here; no
+llama-swap entries, the user's choice (2026-12-09).
 
 Scope: Qwen3.8-Flash-Next and Qwen4-35B-A3B only. Qwen3.8-27B is out of scope since 2026-12-05 (the user: Qwen4
 supersedes it in everything), so no step is planned for it. Its figures in section 4 are kept for comparison.
@@ -2378,10 +2380,10 @@ unchanged. `tools/concurrent_bench.py` reports each request's longest gap betwee
 
 ## 20. The last pass: Qwen4 `UD-Q8_K_XL`
 
-Status: C1, C3 and C4 checked on Qwen4 `UD-Q8_K_XL` on branch `lastpass` (2026-12-09), each with its own criteria
-(section 9). One change to Qwen4's code, with the user's approval: its sessions zero new positions as Flash-Next's
-do (20.1). Before it, 16 sessions on this file took the machine below the 8 GiB floor. Flash-Next `UD-Q4_K_XL` is in
-section 21.
+Status: C1, C3 and C4 checked on Qwen4 `UD-Q8_K_XL` on branch `lastpass` (2026-12-09; merged into main, b65acf9),
+each with its own criteria (section 9). One change to Qwen4's code, with the user's approval: its sessions zero new
+positions as Flash-Next's do (20.1). Before it, 16 sessions on this file took the machine below the 8 GiB floor.
+Flash-Next `UD-Q4_K_XL` is in section 21.
 
 ### 20.1 The one change: zeroing from rows
 
@@ -2534,11 +2536,11 @@ Three 19k-token prompts and 256 tokens out each, the first thing each server ran
 
 ## 21. The last pass: Flash-Next `UD-Q4_K_XL`, and C5's start
 
-Status: C5 checked on Flash-Next `UD-Q4_K_XL` on branch `lastpass` (2026-12-09), with C2 as its reference. Two
-changes to Flash-Next's `--batch-verify` start, both with the user's approval: idle sessions give their first
-positions back before the batched programs (21.1), and the build frees tinygrad's cache of freed buffers after each
-count (21.2). With `--batch-verify`, 8 sessions do not fit on this file. It was measured at `--sessions 4`, the
-user's choice (21.3).
+Status: C5 checked on Flash-Next `UD-Q4_K_XL` on branch `lastpass` (2026-12-09; merged into main, b65acf9), with C2
+as its reference. Two changes to Flash-Next's `--batch-verify` start, both with the user's approval: idle sessions
+give their first positions back before the batched programs (21.1), and the build frees tinygrad's cache of freed
+buffers after each count (21.2). With `--batch-verify`, 8 sessions do not fit on this file. It was measured at
+`--sessions 4`, the user's choice (21.3).
 
 ### 21.1 Idle sessions' first positions given back before the batched programs
 

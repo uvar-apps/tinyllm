@@ -210,6 +210,11 @@ Purpose: the core of the product. Several independent requests share each pass o
 **2026-12-05:** a plan for concurrent requests on today's models, research and steps C0 to C7, which would replace
 2a to 2c (not decided): [07-concurrent-requests.md](07-concurrent-requests.md).
 
+**2026-12-09:** that route is built and merged into main (b65acf9) for Flash-Next and Qwen4-35B-A3B, on all four
+model files in scope: sessions taking turns (`--sessions N`), Qwen4's batched decoding (`--batch`), and both models'
+batched draft and verify (`--batch-verify`). Prompts beside decoders (C6) were tried and shelved. The README gives
+the switches and their numbers; docs/07 sections 13 to 21 give the measurements.
+
 Work
 
 - **2a. Model graph.** `qwen35` written against `ops` with explicit state (design 4.6), running on the `generic` pack. Oracle test against upstream on the small model (CPU) and on the 27B (AMD).
