@@ -333,13 +333,62 @@ def region(session: Any, kfd: Any) -> Any:
     return make
 
 
+class Zeroing:
+    """Zeroes positions [at, at + unit) of each of a session's regions: `tinyllm.sessions.regions.Zeroing` (one
+    TinyJit for all of them, `at` bound to a variable), but each store reads a zero row broadcast along the
+    positions, realized once per shape, as Flash-Next's sessions do (`tinyllm.sessions.flash.Zeroing`). A zeros
+    tensor of the unit's size is made real by tinygrad (a kernel writes the zeros, a second copies them into the
+    region): the captured program keeps one per region as scratch, 396 MiB a session on Qwen4, which the pool does
+    not count. With 16 sessions on `UD-Q8_K_XL` that took the machine below the 8 GiB floor (docs/07 20). Here a
+    store is one kernel, and a session's rows take a few KiB."""
+
+    def __init__(self, regions: list[Any], unit: int) -> None:
+        from tinygrad import Tensor, TinyJit
+        from tinygrad.uop.ops import UOp
+
+        length = regions[0].length
+        if any(r.length != length for r in regions) or length % unit:
+            raise ValueError(f"regions of {[r.length for r in regions]} positions cannot be zeroed {unit} at a time")
+        self.unit = unit
+        self.variable = UOp.variable("zeroing_at", 0, length - unit)
+        rows: dict[tuple[Any, ...], Tensor] = {}
+        sources = []
+        for r in regions:
+            t = r.tensor
+            shape = tuple(1 if i == r.axis else int(n) for i, n in enumerate(t.shape))
+            key = (shape, t.dtype, t.device)
+            if key not in rows:
+                rows[key] = Tensor.zeros(*shape, dtype=t.dtype, device=t.device).contiguous().realize()
+            sources.append(rows[key])
+        self.rows = list(rows.values())
+
+        def run(at: Any) -> None:
+            stores = [_store_rows(r.tensor, r.axis, at, unit, row) for r, row in zip(regions, sources, strict=True)]
+            stores[0].realize(*stores[1:])
+
+        self.jit = TinyJit(run)
+
+    def __call__(self, at: int) -> None:
+        """Zero [at, at + unit) of every region; those positions must be backed in all of them."""
+        self.jit(self.variable.bind(at))
+
+
+def _store_rows(t: Any, axis: int, bound: Any, unit: int, row: Any) -> Any:
+    """A tensor that, realized, writes `row` (`t`'s shape with 1 along `axis`) to positions [bound, bound + unit) of
+    `t` along `axis` (a bound variable)."""
+    from tinygrad import Tensor
+
+    view = t.shrink(tuple((bound, bound + unit) if i == axis else None for i in range(t.ndim)))
+    source = row.expand(*(unit if i == axis else int(n) for i, n in enumerate(t.shape)))
+    return Tensor(t.uop.after(view.uop.store(source.uop)))
+
+
 def build(runner: Qwen4Runner, count: int) -> tuple[sessions.Contexts, list[SessionRunner]]:
     """`count` sessions over a warmed-up runner's session object, and a runner for each; the first session is the
     one the runner held (its tensors, its checkpoint slots). The caches of every session are regions (`DEMAND`),
     and the pool backs them within the memory left: what is available now, less the 8 GiB floor, the checkpoint
     slots the sessions have yet to make and the n-gram layer's host slots. Each session backs its first STEP
-    positions and captures its zeroing program (`tinyllm.sessions.regions.Zeroing`), so that a later backing replays
-    it."""
+    positions and captures its zeroing program (`Zeroing`), so that a later backing replays it."""
     import time
 
     session = runner.session
@@ -382,7 +431,7 @@ def build(runner: Qwen4Runner, count: int) -> tuple[sessions.Contexts, list[Sess
     view = getattr(ple.table, "_view", None) if ple is not None else None
     rows = int(view.nbytes) if view is not None else 0
     budget = available() - FLOOR - pending - rows
-    pool = contexts.pool = sessions.Pool(contexts.regions, STEP, budget, available, FLOOR, synchronize, regions.Zeroing)
+    pool = contexts.pool = sessions.Pool(contexts.regions, STEP, budget, available, FLOOR, synchronize, Zeroing)
     for i in range(count):
         if not pool.grow(i, STEP):
             if i == 0:

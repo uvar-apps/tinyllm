@@ -331,3 +331,32 @@ def test_every_session_attribute_changed_between_calls_is_classified() -> None:
     scratch = {"_decode_in", "_io", "_logits_host", "_sampled_host", "_prefetcher", "_inputs", "_input_ids", "model"}
     scratch |= {"_forced_verify"}  # set and cleared inside one `speculate`
     assert changed - set(s_qwen4.HOST) - scratch == set()
+
+
+def test_qwen4_zeroing_writes_its_positions_only_from_rows_of_one_position() -> None:
+    from types import SimpleNamespace
+
+    import tinyllm.tg  # noqa: F401
+    from tinyllm.sessions import qwen4 as s_qwen4
+
+    rng = np.random.default_rng(5)
+    from tinygrad import Tensor
+
+    layouts = [((2, 1, 2, 64, 8), 3), ((2, 1, 2, 64, 8), 3), ((1, 1, 64, 8), 2)]
+    values = [rng.standard_normal(shape).astype(np.float32) for shape, _ in layouts]
+    tensors = [Tensor(v).contiguous().realize() for v in values]
+    regions = [SimpleNamespace(tensor=t, axis=a, length=64) for t, (_, a) in zip(tensors, layouts, strict=True)]
+    zeroing = s_qwen4.Zeroing(regions, 16)
+    # one row per shape, a position long, shared by the regions of that shape: no zeros tensor of a whole step
+    assert sorted(tuple(r.shape) for r in zeroing.rows) == [(1, 1, 1, 8), (2, 1, 2, 1, 8)]
+    for at in (32, 0, 48):  # run, captured, replayed
+        zeroing(at)
+    for t, v, (_, axis) in zip(tensors, values, layouts, strict=True):
+        want = v.copy()
+        for at in (32, 0, 48):
+            index: list[Any] = [slice(None)] * v.ndim
+            index[axis] = slice(at, at + 16)
+            want[tuple(index)] = 0
+        np.testing.assert_array_equal(t.numpy(), want)
+    with pytest.raises(ValueError):
+        s_qwen4.Zeroing(regions, 24)

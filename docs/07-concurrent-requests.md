@@ -8,6 +8,7 @@ Step C3, Qwen4's batched decoding (`--batch`), is built (section 16).
 Step C4, Qwen4's batched draft and verify (`--batch-verify`), is built (section 17).
 Step C5, Flash-Next's batched draft and verify (`--batch-verify`), is built (section 18).
 Step C6, prompts beside decoders, was tried on Flash-Next and shelved by the user (section 19).
+The last pass checks C1, C3 and C4 on Qwen4 `UD-Q8_K_XL` (section 20); Flash-Next `UD-Q4_K_XL` comes next.
 
 Scope: Qwen3.8-Flash-Next and Qwen4-35B-A3B only. Qwen3.8-27B is out of scope since 2026-12-05 (the user: Qwen4
 supersedes it in everything), so no step is planned for it. Its figures in section 4 are kept for comparison.
@@ -2373,3 +2374,154 @@ Found on the way, left for the user: C5's start at 16 sessions on `UD-IQ4_XS` fe
 (7.9 GiB, 2026-12-09; 18.6's start bottomed at 8.0). The start backs each session's first positions, then loads the
 batched programs on top. C6's start gave the idle sessions' first positions up before loading; main's C5 path is
 unchanged. `tools/concurrent_bench.py` reports each request's longest gap between tokens since this step.
+
+## 20. The last pass: Qwen4 `UD-Q8_K_XL`
+
+Status: C1, C3 and C4 checked on Qwen4 `UD-Q8_K_XL` on branch `lastpass` (2026-12-09), each with its own criteria
+(section 9). One change to Qwen4's code, with the user's approval: its sessions zero new positions as Flash-Next's
+do (20.1). Before it, 16 sessions on this file took the machine below the 8 GiB floor. Flash-Next `UD-Q4_K_XL` comes
+next.
+
+### 20.1 The one change: zeroing from rows
+
+When a session backs a new step of positions, its zeroing program clears them. `tinyllm.sessions.regions.Zeroing`
+stores a zeros tensor of the whole step. tinygrad makes that tensor real, so the captured program keeps one per
+region as scratch: 396 MiB a session on Qwen4, which the pool does not count. C2 found it and gave Flash-Next's
+sessions a zeroing of their own (15.1); 16.8 and 17.9 left Qwen4's as it was.
+- **Where it broke.** With 16 sessions on `UD-Q8_K_XL` the pool had 10.3 GiB for positions. In the agent pattern's
+  4-user run the free memory fell to 7.8 GiB with only 8.5 GiB of positions held, and the guard stopped the server.
+  `UD-Q4_K_XL` leaves far more memory above the floor, which had hidden it.
+- **The change.** `tinyllm.sessions.qwen4.Zeroing` stores a zero row of one position, broadcast along the step,
+  realized once per shape: Flash-Next's `Zeroing`, copied, and nothing imported from Flash-Next's code. A session's
+  rows take a few KiB. `tests/test_sessions.py` checks that it writes its positions only. `regions.Zeroing` is left
+  as it was, for `tools/regions_probe.py`.
+- **After it.** The same 16-session server ran the agent pattern at 2, 4 and 8 users with at least 11.2 GiB free
+  (20.5).
+- **Nothing else moved.** `tools/agent_bench.py` replays against main (8 greedy requests, as in 17.8) gave identical
+  request lines on `UD-Q4_K_XL` with `--sessions 2` and with `--sessions 8 --batch-verify`, and on `UD-Q8_K_XL`
+  with `--sessions 8 --batch-verify`. Decode medians were 82.50 against 79.25, 82.60 against 82.55, and 55.60
+  against 55.20 tok/s. A backing took 6 ms on both sides. No program set's key covers the file, so every saved set
+  loads as before.
+
+### 20.2 Starts and memory
+
+| Start | For positions | Lowest free | Programs |
+|---|---|---|---|
+| `--sessions 8 --batch-verify`, the first (builds the batched set) | 21.6 GiB | 25.1 GiB | Qwen4's own set loaded (38 programs, 1.7 s); the batched set (2 to 8 sessions) built in 15.4 minutes, 10.7 GiB during the build |
+| `--sessions 8 --batch-verify`, later starts | 26.0 GiB | 26.3 GiB | the batched set loaded in 6.2 s, 6.5 GiB |
+| `--sessions 8 --batch`, the first | 25.4 GiB | 26.6 GiB | C3's set (3 to 8 rows) built in about 6.7 minutes, 3.9 GiB |
+| `--sessions 16 --batch-verify` | 9.8–10.3 GiB | 11.2 GiB (with 20.1's change) | |
+| `--sessions 4` (20.7) | 40.0 GiB | 21.5 GiB | |
+
+**The rows checks** passed on both new sets:
+- `tools/verify_batch_rows_check.py` (C4's set): at every count from 2 to 8, the states were equal and the sessions
+  agreed. Back and forth between batched and one-session cycles, one-row decoding agreed with the next token at
+  1,168 of 1,168 steps.
+- `tools/batch_rows_check.py` (C3's set): at every count from 3 to 8, the rows agreed and the states were equal;
+  1,106 of 1,106 steps agreed.
+
+### 20.3 Measured: N requests decoding at once (`tools/batch_bench.py`, as in 17.5)
+
+One start of each path at 8 sessions, 180 s a count; C4's set had passed its rows check.
+
+| Clients | C1 (`--sessions 8`): total | C3 (`--batch`): total | C4 (`--batch-verify`): total | C4: per-request median | C4 on `UD-Q4_K_XL` (17.5) |
+|---|---|---|---|---|---|
+| 2 | 54.6 | 53.7 | 73.0 | 36.5 | 94.8 |
+| 3 | 55.7 | 67.9 | 86.1 | 28.6 | 115.0 |
+| 4 | 55.1 | 79.2 | 99.5 | 24.9 | 131.8 |
+| 8 | 55.1 | 104.7 | 123.0 | 15.3 | 169.9 |
+
+- C4 is above C3 at every count, by 36%, 27%, 26% and 17%. C3 is above C1 from 3 requests.
+- At 2, C3 runs C1's cycles (it batches from 3): 53.7 against 54.6 is start-to-start variation (16.4 had 80.7
+  against 79.4 on `UD-Q4_K_XL`).
+- Against `UD-Q4_K_XL`, C4 runs at 72–77%: the file's weights are larger, and a request alone decodes at 56 tok/s
+  against 76.
+
+### 20.4 The draft count (`tools/verify_probe.py`, as in 17.3)
+
+Total tok/s at 2, 4, 5 and 8 sessions, one and two drafts a session:
+
+| Sessions | 1 draft | 2 drafts | `DRAFTS` |
+|---|---|---|---|
+| 2 | 69.4 | 75.2 | 1 |
+| 4 | 105.9 | 89.3 | 1 |
+| 5 | 70.9 | 100.6 | 2 |
+| 8 | 126.4 | 127.3 | 1 |
+
+`DRAFTS` holds at 4, 5 and 8 sessions (at 8 the two are level). At 2 sessions, two drafts gave 8% more on this file;
+on `UD-Q4_K_XL` the two were level (93.8 against 92.3). A table per file would change Qwen4's code and the batched
+set's key: not changed, left to the user. The one-draft run at 5 sessions spent 33 ms a cycle on its rows before the
+verify (about 1 ms elsewhere), a count `DRAFTS` does not use.
+
+### 20.5 Measured: the agent pattern (`tools/concurrent_bench.py`, as in 17.6)
+
+At 8 sessions, 2 and 4 users, one start each:
+
+| | C1, 2 users | C3, 2 users | C4, 2 users | C1, 4 users | C3, 4 users | C4, 4 users |
+|---|---|---|---|---|---|---|
+| Later turns: first token median | 1.98 s | 2.03 s | 1.90 s | 2.17 s | 2.19 s | 2.01 s |
+| Their prompts reused | 81% | 81% | 81% | 81% | 79% | 80% |
+| Side requests: first token median | 0.35 s | 0.36 s | 0.36 s | 0.44 s | 0.37 s | 0.38 s |
+| Total tok/s | 44.4 | 46.8 | 54.8 | 45.7 | 57.0 | 64.2 |
+
+At 16 sessions, C4 with 20.1's change:
+
+| | 2 users | 4 users | 8 users |
+|---|---|---|---|
+| Later turns: decode median | 25.2 | 16.1 | 7.4 |
+| Later turns: first token median (p90) | 2.15 s (2.59) | 2.12 s (3.43) | 2.38 s (4.86) |
+| Their prompts reused | 81% | 80% | 80% |
+| Side requests: first token median | 0.35 s | 0.38 s | 0.43 s |
+| Total tok/s | 53.3 | 59.7 | 65.9 |
+| `UD-Q4_K_XL` (17.6): first token, total | 1.74 s, 66.1 | 1.70 s, 82.8 | 1.89 s, 88.2 |
+
+Idle sessions gave their positions up 9 times. The start before the change completed the 2-user run (2.11 s, 50.1
+tok/s) and was stopped in the 4-user run (20.1).
+
+### 20.6 Measured: a request alone (`tools/sessions_bench.py`, as in 17.7)
+
+Three 19k-token prompts and 256 tokens out each, the first thing each server ran; starts alternated.
+
+| Server | Prompt, per-request median | Decode, per-request median | Cycle, ms (the three requests) |
+|---|---|---|---|
+| `--sessions 1`, first start | 2,038 tok/s | 57.0 tok/s | 42.2, 43.1, 41.1 |
+| `--sessions 8 --batch-verify` | 2,032 tok/s | 56.4 tok/s | 42.6, 43.4, 41.5 |
+| `--sessions 1`, second start | 2,064 tok/s | 57.0 tok/s | 42.2, 43.1, 41.1 |
+| `--sessions 8 --batch-verify`, the decode bench's start | 2,005 tok/s | 55.9 tok/s | |
+| `--sessions 8 --batch`, its first start | 2,043 tok/s | 56.5 tok/s | |
+| `--sessions 8` | 2,004 tok/s | 56.4 tok/s | 42.6, 43.5, 41.6 |
+
+- **Within 3%:** cycles within 1% of `--sessions 1`'s, prompts 0.3–1.6% below on the alternated starts, with the
+  same cycle counts on every start. The start that built C4's set ran its prompts at 1,941 tok/s, and the 16-session
+  starts at 1,739–1,819.
+- **A short request 4 s into a long prompt:**
+  - it got its first token after 1.31–1.72 s on four starts, within the bound of one call plus its own prompt alone
+    (1.70–2.11 s); with one session, after 7.14–7.25 s.
+  - Two starts went over the bound. The one that built C4's set took 2.14 s against 1.86, its own prompt fed at half
+    its rate. The 16-session start before 20.1's change took 2.08 s against 2.02. Neither cause is traced.
+
+### 20.7 The oldest session at 1,048,576
+
+`tools/yarn_needle.py` through `tinyllm serve --sessions 4`, as in 14.5:
+- **Turn 1:** 485,563 tokens at 1,389 tok/s; both passphrases came back right.
+- **Turn 2:** 1,036,178 tokens, 485,376 of them reused, the rest at 719 tok/s (14.5 on `UD-Q4_K_XL`: 1,512 and
+  811); all three passphrases came back right, in order.
+- The session backed all 1,048,576 positions in 670 ms (25.9 GiB held by the four sessions). The free memory went
+  down to 21.5 GiB.
+
+### 20.8 The criteria on `UD-Q8_K_XL`
+
+| Step and criterion (section 9) | Status |
+|---|---|
+| C1: section 7's proof | met: with 20.1's change, request lines identical to main's at `--sessions 2` and `--sessions 8 --batch-verify` on both files |
+| C1: a side request between turns leaves the conversation's state intact | met: later turns reused 79–81% of their prompts at every count (20.5) |
+| C1: one request alone within 3% of `--sessions 1` | met: cycles within 1%, prompts 0.3–1.6% (20.6) |
+| C1: a short request during a 20,000-token prompt | met on four starts (1.31–1.72 s, within the bound); over it on two starts by 0.06 and 0.28 s, not traced (20.6) |
+| C1: the oldest session reaches 1,048,576 | met: 1,036,178 tokens, all three passphrases (20.7) |
+| C1, C4: against Gufo | not measured: Gufo's baseline (13.4) is on `UD-Q4_K_XL` only |
+| C3, C4: against C0's prediction | not measured: C0's milliseconds-against-rows table (13.5) is on `UD-Q4_K_XL` only |
+| C3: never below C1's total | met from 3 requests (67.9, 79.2 and 104.7 against 55.7, 55.1 and 55.1); at 2 C3 runs C1's cycles (53.7 against 54.6). On the agent pattern 46.8 and 57.0 against 44.4 and 45.7 (20.3, 20.5) |
+| C4: never below C3's total | met: 73.0, 86.1, 99.5 and 123.0 against 53.7, 67.9, 79.2 and 104.7; on the agent pattern 54.8 and 64.2 against 46.8 and 57.0 (20.3, 20.5) |
+| C4: the draft count by occupancy | holds at 4, 5 and 8; at 2 two drafts gave 8% more on this file, not changed (20.4) |
+| C3, C4: outputs as decision 3 says | met: both sets passed their rows checks at every count (20.2) |
+| C3, C4: one session within 3% of today | met (20.6) |
