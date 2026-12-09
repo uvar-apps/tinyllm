@@ -2393,8 +2393,10 @@ sessions a zeroing of their own (15.1); 16.8 and 17.9 left Qwen4's as it was.
   `UD-Q4_K_XL` leaves far more memory above the floor, which had hidden it.
 - **The change.** `tinyllm.sessions.qwen4.Zeroing` stores a zero row of one position, broadcast along the step,
   realized once per shape: Flash-Next's `Zeroing`, copied, and nothing imported from Flash-Next's code. A session's
-  rows take a few KiB. `tests/test_sessions.py` checks that it writes its positions only. `regions.Zeroing` is left
-  as it was, for `tools/regions_probe.py`.
+  rows take a few KiB. `tests/test_sessions.py` checks that it writes its positions only (on the CPU, as every
+  test outside the GPU suite). On the GPU, at that test's kind of shapes in fp16, each zeroed exactly its positions;
+  after three calls (run, capture, replay) the original held 3.02 MiB, one step of every region, and the new one
+  0.02 MiB. `regions.Zeroing` is left as it was, for `tools/regions_probe.py`.
 - **After it.** The same 16-session server ran the agent pattern at 2, 4 and 8 users with at least 11.2 GiB free
   (20.5).
 - **Nothing else moved.** `tools/agent_bench.py` replays against main (8 greedy requests, as in 17.8) gave identical
@@ -2492,8 +2494,11 @@ Three 19k-token prompts and 256 tokens out each, the first thing each server ran
 | `--sessions 8` | 2,004 tok/s | 56.4 tok/s | 42.6, 43.5, 41.6 |
 
 - **Within 3%:** cycles within 1% of `--sessions 1`'s, prompts 0.3–1.6% below on the alternated starts, with the
-  same cycle counts on every start. The start that built C4's set ran its prompts at 1,941 tok/s, and the 16-session
-  starts at 1,739–1,819.
+  same cycle counts on every start. The start that built C4's set ran its prompts at 1,941 tok/s.
+- **At 16 sessions, prompts are slower:** 1,739–1,819 tok/s per the bench; by the server's own count 1,803–1,927
+  against 2,014–2,020 at 8 sessions, 5–10% below, before and after 20.1's change. Decoding was the same (55.4–56.1
+  tok/s, the same cycles). A backing took 49–275 ms there against 6 ms at 8 sessions, at most 2.6% of a prompt's
+  10.6 s; the rest is not traced.
 - **A short request 4 s into a long prompt:**
   - it got its first token after 1.31–1.72 s on four starts, within the bound of one call plus its own prompt alone
     (1.70–2.11 s); with one session, after 7.14–7.25 s.
@@ -2513,9 +2518,9 @@ Three 19k-token prompts and 256 tokens out each, the first thing each server ran
 
 | Step and criterion (section 9) | Status |
 |---|---|
-| C1: section 7's proof | met: with 20.1's change, request lines identical to main's at `--sessions 2` and `--sessions 8 --batch-verify` on both files |
+| C1: section 7's proof | met for 20.1's change: request lines identical to main's on `UD-Q4_K_XL` at `--sessions 2` and `--sessions 8 --batch-verify`, and on `UD-Q8_K_XL` at `--sessions 8 --batch-verify`; the CPU tests pass. The GPU suite was not rerun: none of its tests runs the sessions |
 | C1: a side request between turns leaves the conversation's state intact | met: later turns reused 79–81% of their prompts at every count (20.5) |
-| C1: one request alone within 3% of `--sessions 1` | met: cycles within 1%, prompts 0.3–1.6% (20.6) |
+| C1: one request alone within 3% of `--sessions 1` | met at 8 sessions: cycles within 1%, prompts 0.3–1.6%. At 16 sessions not met on prompts, 5–10% below, not traced (20.6) |
 | C1: a short request during a 20,000-token prompt | met on four starts (1.31–1.72 s, within the bound); over it on two starts by 0.06 and 0.28 s, not traced (20.6) |
 | C1: the oldest session reaches 1,048,576 | met: 1,036,178 tokens, all three passphrases (20.7) |
 | C1, C4: against Gufo | not measured: Gufo's baseline (13.4) is on `UD-Q4_K_XL` only |
@@ -2524,4 +2529,4 @@ Three 19k-token prompts and 256 tokens out each, the first thing each server ran
 | C4: never below C3's total | met: 73.0, 86.1, 99.5 and 123.0 against 53.7, 67.9, 79.2 and 104.7; on the agent pattern 54.8 and 64.2 against 46.8 and 57.0 (20.3, 20.5) |
 | C4: the draft count by occupancy | holds at 4, 5 and 8; at 2 two drafts gave 8% more on this file, not changed (20.4) |
 | C3, C4: outputs as decision 3 says | met: both sets passed their rows checks at every count (20.2) |
-| C3, C4: one session within 3% of today | met (20.6) |
+| C3, C4: one session within 3% of today | met at 8 sessions; at 16, prompts 5–10% below (20.6) |
