@@ -1,18 +1,50 @@
 # ugollm
 
-Formerly named tinyllm (renamed on 2026-12-10, since that name is used by many other projects): the git history,
-tags up to `phase-2` and the GitHub repository's name keep the old one.
+An OpenAI-compatible LLM server for quantized GGUF models, built on [tinygrad](https://github.com/tinygrad/tinygrad)
+and tuned for AMD Strix Halo (Ryzen AI Max, `gfx1151`) under Linux. It serves Qwen3.8-Flash-Next and
+Qwen4-35B-A3B at their native contexts (262,144 and 1,048,576 tokens), drafts with the models' own
+multi-token-prediction (MTP) blocks, and runs several requests at once in batched draft-and-verify cycles.
 
-An OpenAI-compatible LLM server for quantized GGUF models, built on [tinygrad](https://github.com/tinygrad/tinygrad).
-First target: the Qwen3.8 family on AMD Strix Halo (`gfx1151`) under Linux; Qwen4-35B-A3B serves too.
-Since 2026-12-05 development covers Qwen3.8-Flash-Next and Qwen4-35B-A3B only: Qwen3.8-27B still serves as
-described below, but is no longer worked on (Qwen4-35B-A3B supersedes it).
+Formerly tinyllm (renamed on 2026-12-10, since many other projects use that name). The git history and the tags up
+to `phase-2` keep the old name; GitHub redirects the old repository address here.
 
-Status: **phase 1** (single-stream server) and **MTP speculative decoding** from phase 3. `ugollm serve` answers
-OpenAI's chat and completions APIs, with streaming, reasoning, tool calls, stop strings, seeds and logprobs, one
-request at a time, drafting with the model's own multi-token-prediction block where the GGUF has one. Below it sit the tools
-every phase is measured against: model inspection, a benchmark harness with recorded baselines, and an oracle
-harness that checks outputs against tinygrad's own engine and against llama.cpp.
+Total decode rate with N requests decoding at once (`--batch-verify`), and in brackets each request's rate, measured
+on one Strix Halo machine with 128 GB (docs/07-concurrent-requests.md, sections 17, 18, 20 and 21). Without the flag
+the requests take turns, and the total stays near one request's rate (last column):
+
+| Model file | 2 at once | 4 at once | 8 at once | Taking turns |
+|---|---|---|---|---|
+| Qwen4-35B-A3B `UD-Q4_K_XL` | 94.8 tok/s (47.3) | 132 tok/s (33.0) | 170 tok/s (21.3) | about 79 tok/s |
+| Qwen4-35B-A3B `UD-Q8_K_XL` | 73.0 tok/s (36.5) | 99.5 tok/s (24.9) | 123.0 tok/s (15.3) | about 55 tok/s |
+| Qwen3.8-Flash-Next `UD-IQ4_XS` | 62.4 tok/s (31.1) | 78.7 tok/s (19.4) | 107.0 tok/s (13.4) | 45.8–47.3 tok/s |
+| Qwen3.8-Flash-Next `UD-Q4_K_XL` | 59.6 tok/s (29.8) | 78.9 tok/s (19.7) | 4 sessions at most | about 45 tok/s |
+
+On an agent's Python and Rust session, Qwen4-35B-A3B `UD-Q4_K_XL` decodes at 83.0 tok/s and prefills at 2,164 tok/s
+(per-request medians; Gufo 0.40.0 with MTP: 82.1). Qwen3.8-Flash-Next `UD-Q4_K_XL` decodes code at 52–55 tok/s and
+prefills 16,384 tokens of code at about 1,260 tok/s. Qwen3.8-27B still serves, but is no longer worked on.
+
+```bash
+git clone https://github.com/uvar-apps/ugollm
+```
+
+```bash
+cd ugollm && uv sync
+```
+
+```bash
+uv run ugollm serve Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --sessions 8 --batch-verify --port 8000
+```
+
+Then point any OpenAI client at `http://127.0.0.1:8000/v1`. The first start with a model compiles its programs and
+saves them (with these flags about 25 to 30 minutes for Qwen4-35B-A3B, 25 to 45 for Qwen3.8-Flash-Next); later
+starts load them and are ready in 1 to 4 minutes, most of it reading the model file. Requirements and details are in
+[Setup](#setup) and [Serving](#serving).
+
+`ugollm serve` answers OpenAI's chat and completions APIs, with streaming, reasoning, tool calls, stop strings,
+seeds and logprobs. Built so far: the single-stream server (phase 1), concurrent requests (phase 2,
+docs/07-concurrent-requests.md) and MTP speculative decoding (from phase 3). Below it sit the tools every phase is
+measured against: model inspection, a benchmark harness with recorded baselines, and an oracle harness that checks
+outputs against tinygrad's own engine and against llama.cpp.
 
 - [docs/01-research-findings.md](docs/01-research-findings.md): what was measured and why the design looks the way it does
 - [docs/02-design.md](docs/02-design.md): architecture and decisions
@@ -417,3 +449,7 @@ Layout: `src/ugollm` (the package: `server`, `frontend`, `engine`, `runner`, `mo
 part of the other models' code that imports tinygrad, and `qwen4`, Qwen4-35B-A3B's own code, reached from
 `server/serve.py`), `tests` (with reference records in `tests/golden`, Qwen4's in `tests/golden/qwen4`),
 `bench/baselines` (recorded performance), `tools` (checks, build, fetch and one-off measurement scripts).
+
+## License
+
+MIT, see [LICENSE](LICENSE).
