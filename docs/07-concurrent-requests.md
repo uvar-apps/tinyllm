@@ -2307,9 +2307,10 @@ lines on main's paths (18.8), as C1 to C4 reported it.
 
 ## 19. Step C6: prompts beside decoders, tried on Flash-Next and shelved
 
-Status: built and measured on Flash-Next `UD-IQ4_XS` on branch `c6-prompts` (commit 18e7114, kept, not merged).
-Shelved by the user on 2026-12-09, for both models. It met the criteria it was set (section 9), but on the user's
-agent pattern later turns got their first token later (19.3).
+Status: built and measured on Flash-Next `UD-IQ4_XS` on branch `c6-prompts` (commit 18e7114, never merged or
+pushed). Shelved by the user on 2026-12-09, for both models; the branch was deleted at the user's request on
+2026-12-10. It met the criteria it was set (section 9), but on the user's agent pattern later turns got their first
+token later (19.3).
 
 ### 19.1 What was built
 
