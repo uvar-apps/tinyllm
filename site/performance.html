@@ -42,6 +42,8 @@
       stands beside the total. Each table names the document it was measured in.</p>
     <ul class="toc rise d3">
       <li><a href="#single">One request</a></li>
+      <li><a href="#chat-client">Chat client</a></li>
+      <li><a href="#iq4-xs">IQ4_XS</a></li>
       <li><a href="#concurrent">Many at once</a></li>
       <li><a href="#drafting">Drafting</a></li>
       <li><a href="#long-context">Long context</a></li>
@@ -72,6 +74,53 @@
       <p class="note">Prefill is each step's new part, 1.3k to 4.8k tokens. A long prompt prefills faster on
         Qwen3.8-Flash-Next: 16,384 tokens of code at about 1,260 tok/s. Earlier runs of the same replay gave
         Qwen4-35B-A3B 83.0 and 55.6 tok/s decode.</p>
+      <h3 id="chat-client">One prompt from a chat client</h3>
+      <p>"Write a 0-1 BFS graph traversal algorithm in Rust", sent once to each model file from the
+        <a href="https://jan.ai/">Jan</a> client on 2026-12-10, with the same flags. Decode rate as Jan reports it;
+        one run each, and Jan's side requests (such as the chat's title) may have decoded beside it.</p>
+      <div class="table">
+        <table>
+          <caption>Table 2 — One code prompt in Jan, 2026-12-10</caption>
+          <thead><tr><th scope="col">Model file</th><th scope="col">Decode</th><th scope="col">Generated</th><th scope="col">Prompt, as Jan counts it</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Qwen4-35B-A3B <small>UD-Q4_K_XL</small></th><td class="n">116 tok/s</td><td class="n">2,472 tokens</td><td class="n">30,735 tokens</td></tr>
+            <tr><th scope="row">Qwen4-35B-A3B <small>UD-Q8_K_XL</small></th><td class="n">76 tok/s</td><td class="n">2,791 tokens</td><td class="n">17,368 tokens</td></tr>
+            <tr><th scope="row">Qwen3.8-Flash-Next <small>UD-IQ4_XS</small></th><td class="n">69 tok/s</td><td class="n">2,668 tokens</td><td class="n">14,931 tokens</td></tr>
+            <tr><th scope="row">Qwen3.8-Flash-Next <small>UD-Q4_K_XL</small></th><td class="n">79 tok/s</td><td class="n">4,145 tokens</td><td class="n">47,550 tokens</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">A long code answer drafts well, and these models write the code twice, in their reasoning and
+        then in the answer, so the second copy is drafted in copied blocks (<code>--copy</code>). Each run's answer
+        has its own length and content: the rows are not a comparison between files.</p>
+      <h3 id="iq4-xs">Why <code>UD-IQ4_XS</code> is not faster</h3>
+      <p>The smaller Qwen3.8-Flash-Next file is faster one token at a time, since it reads fewer bytes a token. With
+        MTP drafting the lead is gone, and its prefill is slower:</p>
+      <div class="table">
+        <table>
+          <caption>Table 3 — The two Qwen3.8-Flash-Next files; docs/04, sections 3, 5, 14 and 15</caption>
+          <thead><tr><th scope="col"></th><th scope="col">UD-Q4_K_XL</th><th scope="col">UD-IQ4_XS</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Dense layers</th><td>Q8_0</td><td>mostly Q6_K</td></tr>
+            <tr><th scope="row">Experts</th><td>mostly Q4_K and Q5_1</td><td>mostly IQ3_XXS, IQ4_XS, Q5_0 and IQ4_NL</td></tr>
+            <tr><th scope="row">Read per token, one at a time</th><td class="n">about 6.3 GB</td><td class="n">about 5.4 GB</td></tr>
+            <tr><th scope="row">Decode one token at a time</th><td class="n">26.6 tok/s</td><td class="n">29.3 tok/s</td></tr>
+            <tr><th scope="row">Decode with MTP (Table 1)</th><td class="n">57.1 tok/s</td><td class="n">57.6 tok/s</td></tr>
+            <tr><th scope="row">Prefill, one 2,048-token pass</th><td class="n">2,406 ms</td><td class="n">2,549 ms</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <ul class="plain">
+        <li>About 14 ms of a 75 ms cycle is drafting, from the same MTP file and draft head on both files; attention,
+          the DeltaNet scan and host work are the same too.</li>
+        <li>The verify reads each weight once for 5 tokens, so unpacking counts: Q6_K and the IQ types, looked up in
+          tables, cost more instructions per weight than Q8_0 and Q4_K. Prefill's 2,048-row kernels meet the same
+          cost.</li>
+        <li>The verify's kernels were tuned on <code>UD-Q4_K_XL</code>'s types.</li>
+      </ul>
+      <p class="note">The cycle was profiled on <code>UD-Q4_K_XL</code> only, so the part played by unpacking is
+        inferred, not measured. The one-token rates and the prefill passes were measured during development, before
+        later kernels.</p>
     </div>
   </section>
 
@@ -141,7 +190,7 @@
       </figure>
       <div class="table" style="margin-top:28px">
         <table>
-          <caption>Table 2 — Total decode rate, each request's rate in brackets (tok/s); docs/07, sections 17, 18, 20, 21</caption>
+          <caption>Table 4 — Total decode rate, each request's rate in brackets (tok/s); docs/07, sections 17, 18, 20, 21</caption>
           <thead><tr><th scope="col">Model file</th><th scope="col">2 at once</th><th scope="col">4 at once</th><th scope="col">8 at once</th><th scope="col">Taking turns</th></tr></thead>
           <tbody>
             <tr><th scope="row">Qwen4-35B-A3B <small>UD-Q4_K_XL</small></th><td class="n">94.8 <em>(47.3)</em></td><td class="n">132 <em>(33.0)</em></td><td class="n">170 <em>(21.3)</em></td><td class="n">about 79</td></tr>
@@ -167,7 +216,7 @@
         and with blocks copied from earlier text of the conversation as well:</p>
       <div class="table">
         <table>
-          <caption>Table 3 — Decode rate by what is drafted, Qwen3.8-Flash-Next UD-Q4_K_XL; docs/04</caption>
+          <caption>Table 5 — Decode rate by what is drafted, Qwen3.8-Flash-Next UD-Q4_K_XL; docs/04</caption>
           <thead><tr><th scope="col">Text</th><th scope="col">Plain decoding</th><th scope="col">MTP drafts</th><th scope="col">MTP and copied blocks</th></tr></thead>
           <tbody>
             <tr><th scope="row">Code</th><td class="n">26–28 tok/s</td><td class="n">52–55 tok/s</td><td class="n">–</td></tr>
@@ -190,7 +239,7 @@
         re-run since:</p>
       <div class="table">
         <table>
-          <caption>Table 4 — Qwen4-35B-A3B at its full context; docs/05, sections 11 to 16</caption>
+          <caption>Table 6 — Qwen4-35B-A3B at its full context; docs/05, sections 11 to 16</caption>
           <thead><tr><th scope="col">Measure</th><th scope="col">Value</th></tr></thead>
           <tbody>
             <tr><th scope="row">Decode, plain</th><td class="n">36.5 tok/s</td></tr>
@@ -215,7 +264,7 @@
         changed when it went in:</p>
       <div class="table">
         <table>
-          <caption>Table 5 — ugollm's kernels for Qwen3.8-Flash-Next, tinygrad's path → ugollm's; docs/04</caption>
+          <caption>Table 7 — ugollm's kernels for Qwen3.8-Flash-Next, tinygrad's path → ugollm's; docs/04</caption>
           <thead><tr><th scope="col">Kernel</th><th scope="col">Does</th><th scope="col">Effect</th></tr></thead>
           <tbody>
             <tr><th scope="row"><code>moe</code></th><td>Expert layers in decode and in the speculative verify, rows sharing an expert reading it together</td><td>One token's expert down projection 0.85 → 0.11 ms; <code>UD-Q4_K_XL</code> decode 6.9 → 26.6 tok/s together with the other decode changes made with it</td></tr>

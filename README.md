@@ -25,6 +25,34 @@ Prefill here is each step's new part, 1.3k to 4.8k tokens; a long prompt prefill
 (16,384 tokens of code at about 1,260 tok/s). Earlier runs of the same replay gave Qwen4-35B-A3B 83.0 and 55.6 tok/s
 decode (docs/05-qwen4-35b-a3b.md, section 11).
 
+Why `UD-IQ4_XS` is not faster than `UD-Q4_K_XL`, though smaller: one token at a time it is, reading about 5.4 GB
+a token against 6.3 (its dense layers mostly Q6_K instead of Q8_0, its experts in IQ types) and decoding at 29.3
+tok/s against 26.6. With MTP drafting the lead is gone:
+- about 14 ms of a 75 ms cycle is drafting, from the same MTP file and draft head on both, and attention, the
+  DeltaNet scan and host work are the same too;
+- the verify reads each weight once for 5 tokens, so unpacking counts, and Q6_K and the IQ types (looked up in
+  tables) cost more instructions per weight than Q8_0 and Q4_K;
+- the verify's kernels were tuned on `UD-Q4_K_XL`'s types.
+
+Prefill is slower on `UD-IQ4_XS` for the same reason: a 2,048-token pass took 2,549 ms against 2,406. The cycle was
+profiled on `UD-Q4_K_XL` only, so the part played by unpacking is inferred, not measured
+(docs/04-qwen3.8-flash-next.md, sections 1, 3, 5, 14 and 15).
+
+One prompt from a chat client: "write a 0-1 BFS graph traversal algorithm in Rust", sent once to each model file
+from the Jan client on 2026-12-10, with the same flags. Decode rate as Jan reports it; one run each, and Jan's side
+requests (such as the chat's title) may have decoded beside it:
+
+| Model file | Decode | Generated | Prompt (as Jan counts it) |
+|---|---|---|---|
+| Qwen4-35B-A3B `UD-Q4_K_XL` | 116 tok/s | 2,472 tokens | 30,735 tokens |
+| Qwen4-35B-A3B `UD-Q8_K_XL` | 76 tok/s | 2,791 tokens | 17,368 tokens |
+| Qwen3.8-Flash-Next `UD-IQ4_XS` | 69 tok/s | 2,668 tokens | 14,931 tokens |
+| Qwen3.8-Flash-Next `UD-Q4_K_XL` | 79 tok/s | 4,145 tokens | 47,550 tokens |
+
+A long code answer drafts well, and these models write the code twice, in their reasoning and then in the answer,
+so the second copy is drafted in copied blocks (`--copy`). Each run's answer has its own length and content: the rows
+are not a comparison between files.
+
 Total decode rate with N requests decoding at once (`--batch-verify`), and in brackets each request's rate, on the same
 machine (docs/07-concurrent-requests.md, sections 17, 18, 20 and 21). Without the flag the requests take turns, and the
 total stays near one request's rate (last column):

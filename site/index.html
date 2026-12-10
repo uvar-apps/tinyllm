@@ -183,7 +183,9 @@ print(reply.choices[0].message.content)</code></pre>
         </table>
       </div>
       <p class="note">Prefill here is each step's new part, 1.3k to 4.8k tokens; a long prompt prefills faster on
-        Qwen3.8-Flash-Next (16,384 tokens of code at about 1,260 tok/s).</p>
+        Qwen3.8-Flash-Next (16,384 tokens of code at about 1,260 tok/s). A single code prompt from the Jan chat
+        client, with a long answer, decoded at 69 to 116 tok/s:
+        <a href="performance.html#chat-client">one prompt from a chat client</a>.</p>
       <div class="table">
         <table>
           <caption>Table 2 — Total decode rate with N requests decoding at once (<code>--batch-verify</code>), each request's rate in brackets</caption>
