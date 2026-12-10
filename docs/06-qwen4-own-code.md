@@ -24,13 +24,13 @@ else, it gets its own copy under its own path.
 
 ## 2. Layout
 
-Everything Qwen4 needs is in `src/tinyllm/qwen4/`. The one change to an existing file is the dispatch in
-`tinyllm.server.serve.main`:
+Everything Qwen4 needs is in `src/ugollm/qwen4/`. The one change to an existing file is the dispatch in
+`ugollm.server.serve.main`:
 
 ```python
-    from tinyllm import qwen4
+    from ugollm import qwen4
 
-    if qwen4.handles(path):  # Qwen4-35B-A3B runs on code of its own (tinyllm.qwen4); every other model on this
+    if qwen4.handles(path):  # Qwen4-35B-A3B runs on code of its own (ugollm.qwen4); every other model on this
         return qwen4.run(args, path)
 ```
 
@@ -42,9 +42,9 @@ tinygrad and none of the package's other modules. For every other model it costs
 | Module | What it is |
 |---|---|
 | `qwen4/__init__.py` | `handles`, `run` |
-| `qwen4/serve.py` | `tinyllm serve` for Qwen4: main's flow, with its runner, tokenizer and settings (chunk 2,048, BEAM 2, 2 MTP drafts, copied blocks of 15, chains continued by 3, native context 1,048,576), no GC during load and warm-up, programs in `<programs dir>-qwen4` |
+| `qwen4/serve.py` | `ugollm serve` for Qwen4: main's flow, with its runner, tokenizer and settings (chunk 2,048, BEAM 2, 2 MTP drafts, copied blocks of 15, chains continued by 3, native context 1,048,576), no GC during load and warm-up, programs in `<programs dir>-qwen4` |
 | `qwen4/runner.py` | `Qwen4Runner(UpstreamRunner)`: `__init__` with `Qwen4Session`; `warmup` links loaded programs of the other prefill lengths instead of running them |
-| `qwen4/oracle.py` | `python -m tinyllm.qwen4.oracle capture / check`: tinyllm's records and comparison on `Qwen4Session` |
+| `qwen4/oracle.py` | `python -m ugollm.qwen4.oracle capture / check`: ugollm's records and comparison on `Qwen4Session` |
 | `qwen4/chat.py` | the official chat encoder (was `frontend/qwen4.py`) |
 | `qwen4/tg/session.py` | `Qwen4Session(UpstreamSession)`: loading (fused weights, tensors realized together, the in-file MTP block, `adopt`), the rotary table, checkpoint slots, speculative set-up (98,304-row Q4 draft head, the verify's reach), forced verifies without copied blocks |
 | `qwen4/tg/mtp.py`, `speculative.py`, `fused.py`, `shard.py`, `tokenizer.py` | the MTP stream block and draft head, `SpecDelta` and buffer allocation, the fused-weight split, one-call realization, the `qwen4` pre-tokenizer and the encoder's prompts as the server's template |
@@ -62,8 +62,8 @@ load. The speculative blocks are `SpecDelta(SpecDeltaNetBlock, Delta)` and `Stre
 hc module keeps between calls. A server holds one model, so this crosses nothing. Qwen4's GPU tests run in their
 own pytest invocation for the same reason.
 
-**The program sets.** A set's key hashes `src/tinyllm/tg`, so other models' saved sets keep their keys. Qwen4's key
-also hashes `src/tinyllm/qwen4`, so a Qwen4 edit rebuilds only Qwen4's sets. They are kept in
+**The program sets.** A set's key hashes `src/ugollm/tg`, so other models' saved sets keep their keys. Qwen4's key
+also hashes `src/ugollm/qwen4`, so a Qwen4 edit rebuilds only Qwen4's sets. They are kept in
 `<programs dir>-qwen4`, because main's directory keeps four sets and Qwen4's two would evict other models'.
 
 ## 3. Not carried over
@@ -77,17 +77,17 @@ These were on branch `qwen4` and changed code other models run. Each would need 
   - the rotary table made in the constructor.
   Qwen4 has them in its own copies.
 - **`KEPT = 6`.** Qwen4 uses its own directory instead.
-- **The qwen4exp memory layout in `tinyllm.models.spec` (`tinyllm inspect`).**
+- **The qwen4exp memory layout in `ugollm.models.spec` (`ugollm inspect`).**
 - **`{% generation %}` in the GGUF template engine.** Qwen4 serves through its encoder, not the GGUF template.
 - **The `--qwen4` options in tools.** Qwen4 has its own copies: `tools/qwen4_prefill_kernel_check.py`,
   `qwen4_qsa_check.py` and `qwen4_moe_mm_check.py`.
-- **`tinyllm bench`, `tinyllm inspect`, `profile_step`, `context_bench`, `spec_check` and `verify_rows_check`.** These
+- **`ugollm bench`, `ugollm inspect`, `profile_step`, `context_bench`, `spec_check` and `verify_rows_check`.** These
   run main's session. On a Qwen4 file they do not run Qwen4's code: measure Qwen4 through its server.
 - **DFlash2 and an MTP file of its own for Qwen4.** Qwen4 drafts with the block in its own file.
 
 ## 4. Proof
 
-**The diff.** Against main, the only existing file changed is `src/tinyllm/server/serve.py`, with the 4 lines above.
+**The diff.** Against main, the only existing file changed is `src/ugollm/server/serve.py`, with the 4 lines above.
 Every other file is new: the package, `tools/qwen4_*.py`, `tests/test_qwen4_*.py`, `tests/golden/qwen4/` and this
 document. Main's golden test collects `tests/golden/*.amd.json` only, so it never runs Qwen4's records on main's
 session.
@@ -144,7 +144,7 @@ second (loads them, serves 25 s after launch). All four runs give request lines 
 On UD-Q4_K_XL the full SDK check (`tools/openai_sdk_check.py`: stream, reasoning, stop, seed, tools, concurrent,
 speed) passes as on the old branch: the chat prompts reach the engine as the encoder's tokens (`Prompt`).
 
-Qwen4's golden records pass on its own session (`python -m tinyllm.qwen4.oracle check`). So do its kernel checks:
+Qwen4's golden records pass on its own session (`python -m ugollm.qwen4.oracle check`). So do its kernel checks:
 
 - BF16 and F16 prefill at full size, which runs the tiled kernel;
 - the sparse attention selection, with two levels past 1,000 blocks too;
@@ -157,4 +157,4 @@ The CPU tests pass, with Qwen4's own:
 - one-call realization;
 - the draft head;
 - the dispatch over synthetic headers and the local files;
-- `tinyllm serve` → `qwen4.run` → `tinyllm.qwen4.serve.main`.
+- `ugollm serve` → `qwen4.run` → `ugollm.qwen4.serve.main`.

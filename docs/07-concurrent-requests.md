@@ -11,7 +11,7 @@ Step C6, prompts beside decoders, was tried on Flash-Next and shelved by the use
 The last pass checked C1, C3 and C4 on Qwen4 `UD-Q8_K_XL` (section 20) and C5 on Flash-Next `UD-Q4_K_XL`, at 4
 sessions, with two changes to C5's start (section 21); merged into main on 2026-12-09 (b65acf9).
 Step C7, the documents: the README covers the switches and their numbers, and docs/03's phase 2 points here. The
-user then had the flags added to the four tinyllm entries of their llama-swap configuration, outside this repository
+user then had the flags added to the four ugollm entries of their llama-swap configuration, outside this repository
 (2026-12-09): `--sessions 4 --batch-verify` on Flash-Next `UD-Q4_K_XL`, `--sessions 8 --batch-verify` on the other
 three. Each entry's command started from saved programs within llama-swap's 600 s (64 to 230 s) and ran two requests
 at once in batched cycles.
@@ -20,11 +20,11 @@ Scope: Qwen3.8-Flash-Next and Qwen4-35B-A3B only. Qwen3.8-27B is out of scope si
 supersedes it in everything), so no step is planned for it. Its figures in section 4 are kept for comparison.
 
 Gufo figures here are read from its documents on branch `gufo-org` (816c2f8a, 2026-12-04), not measured on this
-machine by tinyllm, except section 13.4's. Each one carries its date, context and prompt set.
+machine by ugollm, except section 13.4's. Each one carries its date, context and prompt set.
 
 ## 1. Summary
 
-- **Today tinyllm computes one request at a time.** Others wait in a queue and get a 429 past 16. A request runs to
+- **Today ugollm computes one request at a time.** Others wait in a queue and get a 429 past 16. A request runs to
   its end before the next one starts. A side request (a chat title, say) overwrites the conversation's first
   positions and can push out its newest checkpoints, so the next turn runs that part again.
 - **Gufo computes several at once with `--sessions N`.** The default is 1. Each session has its own caches and
@@ -51,22 +51,22 @@ machine by tinyllm, except section 13.4's. Each one carries its date, context an
   modules, with their own program directory, as Qwen4's did (docs/06). Each step proves that Flash-Next's and
   Qwen4's single-stream output is unchanged.
 
-## 2. What tinyllm does today
+## 2. What ugollm does today
 
-**The engine** (`tinyllm.engine.core`):
+**The engine** (`ugollm.engine.core`):
 - It holds one `_active` request and a FIFO of waiting ones: `--max-waiting` 16, then 429.
 - `--queue-timeout` is off by default.
 - A prompt runs in calls of the model's chunk (2,048 tokens on Flash-Next and Qwen4), with a cancellation check
   every `--prefill-chunks` calls (4).
 - The next request starts when the active one finishes.
 
-**The session** (`tinyllm.tg.upstream.UpstreamSession`; Qwen4's `Qwen4Session` subclasses it):
+**The session** (`ugollm.tg.upstream.UpstreamSession`; Qwen4's `Qwen4Session` subclasses it):
 - It holds one sequence: one set of attention caches sized by the context, and one recurrent state.
 - It "runs one batch of rows that all sit at the same position" (its docstring).
 - A model with an n-gram embedding refuses several rows outright: "a model with an n-gram embedding runs one row".
   That covers Flash-Next and Qwen4.
 
-**Prompt reuse across requests** (docs/04, section 12; `tinyllm.runner.checkpoints`):
+**Prompt reuse across requests** (docs/04, section 12; `ugollm.runner.checkpoints`):
 - Up to eight copies of the recurrent state, each remembering the tokens it stands for.
 - `Ownership` records which sequence wrote each cache position.
 - After a side request, the next turn runs again the positions the side request overwrote (about 580), then loads
@@ -75,7 +75,7 @@ machine by tinyllm, except section 13.4's. Each one carries its date, context an
   one.
 - The user's own agent test (2026-11-28, after that change) still had a median of 6.9 s on follow-up turns,
   against Gufo's 2.7 s. The side request's checkpoints evicted the conversation's newest decoding checkpoints
-  (`Checkpoints._rank`), so each turn ran the whole previous reply again. No commit to `src/tinyllm/runner` has
+  (`Checkpoints._rank`), so each turn ran the whole previous reply again. No commit to `src/ugollm/runner` has
   changed the eviction since (`git log --since=2026-11-28`).
 - That eviction is a single-stream defect, fixable without sessions. The fix edits `runner/checkpoints.py`, which
   every model runs, so it is decision 6.
@@ -159,7 +159,7 @@ Gufo's own tables ("throughput sums individual request decode rates", greedy):
 At 4 sessions on a 30k shared context (same date), Flash-Next with DFlash2 ran 86.0 tok/s in total. The per-request
 geometric mean was 28.0 (MTP: 83.1 and 24.3), against about 62 for one request alone.
 
-**tinyllm's own probe** (docs/01, section 5.2), on the 27B (out of scope; the only rows-per-step probe tinyllm has):
+**ugollm's own probe** (docs/01, section 5.2), on the 27B (out of scope; the only rows-per-step probe ugollm has):
 plain decoding, all rows at the same position.
 
 | Rows | 1 | 2 | 4 | 8 | 16 |
@@ -287,21 +287,21 @@ The rule (docs/06):
 - the old path is proven unchanged against main.
 
 For this work:
-- **The switch is `tinyllm serve --sessions N`.** At 1, the default, the server runs today's engine and sessions.
+- **The switch is `ugollm serve --sessions N`.** At 1, the default, the server runs today's engine and sessions.
 - **Edits to existing files: two, both in `server/serve.py`.**
   - The `--sessions` argument in its parser. Qwen4's serve takes the same parsed arguments.
   - One dispatch: with more than one session, hand over to the new package, ahead of the Qwen4 dispatch.
 
-  No program key hashes `server/serve.py`: main's key hashes `src/tinyllm/tg`, Qwen4's also `src/tinyllm/qwen4`
+  No program key hashes `server/serve.py`: main's key hashes `src/ugollm/tg`, Qwen4's also `src/ugollm/qwen4`
   (`_sources_hash`).
 - **The dispatch imports the new package only when `--sessions` is above 1.** The key also covers every tinygrad
   `ContextVar` that imports have created, so an import at `--sessions 1` could move every model's key.
-- **The new engine and scheduler** live in a new package, `tinyllm.sessions`, outside `src/tinyllm/tg` and
-  `src/tinyllm/qwen4`.
-- **Each model's multi-session code is new files in that package:** `tinyllm.sessions.qwen4` (Qwen4) and
-  `tinyllm.sessions.flash` (Flash-Next). They import what exists and copy
+- **The new engine and scheduler** live in a new package, `ugollm.sessions`, outside `src/ugollm/tg` and
+  `src/ugollm/qwen4`.
+- **Each model's multi-session code is new files in that package:** `ugollm.sessions.qwen4` (Qwen4) and
+  `ugollm.sessions.flash` (Flash-Next). They import what exists and copy
   what has to change: the attention and n-gram kernels that take a session index are copies. Qwen4's goes there,
-  not into its own tree, because a file under `src/tinyllm/qwen4` changes Qwen4's key. Both of its llama-swap sets
+  not into its own tree, because a file under `src/ugollm/qwen4` changes Qwen4's key. Both of its llama-swap sets
   would then rebuild, for about 13 minutes each, past the 600 s health timeout.
 - **The server pieces are reused unchanged.**
   - `server/app.py` and `server/client.py` call only the engine's `submit`, `cancel`, `load` and `metrics`. The
@@ -317,7 +317,7 @@ For this work:
   - it loads main's program sets;
   - its goldens pass unchanged.
 
-**docs/03's phase 2, 2a to 2c,** planned a model graph of tinyllm's own, written against `ops` and running on
+**docs/03's phase 2, 2a to 2c,** planned a model graph of ugollm's own, written against `ops` and running on
 `generic` and `amd_rdna` packs. That route is not taken here. This plan extends the sessions the models run today,
 per model. Decision 1 asks to confirm it.
 
@@ -325,7 +325,7 @@ per model. Decision 1 asks to confirm it.
 
 docs/03's criterion was that a request decoded beside others is token-identical (greedy) to the same request
 alone. Gufo states the same for seeded requests: one "repeats its text ... whatever else decodes beside it". Only
-the 27B, now out of scope, could be held to it as tinyllm stands: its verify is bit-exact with one-token decoding.
+the 27B, now out of scope, could be held to it as ugollm stands: its verify is bit-exact with one-token decoding.
 
 **Flash-Next and Qwen4 are not exact across row counts** (`tools/verify_rows_check.py`):
 - the mixers and the sparse attention round differently for one row and for several (1e-7);
@@ -349,9 +349,9 @@ C3's to check.
 
 | Step | Work | Done when |
 |---|---|---|
-| C0. Probes and baselines | Tools only; nothing that serves changes. (1) A session index in a captured program: an index bound per call into caches with a session dimension, and state passed as program arguments, each through the program cache's save and load. (2) Whether tinygrad's KFD allocator can back a virtual range on demand (section 5, mechanism 1). (3) Milliseconds against rows for each model. Rows from different sequences cannot go through `decode_mma`, `qsa`, `hc` or the fused DeltaNet verify before C3, so the probe measures two parts: the shared part (projections, experts, head) at B rows, with activations taken from B different prompts so that the experts differ as they would; and the per-session parts as B one-row launches, each at its own sequence's depth, an upper bound for C3's kernels. (4) Whether each model's kernels give a row the same result for every row count from 2 to 64, and for 1. (5) `tools/concurrent_bench.py`: N clients, code and prose at agent lengths, and the side request the user's client sends after each turn (a 479-token prompt and at most 128 tokens, 0.1 s before the next turn). It reports per-request medians of decode rate and first token, plus totals. Baselines: tinyllm today, and Gufo with `--sessions N` in its own container on the test port (0.40.0 or later for Qwen4; the llama-swap entry's 0.38.1 runs Flash-Next). | The mechanism for sections 5 and 6 is chosen, with the probe's numbers. There is a milliseconds-against-rows table per model, from which C3–C5's criteria are set. The invariance answers are in. Baselines are in for Qwen4 `UD-Q4_K_XL` and Flash-Next `UD-Q4_K_XL` at 1, 2, 4 and 8 clients. |
-| C1. Sessions on Qwen4, taking turns | `tinyllm.sessions` and `tinyllm.sessions.qwen4`: N sessions with their own state, checkpoints, n-gram host table and convolution state, indexer keys and MTP cache, and the position pool with admission. The engine runs one session's call at a time: decode rounds in turn, and a short prompt before the next call of a long one. `--sessions N` dispatch. | With `--sessions 1`, the proof in section 7; Qwen4's saved sets keep their keys. With 2 sessions, a side request between turns leaves the conversation's state intact: the next turn runs only its new tokens. One request alone runs within 3% of `--sessions 1`. A short request arriving during another's 20,000-token prompt gets its first token after at most one prefill call plus its own prompt. The oldest session reaches 1,048,576. The user's agent pattern (C0's bench with side requests): follow-up turns' median first token at or below Gufo's on the same bench. |
-| C2. Sessions on Flash-Next, taking turns | C1's work copied to `tinyllm.sessions.flash`, plus the YaRN factor per session (`--yarn`) and the DFlash2 drafter's state (`--draft-model`). The pool on `UD-Q4_K_XL` by decision 4. | C1's criteria, the oldest session reaching 262,144; against Gufo's 2.7 s on the 2026-11-28 test as well. Flash-Next's goldens unchanged. |
+| C0. Probes and baselines | Tools only; nothing that serves changes. (1) A session index in a captured program: an index bound per call into caches with a session dimension, and state passed as program arguments, each through the program cache's save and load. (2) Whether tinygrad's KFD allocator can back a virtual range on demand (section 5, mechanism 1). (3) Milliseconds against rows for each model. Rows from different sequences cannot go through `decode_mma`, `qsa`, `hc` or the fused DeltaNet verify before C3, so the probe measures two parts: the shared part (projections, experts, head) at B rows, with activations taken from B different prompts so that the experts differ as they would; and the per-session parts as B one-row launches, each at its own sequence's depth, an upper bound for C3's kernels. (4) Whether each model's kernels give a row the same result for every row count from 2 to 64, and for 1. (5) `tools/concurrent_bench.py`: N clients, code and prose at agent lengths, and the side request the user's client sends after each turn (a 479-token prompt and at most 128 tokens, 0.1 s before the next turn). It reports per-request medians of decode rate and first token, plus totals. Baselines: ugollm today, and Gufo with `--sessions N` in its own container on the test port (0.40.0 or later for Qwen4; the llama-swap entry's 0.38.1 runs Flash-Next). | The mechanism for sections 5 and 6 is chosen, with the probe's numbers. There is a milliseconds-against-rows table per model, from which C3–C5's criteria are set. The invariance answers are in. Baselines are in for Qwen4 `UD-Q4_K_XL` and Flash-Next `UD-Q4_K_XL` at 1, 2, 4 and 8 clients. |
+| C1. Sessions on Qwen4, taking turns | `ugollm.sessions` and `ugollm.sessions.qwen4`: N sessions with their own state, checkpoints, n-gram host table and convolution state, indexer keys and MTP cache, and the position pool with admission. The engine runs one session's call at a time: decode rounds in turn, and a short prompt before the next call of a long one. `--sessions N` dispatch. | With `--sessions 1`, the proof in section 7; Qwen4's saved sets keep their keys. With 2 sessions, a side request between turns leaves the conversation's state intact: the next turn runs only its new tokens. One request alone runs within 3% of `--sessions 1`. A short request arriving during another's 20,000-token prompt gets its first token after at most one prefill call plus its own prompt. The oldest session reaches 1,048,576. The user's agent pattern (C0's bench with side requests): follow-up turns' median first token at or below Gufo's on the same bench. |
+| C2. Sessions on Flash-Next, taking turns | C1's work copied to `ugollm.sessions.flash`, plus the YaRN factor per session (`--yarn`) and the DFlash2 drafter's state (`--draft-model`). The pool on `UD-Q4_K_XL` by decision 4. | C1's criteria, the oldest session reaching 262,144; against Gufo's 2.7 s on the 2026-11-28 test as well. Flash-Next's goldens unchanged. |
 | C3. Batched decode, Qwen4 | One call decodes every decoding session: shared projections and experts, attention, DeltaNet, mixers and n-gram rows per session. Row buckets from C0. The scheduler picks, per occupancy, batched plain decoding or C1's turns with drafting, whichever C0's tables give the larger total. The exactness rule of decision 3. | Totals and per-request medians at 2, 4 and 8 sessions within 90% of C0's milliseconds-against-rows prediction, and never below C1's total at the same occupancy. Outputs as decision 3 says. One session within 3% of `--sessions 1`. |
 | C4. Batched draft and verify, Qwen4 | Each session's MTP chain (and copied blocks) verified in one call. The draft count by occupancy. | Per-request medians and totals against C0's Gufo baseline on Qwen4 at 2, 4 and 8 users (Gufo publishes no concurrent Qwen4 figures), and against C0's prediction. Never below C3's total at the same occupancy. One session within 3% of today. |
 | C5. Batched decode and verify, Flash-Next | C3 and C4 copied to Flash-Next, if decision 4 leaves `UD-Q4_K_XL` room for the programs (`UD-IQ4_XS` has it). | Per-request medians and totals against Gufo's chat-prompt rows (2026-12-01: 90.3 MTP and 102.7 DFlash2 at 8 greedy sessions) and C0's Gufo baseline, or against C0's prediction, whichever is lower. Never below C2's total at the same occupancy. One session within 3% of today. |
@@ -386,7 +386,7 @@ model (Qwen4 `UD-Q4_K_XL`, Flash-Next mostly `UD-Q4_K_XL`), and Qwen4 `UD-Q8_K_X
 
 ## 11. Decisions wanted
 
-1. **Route.** Replace docs/03's phase 2, 2a to 2c (a graph of tinyllm's own on `ops` packs, `SlotRunner`), with
+1. **Route.** Replace docs/03's phase 2, 2a to 2c (a graph of ugollm's own on `ops` packs, `SlotRunner`), with
    this plan's route: today's sessions, extended per model in new modules.
 2. **First model.** Qwen4 (recommended, section 10) or Flash-Next.
 3. **Exactness on Flash-Next and Qwen4** (section 8): (a) document it, (b) fixed kernel family when `--sessions`
@@ -432,7 +432,7 @@ everything quoted here.
 
 ### 13.1 A session's state copied out and back (Qwen4)
 
-`tools/state_swap_bench.py` builds Qwen4 `UD-Q4_K_XL` as `tinyllm serve` does (programs restored from a copy of the
+`tools/state_swap_bench.py` builds Qwen4 `UD-Q4_K_XL` as `ugollm serve` does (programs restored from a copy of the
 saved set), runs a 3,000-token prompt, then times the existing checkpoint copies (`save_state`, `load_state`), 20
 times each with polling waits:
 
@@ -479,7 +479,7 @@ against a copy kept on the host:
 - **124 µs** is the floor of a program call here (launch, completion and the polling wait). Nothing in the
   index programs scales with the region: a copy of it would add about 6.3 ms.
 - **tinygrad's generic sum over a bound length** read 63 MiB in 41–44 ms (1.5 GB/s). A view of fixed size at a
-  bound offset costs nothing, but session rows of a bound length must be read by tinyllm's kernels, as attention
+  bound offset costs nothing, but session rows of a bound length must be read by ugollm's kernels, as attention
   already is.
 - **Host time of tinygrad's argument handling** (`_prepare_jit_inputs`): 0.51 ms at 95 tensors, 4.0 ms at 760
   (5.3 µs a tensor). 95 is about one Qwen4 session's state and caches; 760 is eight sessions. After 15 s of
@@ -519,7 +519,7 @@ space, and backs only eight 2 MiB pieces around five runs of 8 positions: sessio
 It reports per-request medians of the decode rate and of the first token (queue included), and every token
 generated over the wall time. Runs: one server start each, programs restored from a copy, port 8011.
 
-**tinyllm, Qwen4 `UD-Q4_K_XL`** (2026-12-06, main at 95e74e0's code, `tinyllm serve` defaults: 2 MTP drafts,
+**ugollm, Qwen4 `UD-Q4_K_XL`** (2026-12-06, main at 95e74e0's code, `ugollm serve` defaults: 2 MTP drafts,
 copied blocks of 15, chains continued by 3, the native 1,048,576 context):
 
 | Users | Later turns: decode median | Later turns: first token median (p90) | Their prompts reused | Side requests: first token median | Total tok/s |
@@ -537,7 +537,7 @@ copied blocks of 15, chains continued by 3, the native 1,048,576 context):
   resumes from a state checkpoint before the end of what it held (section 2).
 
 
-**tinyllm, Flash-Next `UD-Q4_K_XL`** (same day, same code, the llama-swap entry's settings: 4 MTP drafts from the
+**ugollm, Flash-Next `UD-Q4_K_XL`** (same day, same code, the llama-swap entry's settings: 4 MTP drafts from the
 block's own Q8_0 file, chains continued by 3, copied blocks of 15, `--draft-temperature 1`, the native 262,144
 context):
 
@@ -572,12 +572,12 @@ overstated Gufo by up to 21% in total and 5.7 times in a turn's first token.
   prompts) and the turns wait 13 s.
 - **The rate is shared:** each request decodes at 22.1 tok/s with 2 users, 15.7 with 4 and 9.8 with 8. The total
   grows from 44.9 to 69.7 tok/s.
-- **Against tinyllm at 8 users:** Gufo's total is 2.5 times tinyllm's (69.7 against 27.4). A turn's first token
-  comes 10 times sooner (13 s against 130 s). tinyllm's requests decode 4.8 times faster once they start (47.3
+- **Against ugollm at 8 users:** Gufo's total is 2.5 times ugollm's (69.7 against 27.4). A turn's first token
+  comes 10 times sooner (13 s against 130 s). ugollm's requests decode 4.8 times faster once they start (47.3
   against 9.8).
 - **Alone:** Gufo's turns start sooner (2.5 s against 6.2 s; its side requests start at once, their prompts
   cached), but decode slower (42.3 against 50.1).
-- tinyllm's four counts ran on one start. Its later turns reuse nothing from 2 users on, so their figures do not
+- ugollm's four counts ran on one start. Its later turns reuse nothing from 2 users on, so their figures do not
   depend on that.
 
 **Gufo at 616aafff, Qwen4 `UD-Q4_K_XL`** (2026-12-06):
@@ -615,10 +615,10 @@ Flash-Next was rerun on this build too (below).
   - A turn starts within about 1.3 s up to 4 users, and 5.5 s at 8.
   - The rate is shared: each request decodes at 41.9 tok/s with 2 users, 25.0 with 4 and 17.9 with 8.
   - The total grows from 67.5 to 122.1 tok/s.
-- **Against tinyllm at 8 users:**
-  - Gufo's total is 3.0 times tinyllm's (122.1 against 40.8).
+- **Against ugollm at 8 users:**
+  - Gufo's total is 3.0 times ugollm's (122.1 against 40.8).
   - A turn's first token comes 13 times sooner (5.5 s against 73.5 s).
-  - tinyllm's requests decode 4.4 times faster once they start (79.2 against 17.9).
+  - ugollm's requests decode 4.4 times faster once they start (79.2 against 17.9).
 - **Alone:**
   - Both servers ran the same work: per turn, the prompts were within 1% and the finishes the same.
   - Both decode at the same rate (81.2 against 81.9).
@@ -649,10 +649,10 @@ Flash-Next was rerun on this build too (below).
     size. The drafting differed by a few tokens a request.
   - At 4 and 8 users the totals are 3% higher (64.5 and 71.7 against 62.4 and 69.7).
   - The 8-user first token comes 1 s sooner (12.2 s against 13.2 s).
-- **Against tinyllm at 8 users:**
-  - Gufo's total is 2.6 times tinyllm's (71.7 against 27.4).
+- **Against ugollm at 8 users:**
+  - Gufo's total is 2.6 times ugollm's (71.7 against 27.4).
   - A turn's first token comes 11 times sooner (12.2 s against 129.9 s).
-  - tinyllm's requests decode 4.7 times faster once they start (47.3 against 10.1).
+  - ugollm's requests decode 4.7 times faster once they start (47.3 against 10.1).
 - **The 1- and 2-user rows are a second run, minutes after the first.**
   - In the first run, those counts' later turns slowed from about 40 s in: turns 4 and 5 took 1.7 times as long a
     round, with draft rounds within 2% of 0.38.1's.
@@ -663,14 +663,14 @@ Flash-Next was rerun on this build too (below).
 
 ### 13.5 Milliseconds against rows, and invariance (Qwen4)
 
-`tools/rows_probe.py` builds Qwen4 `UD-Q4_K_XL` as `tinyllm serve` does and splits a decode step in two:
+`tools/rows_probe.py` builds Qwen4 `UD-Q4_K_XL` as `ugollm serve` does and splits a decode step in two:
 - **The shared part,** which batched decoding (C3) would run once for B rows, one row per session. It covers the
   455 projections that one decode step makes through its layers' calls (recorded from an uncaptured step; the head
   is one of them) and the 40 feed-forwards, as two captured programs at each row count.
   - The inputs are random-normal values.
   - The experts are not random: row i takes the choices that the last token of snippet i made in a real prefill
     (64 snippets of Python, Rust and prose).
-  - The first 24 snippets are all Python from tinyllm's own sources. So up to 24 rows are one codebase's tokens,
+  - The first 24 snippets are all Python from ugollm's own sources. So up to 24 rows are one codebase's tokens,
     which may share more experts than users mixing code and prose would. The small counts' feed-forward times
     may be low.
 - **The rest, per session:** the decode step (one session, plain, greedy) at three depths, minus the shared part at
@@ -764,7 +764,7 @@ from 2 up. One form of it holds: **a fixed row count, padded whatever the occupa
 
 ### 13.6 Milliseconds against rows, and invariance (Flash-Next)
 
-The same probe on Flash-Next `UD-Q4_K_XL`, built as `tinyllm serve` builds it (MTP block from its own file, the
+The same probe on Flash-Next `UD-Q4_K_XL`, built as `ugollm serve` builds it (MTP block from its own file, the
 native 262,144 context):
 - A decode step makes 545 projections through its layers' calls (a prefill call, 209) and 48 feed-forwards.
 - Rows 15 and 33 were left out. A first run measured 15 rows at 365.8 ms (projections 265.9). That run was stopped
@@ -855,7 +855,7 @@ programs are copied per session instead.
   compiled graph. Only its inputs are slots. Addresses are bound when the graph is linked (tinygrad's
   `hcq_link`), not when it is compiled. So a copy of the graph with a session's buffers put in place of the first
   session's, linked again, is that session's program: the same compiled kernels on other buffers
-  (`tinyllm.sessions.relink`).
+  (`ugollm.sessions.relink`).
 - **What the index would have cost here.** Every kernel that reads a session's buffers would take the index:
   - the attention and its indexer;
   - the fused DeltaNet kernels;
@@ -890,7 +890,7 @@ That is 26.2 GiB at the native 1,048,576 positions, 26.1 GiB of it the attention
 - **written by the host before each call:** the n-gram rows, one host slot per position;
 - **a program's own output:** read before the next call.
 
-`tinyllm.sessions.qwen4.places` refuses a start where any buffer is neither a session's nor one of those. It also
+`ugollm.sessions.qwen4.places` refuses a start where any buffer is neither a session's nor one of those. It also
 refuses one where a program was not captured while warming up: a program captured later would hold the buffers of
 whichever session ran it.
 
@@ -942,7 +942,7 @@ Results:
 
 ### 14.3 Measured: a request alone, and a short one during a long prompt (`tools/sessions_bench.py`)
 
-Qwen4 `UD-Q4_K_XL`, `tinyllm serve` on port 8011 with programs restored from a copy, greedy. Each server start ran:
+Qwen4 `UD-Q4_K_XL`, `ugollm serve` on port 8011 with programs restored from a copy, greedy. Each server start ran:
 - a short request alone (1,482 prompt tokens, 32 out);
 - three long requests one after another (prompts of 18,984–19,461 tokens of agent_bench's Rust and Python, each
   different from its first token on; 256 out);
@@ -1016,7 +1016,7 @@ and the next turn 0.1 s later, greedy, at most 512 tokens a reply. One server st
 - **Against Gufo's 1.14 s:**
   - Gufo reuses 2% more of each prompt (about 280 tokens, 0.12 s here).
   - Its side requests start from its cache and take almost nothing from the turn.
-  - Without those two, tinyllm's turn would take about 1.2 s, its own prefill.
+  - Without those two, ugollm's turn would take about 1.2 s, its own prefill.
 - **The turns decode at 69.1 tok/s, not 81:** the side request decodes beside the turn, one cycle each per round,
   and takes 47 tokens at about 19 tok/s.
 
@@ -1055,7 +1055,7 @@ At the native context a session's tensors take 26.2 GiB, so two sessions fit (14
 indexer's keys are 26.1 GiB of that, and an agent's conversation reaches a few thousand to a few tens of thousands of
 positions. Step 3 backs those caches with memory as a session's positions grow (13.2's mechanism).
 
-**Regions** (`tinyllm.sessions.regions`):
+**Regions** (`ugollm.sessions.regions`):
 - Each session's `cache_kv` and `cache_kg` (22 tensors: the 10 attention blocks' and the MTP block's) is a region:
   address space reserved for all 1,048,576 positions, wrapped in one tinygrad buffer.
 - A cache's positions are not its outermost axis. `cache_kv` is (keys and values, rows, KV heads, positions, head
@@ -1087,7 +1087,7 @@ positions. Step 3 backs those caches with memory as a session's positions grow (
 - **The check at start.** A captured program is encoded already: its calls are command buffers. Each kernel's
   arguments are a slice of its batch's `kernargs` buffer, and the kernel's dispatch points at that slice. Its
   buffers' addresses are 8-byte words in argument order. Kernels with the same arguments share a slice: Qwen4's
-  prefill program has 2,960 kernels and 1,719 slices. `tinyllm.sessions.kernels` reads this for every program.
+  prefill program has 2,960 kernels and 1,719 slices. `ugollm.sessions.kernels` reads this for every program.
   - In Qwen4's 38 programs only `qsa_attention`, `qsa_attention_group` and `qsa_block_keys` read the 22 caches.
   - The stores write them.
   - No copy takes them.
@@ -1097,7 +1097,7 @@ positions. Step 3 backs those caches with memory as a session's positions grow (
   offset added) refuses the start, as does a cache the program holds that no word reaches, or a program the reading
   does not fit (not one dispatch a kernel). It takes 0.7–0.9 s.
 
-**The pool** (`tinyllm.sessions.Pool`; the engine decides who gives positions up):
+**The pool** (`ugollm.sessions.Pool`; the engine decides who gives positions up):
 - **The budget** is the memory available once the sessions are made, less 8 GiB left free (as the start guard
   leaves it), the checkpoint slots the sessions have yet to make, and the n-gram layer's host slots (one a position
   up to the native context, shared by the sessions: 1.13 GiB, committed as positions are first reached). With 4
@@ -1138,7 +1138,7 @@ positions. Step 3 backs those caches with memory as a session's positions grow (
   | today's engine on session 0 (regions) | 2,365 (−0.4%) |
   | the sessions' engine with the pool, a call a step (4 sessions) | 2,352 (−0.9%) |
 
-- **`tools/sessions_bench.py` through `tinyllm serve --sessions 4`** (14.3's run, on regions): every reply hashes
+- **`tools/sessions_bench.py` through `ugollm serve --sessions 4`** (14.3's run, on regions): every reply hashes
   as with `--sessions 1` and 2. Alone, the long prompts' first token median is 8.44 s (8.36 s with one session,
   +1.0%) and decode 77.1 tok/s (77.5, −0.5%). The short request 4 s into a long prompt got its first token in
   1.08 s, against the bound of 1.51 s.
@@ -1176,7 +1176,7 @@ positions. Step 3 backs those caches with memory as a session's positions grow (
     requests' rows together, and its total grows with the users. That is C3's batching.
   - The 4-session runs ran before the zeroing program (200–250 ms a backing step, 5 and 7 steps a run).
 
-**The oldest session at 1,048,576.** `tools/yarn_needle.py` through `tinyllm serve --sessions 4`, as in docs/05
+**The oldest session at 1,048,576.** `tools/yarn_needle.py` through `ugollm serve --sessions 4`, as in docs/05
 (section 14: `--native 1048576 --first 0.5 --total 1000000`). Two turns of one greedy conversation of llama.cpp's
 sources, with passphrases planted in comments:
 - **Turn 1:** 485,563 tokens. Before it started, its session backed 491,520 positions (11.9 GiB) in 324 ms. Prefill
@@ -1195,7 +1195,7 @@ sources, with passphrases planted in comments:
 
 ### 14.6 Section 7's proof: `--sessions 1` replays main
 
-`tools/agent_bench.py` (8 greedy requests, prompts of 4.3k–22.8k tokens) through `tinyllm serve` with its default
+`tools/agent_bench.py` (8 greedy requests, prompts of 4.3k–22.8k tokens) through `ugollm serve` with its default
 arguments, from main (bba8ff8) and from this branch, one server start each, with a copy of main's saved programs:
 
 | Model | Request lines | Programs | Prefill, per-request median | Decode, per-request median |
@@ -1225,16 +1225,16 @@ drafts.
 - The trigger is not the heavy run alone: in 10 more traced starts from main, none of the 5 straight after a heavy
   replay hit it; the one that did came straight after a CPU test run. What changed the memory range is not traced.
 - The loader turns such an error into a rebuild and saves the rebuilt set over the one it could not load
-  (`tinyllm.tg.programs`). For a server started by llama-swap straight after another model's heavy run, that is
+  (`ugollm.tg.programs`). For a server started by llama-swap straight after another model's heavy run, that is
   a 15-minute start, past its 600 s health timeout.
-- **Fixed on main since 137d02e** (`tinyllm.kfd_retry`, installed by `tinyllm.device.configure`, outside the trees
+- **Fixed on main since 137d02e** (`ugollm.kfd_retry`, installed by `ugollm.device.configure`, outside the trees
   the program keys hash): a KFD call the driver answers with EAGAIN or EINTR is made again, with pauses of 1 ms
-  doubling to 50 ms, for up to 2 s, then raises as before; each retry logs a `tinyllm.kfd` line. With two EAGAINs
+  doubling to 50 ms, for up to 2 s, then raises as before; each retry logs a `ugollm.kfd` line. With two EAGAINs
   injected into each of three host-memory allocations, Flash-Next loaded all 38 programs; Flash-Next's and Qwen4's
   saved sets load unchanged.
 - The two failing kernel tests below were fixed on main too (4576790).
 
-**The GPU tests on this branch** (`pytest -m gpu`, the README's two runs, tinyllm's cache directory moved aside):
+**The GPU tests on this branch** (`pytest -m gpu`, the README's two runs, ugollm's cache directory moved aside):
 - Without Qwen4's file: 64 of 66 pass, among them every golden (Flash-Next `UD-IQ4_XS` and `UD-Q4_K_XL`, the
   development models, the 27B's), the Flash-Next checkpoint and padded-call tests and the program-cache tests.
 - The two that fail, `test_kernel_on_the_gpu[linear-rows]` and `[q8-repack]`, fail on main too, before reaching the
@@ -1251,28 +1251,28 @@ drafts.
 | One request alone within 3% of `--sessions 1` | met: in one process 0.4% (14.3); on regions 0.4% (today's engine) and 0.9% (the sessions' engine) below the runner's own buffers; through the server with 4 sessions, prompts 1.0% and decode 0.5% below one session's, every reply the same (14.5) |
 | A short request during a 20,000-token prompt: at most one call plus its own prompt | met: 1.10–1.13 s against 1.51–1.61 s (14.3); 1.08 s against 1.51 s with 4 sessions on regions (14.5) |
 | The oldest session reaches 1,048,576 | met: 1,036,178 tokens with 4 sessions, all 1,048,576 positions backed, every passphrase right (14.5) |
-| Later turns' first token at or below Gufo's | not met at 2 and 4 users: with a session per stream 1.66 s against 0.98 s and 1.84 s against 1.29 s, mostly Gufo's faster prefill; met at 8, one run each: 2.29 s on 16 sessions against Gufo's 5.48 s on 8 (14.5). Gufo's total is twice tinyllm's at 8 users (122.1 against 58.9 tok/s): C3's batching |
+| Later turns' first token at or below Gufo's | not met at 2 and 4 users: with a session per stream 1.66 s against 0.98 s and 1.84 s against 1.29 s, mostly Gufo's faster prefill; met at 8, one run each: 2.29 s on 16 sessions against Gufo's 5.48 s on 8 (14.5). Gufo's total is twice ugollm's at 8 users (122.1 against 58.9 tok/s): C3's batching |
 
 ## 15. Step C2: sessions on Flash-Next, taking turns
 
 Status: built and measured on branch `c2-sessions`, merged into main on 2026-12-07 (83ebaa5).
-`tinyllm serve --sessions N` now serves Qwen3.8-Flash-Next as it serves Qwen4 (section 14), with MTP or the
+`ugollm serve --sessions N` now serves Qwen3.8-Flash-Next as it serves Qwen4 (section 14), with MTP or the
 DFlash2 drafter, and with `dynamic` YaRN a factor per session. The criteria are in 15.9.
 
 ### 15.1 What was copied, and what was not touched
 
 - **New files only.** C1's Qwen4 modules were copied for Flash-Next's runner (`UpstreamRunner` over
   `UpstreamSession`), not shared with them, so that a change for one model never moves the other:
-  - `tinyllm.sessions.flash`: what a session owns, the check at start, a runner per session, and `build`
-    (a copy of `tinyllm.sessions.qwen4`);
-  - `tinyllm.sessions.flash_yarn`: a YaRN factor per session (15.3);
-  - `tinyllm.sessions.flash_serve`: `tinyllm.server.serve.main`'s Flash-Next path, with the sessions;
+  - `ugollm.sessions.flash`: what a session owns, the check at start, a runner per session, and `build`
+    (a copy of `ugollm.sessions.qwen4`);
+  - `ugollm.sessions.flash_yarn`: a YaRN factor per session (15.3);
+  - `ugollm.sessions.flash_serve`: `ugollm.server.serve.main`'s Flash-Next path, with the sessions;
   - `tools/flash_sessions_inventory.py`, `tools/flash_sessions_probe.py`, `tools/flash_yarn_sessions.py` and
     `tests/test_sessions_flash.py`.
-- **The one change to an existing file** is the dispatch in `tinyllm.server.serve`: more than one session on a
+- **The one change to an existing file** is the dispatch in `ugollm.server.serve`: more than one session on a
   model that is not Qwen4 goes to `flash_serve`, which refuses everything but Flash-Next. `--sessions 1`, the
-  default, runs main's code (15.8). Nothing under `tinyllm.sessions`' C1 modules, `tinyllm.qwen4`, `tinyllm.tg` or
-  `tinyllm.runner` changed, so no program key moved: `--sessions N` loads the set `--sessions 1` saved.
+  default, runs main's code (15.8). Nothing under `ugollm.sessions`' C1 modules, `ugollm.qwen4`, `ugollm.tg` or
+  `ugollm.runner` changed, so no program key moved: `--sessions N` loads the set `--sessions 1` saved.
 - The mechanism is C1's (14.1): each session's own copy of the 38 captured programs, relinked to its buffers and to
   the first session's arenas; the host attributes swapped at a switch; the caches as regions backed as positions
   grow (14.5); the pool and its rules; the engine's one prefill call or one draft-and-verify cycle per step.
@@ -1302,7 +1302,7 @@ sessions (150,510 positions). 16 do not fit. Gufo refuses more than 3 sessions a
 **The zeroing program's own memory.** The first run with 8 sessions was stopped by the memory watchdog, 40 s into
 the agent bench, right after a session's first backing. Available memory logged at each stage of the start showed
 each session's first step taking 0.91 GiB, not the 0.46 GiB the pool counts. The rest is C1's zeroing program
-(`tinyllm.sessions.regions.Zeroing`):
+(`ugollm.sessions.regions.Zeroing`):
 - each store's source is a zeros tensor of the unit's size, and tinygrad makes it real: one kernel writes the zeros
   to a new buffer, a second copies them into the region;
 - the captured program keeps those buffers as its scratch, one step's worth (0.46 GiB on Flash-Next), and its first
@@ -1338,7 +1338,7 @@ counters.
 
 With `--yarn dynamic` past the native context (docs/04), the factor follows the conversation's length: when a
 prompt goes past 262,144 positions, every cached key is rotated again for the new factor
-(`tinyllm.tg.yarn.Rotation`). One factor on the session object would let one conversation's length change another's
+(`ugollm.tg.yarn.Rotation`). One factor on the session object would let one conversation's length change another's
 keys. So each session holds a rotation of its own (`flash_yarn.SessionRotation`, a host attribute swapped at a
 switch):
 - a change rotates the session's keys at the positions its regions have backed only (past them nothing is backed);
@@ -1425,7 +1425,7 @@ C0 (`--sessions 1`, 13.4): 6.16, 30.07, 63.50 and 129.92 s at 1, 2, 4 and 8 user
 2 users on; 22.6–35.9 tok/s in total. Gufo at 616aafff (13.4, at `--context 65536`: it refuses more than 3 sessions
 at the native context): 2.48, 2.35, 2.62 and 12.23 s, 79–81% reused, 45.4, 54.6, 64.5 and 71.7 tok/s in total.
 
-- **1 user: 3.06 s, against Gufo's 2.48 s on this bench and its 2.7 s on the user's test of 2026-11-28** (tinyllm's
+- **1 user: 3.06 s, against Gufo's 2.48 s on this bench and its 2.7 s on the user's test of 2026-11-28** (ugollm's
   was 6.9 s there, 6.16 s here in C0). Each later turn ran on session 0 and each side request on session 1. A later
   turn's first token is:
   - 0.39–0.57 s in the queue: the side request's prompt call is in flight when the turn arrives. That call runs 243
@@ -1449,7 +1449,7 @@ at the native context): 2.48, 2.35, 2.62 and 12.23 s, 79–81% reused, 45.4, 54.
 
 ### 15.7 The oldest session at 262,144
 
-`tools/yarn_needle.py` through `tinyllm serve --sessions 4` on `UD-Q4_K_XL` at the native context (`--native 262144
+`tools/yarn_needle.py` through `ugollm serve --sessions 4` on `UD-Q4_K_XL` at the native context (`--native 262144
 --first 0.5 --total 246000`): two turns of one greedy conversation of llama.cpp's sources, with passphrases in
 comments.
 - **Turn 1:** 137,295 tokens, prefill 1,165 tok/s; both passphrases right.
@@ -1461,12 +1461,12 @@ comments.
 ### 15.8 Section 7's proof: `--sessions 1` replays main
 
 - **The code.** Against main (1a35e84), the branch adds new files and changes one existing one,
-  `tinyllm.server.serve`: the refusal of `--sessions` for models other than Qwen4 becomes the dispatch to
+  `ugollm.server.serve`: the refusal of `--sessions` for models other than Qwen4 becomes the dispatch to
   `flash_serve` (which refuses every model but Flash-Next), and the help text names Flash-Next. With one session,
   both models run main's code: Qwen4 returns before the changed lines, and Flash-Next passes them. Nothing under
-  `tinyllm.qwen4`, `tinyllm.tg`, `tinyllm.runner` or C1's `tinyllm.sessions` modules changed, so the program keys
+  `ugollm.qwen4`, `ugollm.tg`, `ugollm.runner` or C1's `ugollm.sessions` modules changed, so the program keys
   are main's.
-- **The replay.** `tools/agent_bench.py` (8 greedy requests, prompts of 4.3k–22.8k tokens) went through `tinyllm
+- **The replay.** `tools/agent_bench.py` (8 greedy requests, prompts of 4.3k–22.8k tokens) went through `ugollm
   serve` with its default arguments, one server start each, from main and from the branch, with copies of main's
   saved programs. The counts compared are each request's finish, prompt, reused, output and copied tokens, cycles
   and accepted drafts.
@@ -1485,7 +1485,7 @@ sixth in another. The branch gave C1's lines in one start; in another, its last 
 - So a computation in Qwen4's single-stream path does not give the same result from one start to the next. That is
   main's code, which C2 does not touch; it is not traced here.
 
-**The GPU tests on this branch** (`pytest -m gpu` in five runs, one after another, tinyllm's cache directory moved
+**The GPU tests on this branch** (`pytest -m gpu` in five runs, one after another, ugollm's cache directory moved
 aside): all 74 pass.
 - The 51 kernel tests, in three runs: 30 in 4 min, 20 in under an hour, and the checkpoint inside a padded call
   alone in 14 min 49 s.
@@ -1515,24 +1515,24 @@ aside): all 74 pass.
 ## 16. Step C3: batched decode on Qwen4
 
 Status: built and measured on branch `c3-batched`, merged into main on 2026-12-07 (4e0fdb2).
-`tinyllm serve --sessions N --batch` decodes Qwen4's requests in one call when 3 or more decode at once; fewer take
+`ugollm serve --sessions N --batch` decodes Qwen4's requests in one call when 3 or more decode at once; fewer take
 C1's turns with drafting. The criteria are in 16.8.
 
 ### 16.1 What was added, and what was not touched
 
 - **New files only, behind a new switch.**
-  - `tinyllm.sessions.qwen4_batch`: the forward of B rows, each row one token of its own session at its own
+  - `ugollm.sessions.qwen4_batch`: the forward of B rows, each row one token of its own session at its own
     position (16.2).
-  - `tinyllm.sessions.qwen4_delta`: the DeltaNet blocks of those rows, on kernels of fixed code (16.2).
-  - `tinyllm.sessions.qwen4_batch_step`: the programs of 3 to 8 rows with the sampler inside, kept on disk, and a
+  - `ugollm.sessions.qwen4_delta`: the DeltaNet blocks of those rows, on kernels of fixed code (16.2).
+  - `ugollm.sessions.qwen4_batch_step`: the programs of 3 to 8 rows with the sampler inside, kept on disk, and a
     step that does each session's host work as a decode step does.
-  - `tinyllm.sessions.qwen4_batch_engine`: C1's engine with batched rounds (16.3).
-  - `tinyllm.sessions.qwen4_batch_serve`: `tinyllm.sessions.serve`'s Qwen4 server with those programs and that
+  - `ugollm.sessions.qwen4_batch_engine`: C1's engine with batched rounds (16.3).
+  - `ugollm.sessions.qwen4_batch_serve`: `ugollm.sessions.serve`'s Qwen4 server with those programs and that
     engine.
   - `tools/batch_probe.py`, `tools/batch_rows_check.py`, `tools/batch_bench.py`, `tests/test_sessions_batch.py`.
-- **The one change to an existing file** is `--batch` and its dispatch in `tinyllm.server.serve`. Without it,
-  every path is main's (16.7). Nothing under `tinyllm.qwen4`, `tinyllm.tg`, `tinyllm.runner` or C1's and C2's
-  `tinyllm.sessions` modules changed, so the program keys are main's. `--batch` refuses fewer than 3 sessions,
+- **The one change to an existing file** is `--batch` and its dispatch in `ugollm.server.serve`. Without it,
+  every path is main's (16.7). Nothing under `ugollm.qwen4`, `ugollm.tg`, `ugollm.runner` or C1's and C2's
+  `ugollm.sessions` modules changed, so the program keys are main's. `--batch` refuses fewer than 3 sessions,
   other models and `--yarn`.
 
 ### 16.2 One call for B sessions
@@ -1560,7 +1560,7 @@ second records them. Both write the sessions' state with other bits than the rep
 differences of 3e-2 to 1.2e-1 from one-row decoding at one row, all from these calls; replayed, a batched program of
 one row gives one-row decoding's logits bit for bit. So the
 programs are built at the start on sessions that hold nothing yet, two calls each at position 0, which a prompt's
-first call overwrites. They are kept on disk beside Qwen4's own (`tinyllm.tg.programs.Programs`, a directory
+first call overwrites. They are kept on disk beside Qwen4's own (`ugollm.tg.programs.Programs`, a directory
 "batch"), under Qwen4's key and a hash of their own sources. A start that loads them runs each once on the empty
 sessions, so that their memory is allocated before the sessions' positions are counted.
 
@@ -1577,7 +1577,7 @@ count. The per-session parts were C3's to check, and two faults turned up:
 - What stays on searched kernels kept the rows alike in every set built so far. A new search could differ, so the
   property belongs to a built set, not to the sources: `tools/batch_rows_check.py` checks a saved set.
 
-**Checked** (`tools/batch_probe.py`, 8 sessions on 8 of tinyllm's sources, prompts of 2.3k–2.9k tokens, fed the text
+**Checked** (`tools/batch_probe.py`, 8 sessions on 8 of ugollm's sources, prompts of 2.3k–2.9k tokens, fed the text
 that follows each, every row count from 2 to 8; `tools/batch_rows_check.py` on the set the server saved):
 - a session gives the same logits bit for bit in any row and beside any neighbours;
 - two rows of one prompt stay equal at every step, and so do their sessions' 94 tensors;
@@ -1724,11 +1724,11 @@ six interleaved. Again every request made the same cycles and accepted the same 
 ### 16.7 Section 7's proof: the paths without `--batch` are main's
 
 - **The code.** Against main (badd186), the branch's sources, tests and tools add 1,978 lines and remove none.
-  Under `tinyllm.qwen4`, `tinyllm.tg`, `tinyllm.runner` and C1's and C2's `tinyllm.sessions` modules the diff is
-  empty. The one existing source file changed is `tinyllm.server.serve`: the `--batch` option, its dispatch to
+  Under `ugollm.qwen4`, `ugollm.tg`, `ugollm.runner` and C1's and C2's `ugollm.sessions` modules the diff is
+  empty. The one existing source file changed is `ugollm.server.serve`: the `--batch` option, its dispatch to
   `qwen4_batch_serve` before C1's, and its refusal for other models. Without `--batch`, every model takes the path
   it took on main. The program keys are main's: every replay below loaded main's saved sets.
-- **The replays.** `tools/agent_bench.py` (8 greedy requests, prompts of 4.3k–22.8k tokens) through `tinyllm serve`,
+- **The replays.** `tools/agent_bench.py` (8 greedy requests, prompts of 4.3k–22.8k tokens) through `ugollm serve`,
   one server start each, with copies of main's saved programs. The counts compared are each request's finish,
   prompt, reused, output and copied tokens, cycles and accepted drafts.
 
@@ -1742,7 +1742,7 @@ six interleaved. Again every request made the same cycles and accepted the same 
 Qwen4's one-session replies vary from start to start on main (15.8: 4 of 7 replays gave C1's lines, one differed in
 its last request by a cycle). This one differs in its last request too. That path's code is main's, untouched here.
 
-**The GPU tests on this branch** (`pytest -m gpu` in runs one after another, tinyllm's cache directory moved aside,
+**The GPU tests on this branch** (`pytest -m gpu` in runs one after another, ugollm's cache directory moved aside,
 as in 15.8): all 74 pass.
 - The 51 kernel tests: 30 in 4 min; the checkpoint inside a padded call alone in 14 min 48 s; the other 20 in a run
   whose list held that test again, which the run's hour cut off after the 20 had passed.
@@ -1767,7 +1767,7 @@ and Qwen4's one-session replies vary from start to start on main (16.7).
 
 ## 17. Step C4: batched draft and verify on Qwen4
 
-Status: built and measured on branch `c4-batched-verify`, merged into main on 2026-12-08 (36c1032). `tinyllm serve
+Status: built and measured on branch `c4-batched-verify`, merged into main on 2026-12-08 (36c1032). `ugollm serve
 --sessions N --batch-verify` runs Qwen4's decoding requests in batched draft-and-verify cycles when 2 or more decode
 at once; a request alone takes C1's cycles. Checked on Qwen4 `UD-Q4_K_XL`; `UD-Q8_K_XL` comes in the last pass
 (section 9). The criteria are in 17.9.
@@ -1775,17 +1775,17 @@ at once; a request alone takes C1's cycles. Checked on Qwen4 `UD-Q4_K_XL`; `UD-Q
 ### 17.1 What was added, and what was not touched
 
 - **New files only, behind a new switch.**
-  - `tinyllm.sessions.qwen4_verify`: R rows of each of B sessions through the model (the verify), and the MTP
+  - `ugollm.sessions.qwen4_verify`: R rows of each of B sessions through the model (the verify), and the MTP
     block's drafts for B sessions (17.2).
-  - `tinyllm.sessions.qwen4_verify_step`: the draft and verify programs of 2 to 8 sessions, kept on disk, and a
+  - `ugollm.sessions.qwen4_verify_step`: the draft and verify programs of 2 to 8 sessions, kept on disk, and a
     cycle that does each session's host work as a one-session cycle does.
-  - `tinyllm.sessions.qwen4_verify_engine`: C1's engine with batched cycles (17.3).
-  - `tinyllm.sessions.qwen4_verify_serve`: C3's server with these programs and this engine.
-  - `tinyllm.sessions.rows_alike`: the search restriction the programs are built under (17.4).
+  - `ugollm.sessions.qwen4_verify_engine`: C1's engine with batched cycles (17.3).
+  - `ugollm.sessions.qwen4_verify_serve`: C3's server with these programs and this engine.
+  - `ugollm.sessions.rows_alike`: the search restriction the programs are built under (17.4).
   - `tools/verify_probe.py`, `tools/verify_batch_rows_check.py`, `tests/test_sessions_verify.py`.
 - **C3's modules are used as they are:** `qwen4_batch` (the per-session state, the n-gram slots, the head) and
   `qwen4_delta` (the DeltaNet kernels of fixed code). Nothing in them changed.
-- **The one change to an existing file** is `--batch-verify` and its dispatch in `tinyllm.server.serve`; it and
+- **The one change to an existing file** is `--batch-verify` and its dispatch in `ugollm.server.serve`; it and
   `--batch` exclude each other. Without it every path is main's (17.8).
 
 ### 17.2 One cycle for B sessions
@@ -1968,12 +1968,12 @@ drafts on every server: a request alone takes C1's cycles in its session.
 ### 17.8 Section 7's proof: the paths without `--batch-verify` are main's
 
 - **The code.** Against main (0d230db), the branch's sources, tests and tools add 2,375 lines and remove none.
-  Under `tinyllm.qwen4`, `tinyllm.tg`, `tinyllm.runner` and C1's to C3's `tinyllm.sessions` modules the diff is
-  empty. The one existing source file changed is `tinyllm.server.serve` (14 lines): the `--batch-verify` option, its
+  Under `ugollm.qwen4`, `ugollm.tg`, `ugollm.runner` and C1's to C3's `ugollm.sessions` modules the diff is
+  empty. The one existing source file changed is `ugollm.server.serve` (14 lines): the `--batch-verify` option, its
   dispatch to `qwen4_verify_serve` before C3's and C1's, its exclusion with `--batch`, and its refusal for other
   models. Without it, every model takes the path it took on main. The program keys are main's: main's tree and the
   branch loaded the same saved sets in every replay below.
-- **The replays.** `tools/agent_bench.py` (8 greedy requests, prompts of 4.3k–22.8k tokens) through `tinyllm serve`,
+- **The replays.** `tools/agent_bench.py` (8 greedy requests, prompts of 4.3k–22.8k tokens) through `ugollm serve`,
   one server start each, with copies of main's saved programs, main's tree and the branch's started in turn. The
   counts compared are each request's finish, prompt, reused, output and copied tokens, cycles and accepted drafts.
   Flash-Next ran `UD-IQ4_XS` (section 9), so its lines are not C3's, which ran `UD-Q4_K_XL`.
@@ -1997,7 +1997,7 @@ with every count main's. It ran right after three hours of GPU tests. Main's sta
 second start, held 27.7–31.2 ms a cycle throughout, request for request within 0.1 ms of each other. The path is
 main's code; the cause is not traced. 17.7's measurement of a request alone is separate and unaffected.
 
-**The GPU tests on this branch** (`pytest -m gpu` in runs one after another, tinyllm's cache directory moved aside,
+**The GPU tests on this branch** (`pytest -m gpu` in runs one after another, ugollm's cache directory moved aside,
 as in 16.7): 73 of the 74 pass in the runs, and the one that failed passes alone, on main's tree and on the branch.
 - The 51 kernel tests: 30 in 4 min 12 s; the checkpoint inside a padded call alone in 15 min 14 s; the other 20 in
   53 min 36 s.
@@ -2034,14 +2034,14 @@ failing once in a run and passing alone on main's tree (17.8).
 ## 18. Step C5: batched draft and verify on Flash-Next
 
 Status: built and measured on branch `c5-flash-batched`, merged into main on 2026-12-08 (e3d25af).
-`tinyllm serve --sessions N --batch-verify` on Qwen3.8-Flash-Next runs its decoding requests in batched
+`ugollm serve --sessions N --batch-verify` on Qwen3.8-Flash-Next runs its decoding requests in batched
 draft-and-verify cycles when 2 or more decode at once, as C4 does on Qwen4; a request alone takes C1's cycles.
 Checked on Flash-Next `UD-IQ4_XS`; `UD-Q4_K_XL` comes in the last pass (section 9). The criteria are in 18.9.
 
 ### 18.1 What was added, and what was not touched
 
 - **New files only, behind the switch C4 added.** Flash-Next's own copies of C3's and C4's modules, in
-  `tinyllm.sessions`:
+  `ugollm.sessions`:
   - `flash_batch` and `flash_delta` (C3's `qwen4_batch` and `qwen4_delta`: the per-session state, the n-gram slots,
     the head, the DeltaNet kernels of fixed code);
   - `flash_verify`, `flash_verify_step`, `flash_verify_engine` and `flash_rows_alike` (C4's `qwen4_verify`,
@@ -2049,11 +2049,11 @@ Checked on Flash-Next `UD-IQ4_XS`; `UD-Q4_K_XL` comes in the last pass (section 
   - `flash_verify_serve`: C2's `flash_serve` with C4's additions.
   - `tools/flash_verify_probe.py`, `tools/flash_verify_rows_check.py`, `tests/test_sessions_flash_verify.py`.
 - **What the copies change.** Without their notes, the copies' code differs from Qwen4's in the imports, the
-  sparse attention's block selection (Flash-Next's own, `tinyllm.tg.kernels.qsa.select`, where Qwen4's code calls
-  `tinyllm.qwen4.tg.kernels.qsa.select`), an assertion's message, the draft table (18.3), and the names of the files
+  sparse attention's block selection (Flash-Next's own, `ugollm.tg.kernels.qsa.select`, where Qwen4's code calls
+  `ugollm.qwen4.tg.kernels.qsa.select`), an assertion's message, the draft table (18.3), and the names of the files
   the set's key hashes; `chunks` is copied into the engine. Nothing imports a `qwen4_*` module, so Qwen4's code and
   sets are untouched: C4's set kept its key (18.8).
-- **The one change to an existing file** is in `tinyllm.server.serve` (7 lines added, 4 removed): `--batch-verify` on
+- **The one change to an existing file** is in `ugollm.server.serve` (7 lines added, 4 removed): `--batch-verify` on
   Flash-Next now goes to `flash_verify_serve` where it was refused, and the option's help names both models. Every
   other path is main's (18.8).
 - **The server** builds the runner and the sessions as C2's does, then the batched programs. It refuses
@@ -2098,7 +2098,7 @@ n-gram convolutions per session, on that session's tensors.
 ### 18.3 The draft count by occupancy
 
 Flash-Next's draft head is right more often than Qwen4's past its first draft, so more drafts pay here than in
-17.3. Measured with `tools/flash_verify_probe.py` (prompts of 2.3k–2.8k tokens of tinyllm's sources, then the text
+17.3. Measured with `tools/flash_verify_probe.py` (prompts of 2.3k–2.8k tokens of ugollm's sources, then the text
 that follows each, greedy, 30 timed cycles), total tok/s:
 
 | Sessions | 1 draft | 2 drafts | 3 drafts | 4 drafts |
@@ -2253,14 +2253,14 @@ server.
 ### 18.8 Section 7's proof: the paths without Flash-Next's `--batch-verify` are main's
 
 - **The code.** Against main (6de45e0), the branch adds ten files (2,987 lines: seven modules in
-  `tinyllm.sessions`, two tools, one test file) and changes one: `tinyllm.server.serve`, 7 lines added and 4
-  removed, the dispatch of `--batch-verify` on Flash-Next and the option's help. Under `tinyllm.qwen4`, `tinyllm.tg`,
-  `tinyllm.runner`, `tinyllm.sessions`'s existing modules, `tests` and `tools` the diff is empty. Without
+  `ugollm.sessions`, two tools, one test file) and changes one: `ugollm.server.serve`, 7 lines added and 4
+  removed, the dispatch of `--batch-verify` on Flash-Next and the option's help. Under `ugollm.qwen4`, `ugollm.tg`,
+  `ugollm.runner`, `ugollm.sessions`'s existing modules, `tests` and `tools` the diff is empty. Without
   `--batch-verify`, and with it on Qwen4, every model takes the path it took on main. The program keys are main's:
   main's tree and the branch loaded the same saved sets in every replay below, Qwen4's C4 set among them.
 
 - **The replays,** as in 17.8: `tools/agent_bench.py` (8 greedy requests, prompts of 4.3k–22.8k tokens) through
-  `tinyllm serve`, one server start each, with copies of main's saved programs, the branch's tree and main's started
+  `ugollm serve`, one server start each, with copies of main's saved programs, the branch's tree and main's started
   in turn. The counts compared are each request's finish, prompt, reused, output and copied tokens, cycles and
   accepted drafts.
 
@@ -2275,7 +2275,7 @@ The one request that differed is start-to-start variation of main's path: main's
 branch's lines. The branch's one-session start on Qwen4, the first Qwen4 start after the Flash-Next replays, ran
 its cycles 1–5% slower than main's, with every count equal; its path is main's code.
 
-**The GPU tests on this branch** (`pytest -m gpu` in runs one after another, tinyllm's cache directory moved aside,
+**The GPU tests on this branch** (`pytest -m gpu` in runs one after another, ugollm's cache directory moved aside,
 as in 17.8): all 74 pass.
 - The 51 kernel tests: 30 in 4 min 5 s; the checkpoint inside a padded call alone in 15 min 3 s; 15 kernels in
   12 min 54 s; the five Flash-Next tests in 38 min 55 s.
@@ -2314,9 +2314,9 @@ token later (19.3).
 
 ### 19.1 What was built
 
-`tinyllm serve --sessions N --batch-verify --prompt-groups`, new files only beside C5's
-(`tinyllm.sessions.flash_groups`, `flash_groups_engine`, `flash_groups_serve`, `tools/flash_groups_probe.py`,
-`tools/prompt_groups_bench.py`), with the switch's dispatch in `tinyllm.server.serve`:
+`ugollm serve --sessions N --batch-verify --prompt-groups`, new files only beside C5's
+(`ugollm.sessions.flash_groups`, `flash_groups_engine`, `flash_groups_serve`, `tools/flash_groups_probe.py`,
+`tools/prompt_groups_bench.py`), with the switch's dispatch in `ugollm.server.serve`:
 - **A call in groups.** While requests decode, a prompt's fixed-length call (384 to 2,048 rows) runs as 3 to 9
   programs, each a group of consecutive layers, one group a round, then C5's decode round. What crosses a boundary
   (the residual streams, the last block's output and gates) is held in buffers of the server's own. The groups give
@@ -2391,14 +2391,14 @@ Flash-Next `UD-Q4_K_XL` is in section 21.
 
 ### 20.1 The one change: zeroing from rows
 
-When a session backs a new step of positions, its zeroing program clears them. `tinyllm.sessions.regions.Zeroing`
+When a session backs a new step of positions, its zeroing program clears them. `ugollm.sessions.regions.Zeroing`
 stores a zeros tensor of the whole step. tinygrad makes that tensor real, so the captured program keeps one per
 region as scratch: 396 MiB a session on Qwen4, which the pool does not count. C2 found it and gave Flash-Next's
 sessions a zeroing of their own (15.1); 16.8 and 17.9 left Qwen4's as it was.
 - **Where it broke.** With 16 sessions on `UD-Q8_K_XL` the pool had 10.3 GiB for positions. In the agent pattern's
   4-user run the free memory fell to 7.8 GiB with only 8.5 GiB of positions held, and the guard stopped the server.
   `UD-Q4_K_XL` leaves far more memory above the floor, which had hidden it.
-- **The change.** `tinyllm.sessions.qwen4.Zeroing` stores a zero row of one position, broadcast along the step,
+- **The change.** `ugollm.sessions.qwen4.Zeroing` stores a zero row of one position, broadcast along the step,
   realized once per shape: Flash-Next's `Zeroing`, copied, and nothing imported from Flash-Next's code. A session's
   rows take a few KiB. `tests/test_sessions.py` checks that it writes its positions only (on the CPU, as every
   test outside the GPU suite). On the GPU, at that test's kind of shapes in fp16, each zeroed exactly its positions;
@@ -2514,7 +2514,7 @@ Three 19k-token prompts and 256 tokens out each, the first thing each server ran
 
 ### 20.7 The oldest session at 1,048,576
 
-`tools/yarn_needle.py` through `tinyllm serve --sessions 4`, as in 14.5:
+`tools/yarn_needle.py` through `ugollm serve --sessions 4`, as in 14.5:
 - **Turn 1:** 485,563 tokens at 1,389 tok/s; both passphrases came back right.
 - **Turn 2:** 1,036,178 tokens, 485,376 of them reused, the rest at 719 tok/s (14.5 on `UD-Q4_K_XL`: 1,512 and
   811); all three passphrases came back right, in order.
@@ -2550,7 +2550,7 @@ buffers after each count (21.2). With `--batch-verify`, 8 sessions do not fit on
 
 - **The problem.** C5's start backs every session's first 16,384 positions (468 MiB), then builds or loads the
   batched programs on top. With 16 sessions on `UD-IQ4_XS` it once took the machine to 7.9 GiB (19).
-- **The change** (`tinyllm.sessions.flash_verify_serve`). The start releases sessions 1 to N − 1 before
+- **The change** (`ugollm.sessions.flash_verify_serve`). The start releases sessions 1 to N − 1 before
   `VerifyBatch.capture`, as C6's start did (19.1). The capture backs the sessions of each count again (0 to B − 1),
   so the gain is the sessions past the largest count: 8 × 468 MiB with 16 sessions.
 - **After it,** the 16-session start on `UD-IQ4_XS` ran the agent pattern down to 8.9 GiB at its lowest. At 2 and 4
@@ -2590,7 +2590,7 @@ buffers after each count (21.2). With `--batch-verify`, 8 sessions do not fit on
   buffers, and the kernel search's. The start freed that cache only after the last count. The build of 4 sessions
   rose 5.6 GiB above what it kept. With the first two counts' leftovers on top it went below the floor, which is
   where the server was stopped.
-- **The change** (`VerifyBatch.capture`, `tinyllm.sessions.flash_verify_step`). After each count the capture waits
+- **The change** (`VerifyBatch.capture`, `ugollm.sessions.flash_verify_step`). After each count the capture waits
   for the GPU, collects and frees tinygrad's cache. No program changes, and no set's key covers the file.
   - In the driver, the free memory then went down to 8.44 GiB at its lowest.
   - The server's first start, also with an empty kernel cache (the worst case), built the set of 2 to 4 sessions in
@@ -2661,7 +2661,7 @@ tokens a cycle.
 
 ### 21.7 The draft count (`tools/flash_verify_probe.py`, as in 18.3)
 
-Total tok/s at 4 sessions on tinyllm's sources, 30 timed cycles (2 and 3 sessions in one process, 4 in another,
+Total tok/s at 4 sessions on ugollm's sources, 30 timed cycles (2 and 3 sessions in one process, 4 in another,
 so that no build sat on another's leftovers):
 
 | Sessions | 1 draft | 2 drafts | 3 drafts | 4 drafts | `DRAFTS` | `UD-IQ4_XS` (18.3) |

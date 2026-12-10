@@ -3,11 +3,11 @@
 
     DEV=KFD+AMD uv run python tools/first_run_check.py [model.gguf] [--chunk 128] [--context 3072]
 
-One session runs a 200-token prompt (tinyllm's own source) three times: a prefill in calls of `chunk` tokens (a
+One session runs a 200-token prompt (ugollm's own source) three times: a prefill in calls of `chunk` tokens (a
 full chunk on its fixed-length program, the rest on the symbolic one) and 16 tokens fed after it, in logits mode.
 The first run makes every program's first call, the second captures them, the third replays them. All 17 rows of
 logits of the three runs must be equal, and no layer may have had tinygrad's fp16 kernel turned off
-(`use_custom_quant`, tinyllm.tg.kernels.hook): on Qwen3.8-Flash-Next the first symbolic call used to do that to its
+(`use_custom_quant`, ugollm.tg.kernels.hook): on Qwen3.8-Flash-Next the first symbolic call used to do that to its
 DeltaNet alpha/beta projections, and the first run then differed from the later ones (mean KL 1.7e-2,
 docs/04-qwen3.8-flash-next.md, "A session's first prompt"). Exits non-zero on a failure.
 """
@@ -59,7 +59,7 @@ def turned_off(session: Any) -> list[str]:
         if isinstance(obj, (list, tuple)):
             for i, v in enumerate(obj):
                 visit(v, f"{path}[{i}]")
-        elif hasattr(obj, "__dict__") and type(obj).__module__.startswith(("tinygrad.llm", "tinyllm")):
+        elif hasattr(obj, "__dict__") and type(obj).__module__.startswith(("tinygrad.llm", "ugollm")):
             for k, v in vars(obj).items():
                 visit(v, f"{path}.{k}")
 
@@ -75,12 +75,12 @@ def main() -> int:
     args = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
 
-    from tinyllm.tg.upstream import UpstreamSession
-    from tinyllm.weights.resolve import find_model
+    from ugollm.tg.upstream import UpstreamSession
+    from ugollm.weights.resolve import find_model
 
     path = find_model(args.model or "Qwen3.5-0.8B-Q8_0.gguf")
     session = UpstreamSession(path, args.context, chunk=args.chunk, logits=True)
-    tokens = session.tokenizer().encode((REPO / "src/tinyllm/tg/programs.py").read_text())
+    tokens = session.tokenizer().encode((REPO / "src/ugollm/tg/programs.py").read_text())
     prompt = [int(t) for t in tokens][:200]
     assert len(prompt) == 200, "the source file is too short for the prompt"
     runs = [run(session, prompt) for _ in range(3)]

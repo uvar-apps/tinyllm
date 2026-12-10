@@ -8,7 +8,7 @@ then for each step the model's reply and the tool's output (here, Python and Rus
 The server can only skip the part of a prompt its state already holds. Clients that do not send the model's
 reasoning back (the default here; `--echo-reasoning` sends it) get each reply re-rendered differently from how it
 came out, which costs a full prefill on every step unless the server can resume from a checkpoint
-(tinyllm.runner.checkpoints).
+(ugollm.runner.checkpoints).
 
 Greedy decoding with thinking on, as agents run it. Prints, per step, the prompt and cached tokens, the time to
 first token and the decode rate, then the totals.

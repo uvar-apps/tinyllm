@@ -1,7 +1,7 @@
 """Shared test setup.
 
 Tests run on the CPU so they behave the same on a developer machine and in CI. tinygrad fixes
-its device at import, so the choice is made here, before any test imports `tinyllm.tg`.
+its device at import, so the choice is made here, before any test imports `ugollm.tg`.
 Tests that need the GPU are marked `gpu` and drive the CLI in a subprocess instead.
 """
 
@@ -12,10 +12,10 @@ from pathlib import Path
 
 import pytest
 
-os.environ["TINYLLM_DEVICE"] = "cpu"
+os.environ["UGOLLM_DEVICE"] = "cpu"
 os.environ.pop("DEV", None)
 
-from tinyllm.weights.resolve import model_dir
+from ugollm.weights.resolve import model_dir
 
 DEV_MODEL = "Qwen3.5-0.8B-Q8_0.gguf"
 GOLDEN_DIR = Path(__file__).parent / "golden"
@@ -37,7 +37,7 @@ def dev_model() -> Path:
 
 @pytest.fixture(scope="session")
 def reference_server() -> Path:
-    from tinyllm.oracle.llamacpp import default_server
+    from ugollm.oracle.llamacpp import default_server
 
     binary = default_server()
     if not binary.exists():

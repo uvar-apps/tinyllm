@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """A padded prefill call of Qwen3.8-Flash-Next against the calls it replaces.
 
-    DEV=KFD+AMD TINYLLM_STATIC_SIZES=768 uv run python tools/padded_call_check.py <...-00001-of-00004.gguf>
+    DEV=KFD+AMD UGOLLM_STATIC_SIZES=768 uv run python tools/padded_call_check.py <...-00001-of-00004.gguf>
 
 Where the model drafts with its MTP block, a prompt's last stretch runs as one call of a fixed length, its rows past
 the prompt's end padding, and the state for the next request's checkpoint is the one that call keeps at the grid's
-last position before its end (`tinyllm.tg.upstream.UpstreamSession._prefill_padded`, `checkpoint_row`). This tool
+last position before its end (`ugollm.tg.upstream.UpstreamSession._prefill_padded`, `checkpoint_row`). This tool
 runs the same tokens from position 0 both ways and checks, for calls with no padding, some, and all but one row
 after that position:
 
@@ -37,15 +37,15 @@ KINDS = ("recurrent", "convolution", "n-gram convolution")
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("model")
-    ap.add_argument("--mtp", default=None, help="the MTP block's GGUF (default: found as `tinyllm serve` does)")
+    ap.add_argument("--mtp", default=None, help="the MTP block's GGUF (default: found as `ugollm serve` does)")
     ap.add_argument("--text", default=None, help="a text file for the prompt (default: this repository's sources)")
     ap.add_argument("--length", type=int, default=768, help="the fixed length to check (one of the session's)")
     args = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
 
-    from tinyllm.server.serve import find_mtp
-    from tinyllm.tg import synchronize  # chooses the device, before anything imports tinygrad
-    from tinyllm.tg.upstream import UpstreamSession, checkpoint_row
+    from ugollm.server.serve import find_mtp
+    from ugollm.tg import synchronize  # chooses the device, before anything imports tinygrad
+    from ugollm.tg.upstream import UpstreamSession, checkpoint_row
 
     model_path = Path(args.model).expanduser()
     mtp = Path(args.mtp).expanduser() if args.mtp else find_mtp(model_path)
@@ -142,7 +142,7 @@ def main() -> int:
         decoded[name] = out
     agree = sum(a == b for a, b in zip(*decoded.values(), strict=True))
     print(f"info greedy tokens after {some}: {agree} of 13 the same after a padded call as after plain calls")
-    print(f"tinyllm padded call check: {failures} failure(s)")
+    print(f"ugollm padded call check: {failures} failure(s)")
     return 1 if failures else 0
 
 

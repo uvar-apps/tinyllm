@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Grouped expert prefill (tinyllm.tg.kernels.moe_mm) against float64, and its speed against the one-row kernels.
+"""Grouped expert prefill (ugollm.tg.kernels.moe_mm) against float64, and its speed against the one-row kernels.
 
     DEV=KFD+AMD uv run python tools/moe_mm_check.py [--types q4_k,q5_1] [--tokens 33,128,2048] [--quick]
     DEV=KFD+AMD uv run python tools/moe_mm_check.py --no-grouped     # the one-row kernels, for comparison
@@ -90,15 +90,15 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     from tinygrad.llm import gguf as tg_gguf
     from tinygrad.llm.kernels.amd import ExpertWeights
 
-    from tinyllm import tg
-    from tinyllm.tg import kernels
-    from tinyllm.tg.kernels import moe_mm, moe_small
+    from ugollm import tg
+    from ugollm.tg import kernels
+    from ugollm.tg.kernels import moe_mm, moe_small
 
     for setting in args.set:
         name, value = setting.split("=", 1)
@@ -126,7 +126,7 @@ def main() -> int:
     if args.fused:
         for kind in args.types.split(","):
             failed |= fused_check(args, kind, rng, experts, token_counts)
-        print(f"tinyllm moe_mm check: {'FAIL' if failed else 'all ok'}")
+        print(f"ugollm moe_mm check: {'FAIL' if failed else 'all ok'}")
         return 1 if failed else 0
     for kind in args.types.split(","):
         ggml_type, elems, _, _ = TYPES[kind]
@@ -155,7 +155,7 @@ def main() -> int:
                     got = jit(sel, x)
                     tg.synchronize()
                     times.append(time.perf_counter() - start)
-                path = "grouped" if layer.__dict__.get("_tinyllm_moe_mm") and tokens >= moe_mm.MIN_TOKENS else "one-row"
+                path = "grouped" if layer.__dict__.get("_ugollm_moe_mm") and tokens >= moe_mm.MIN_TOKENS else "one-row"
                 result = got.numpy().reshape(tokens, args.slots, out_f)
                 xs = x_np.reshape(tokens, x_slots, in_f).astype(np.float64)
                 err = 0.0
@@ -173,7 +173,7 @@ def main() -> int:
                     f"{err:9.2e}{'  FAIL' if bad else ''}"
                 )
             del raw, decoded
-    print(f"tinyllm moe_mm check: {'FAIL' if failed else 'all ok'}")
+    print(f"ugollm moe_mm check: {'FAIL' if failed else 'all ok'}")
     return 1 if failed else 0
 
 
@@ -182,8 +182,8 @@ def fused_check(args: argparse.Namespace, kind: str, rng: np.random.Generator, e
     from tinygrad.llm import gguf as tg_gguf
     from tinygrad.llm.kernels.amd import ExpertWeights
 
-    from tinyllm import tg
-    from tinyllm.tg.kernels import moe_mm
+    from ugollm import tg
+    from ugollm.tg.kernels import moe_mm
 
     ggml_type = TYPES[kind][0]
     out_f, in_f = (128, 512) if args.quick else (640, 2560)
@@ -194,7 +194,7 @@ def fused_check(args: argparse.Namespace, kind: str, rng: np.random.Generator, e
         decoded = tg_gguf.ggml_data_to_tensor(raw, n, ggml_type).reshape(experts, out_f, in_f)
         layer = ExpertWeights(experts, in_f, out_f)
         layer.weight = decoded.cast("float16")
-        layer._tinyllm_moe_mm = moe_mm.find(layer)
+        layer._ugollm_moe_mm = moe_mm.find(layer)
         layers.append(layer)
         # the kernel's weights: decoded, then rounded to fp16
         weights.append(decoded.float().numpy().astype(np.float16).astype(np.float64))

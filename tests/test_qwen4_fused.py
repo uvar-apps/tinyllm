@@ -1,5 +1,5 @@
-"""Qwen4's fused weights (tinyllm.qwen4.tg.fused) split into Flash-Next's separate ones, the files `tinyllm serve`
-hands to Qwen4's own code (tinyllm.qwen4.handles), and Qwen4's serving settings."""
+"""Qwen4's fused weights (ugollm.qwen4.tg.fused) split into Flash-Next's separate ones, the files `ugollm serve`
+hands to Qwen4's own code (ugollm.qwen4.handles), and Qwen4's serving settings."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from conftest import _find
 
-from tinyllm.qwen4.tg import fused as tl_fused  # first: tinyllm.tg picks tinygrad's device before tinygrad is imported
+from ugollm.qwen4.tg import fused as tl_fused  # first: ugollm.tg picks tinygrad's device before tinygrad is imported
 
 Tensor = tl_fused.Tensor
 
@@ -178,10 +178,10 @@ def test_qwen4_file_splits_into_flash_next_tensors() -> None:
 
 
 def test_serve_hands_qwen4_files_to_qwen4s_own_code(tmp_path: Path) -> None:
-    """`tinyllm.qwen4.handles`: `qwen4exp` at 2,048 wide; Qwen3.8-Flash-Next (2,560) and the rest are not."""
+    """`ugollm.qwen4.handles`: `qwen4exp` at 2,048 wide; Qwen3.8-Flash-Next (2,560) and the rest are not."""
     from ggufgen import write_gguf
 
-    from tinyllm import qwen4
+    from ugollm import qwen4
 
     def handles(name: str, kv: dict[str, Any]) -> bool:
         return qwen4.handles(write_gguf(tmp_path / name, kv, []))
@@ -195,7 +195,7 @@ def test_serve_hands_qwen4_files_to_qwen4s_own_code(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("name", [QWEN4, FLASH_NEXT])
 def test_serve_hands_the_local_files_to_their_own_code(name: str) -> None:
-    from tinyllm import qwen4
+    from ugollm import qwen4
 
     path = _find(name)
     if path is None:
@@ -204,24 +204,24 @@ def test_serve_hands_the_local_files_to_their_own_code(name: str) -> None:
 
 
 def test_serve_settings_of_qwen4() -> None:
-    import tinyllm.qwen4.serve
-    from tinyllm.qwen4.tg import session
+    import ugollm.qwen4.serve
+    from ugollm.qwen4.tg import session
 
-    serve = tinyllm.qwen4.serve
+    serve = ugollm.qwen4.serve
 
     assert serve.DRAFTS == 2  # the block's drafts past the second are rarely right (docs/05, Q4)
     assert serve.COPY > 0 and serve.EXTEND > 0 and serve.CHUNK == 2048 and serve.BEAM == 2
     assert session.DRAFT_HEAD == "q4:98304"
 
 
-def test_tinyllm_serve_hands_a_qwen4_file_to_qwen4s_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`tinyllm.server.serve.main` -> `tinyllm.qwen4.run` -> `tinyllm.qwen4.serve.main`, with the same arguments."""
+def test_ugollm_serve_hands_a_qwen4_file_to_qwen4s_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`ugollm.server.serve.main` -> `ugollm.qwen4.run` -> `ugollm.qwen4.serve.main`, with the same arguments."""
     import argparse
 
     from ggufgen import write_gguf
 
-    import tinyllm.qwen4.serve
-    from tinyllm.server import serve
+    import ugollm.qwen4.serve
+    from ugollm.server import serve
 
     seen: list[tuple[Any, Path]] = []
 
@@ -229,7 +229,7 @@ def test_tinyllm_serve_hands_a_qwen4_file_to_qwen4s_server(tmp_path: Path, monke
         seen.append((args, path))
         return 7
 
-    monkeypatch.setattr(tinyllm.qwen4.serve, "main", main)
+    monkeypatch.setattr(ugollm.qwen4.serve, "main", main)
     path = write_gguf(tmp_path / "qwen4.gguf", _kv(), [])
     args = argparse.Namespace(model=str(path))
     assert serve.main(args) == 7 and seen == [(args, path)]

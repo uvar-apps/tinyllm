@@ -51,8 +51,8 @@ def _conv_reference(hidden: np.ndarray, dynamic: np.ndarray, base: np.ndarray, s
 
 
 def test_block_convolution_matches_llama_cpp() -> None:
-    from tinyllm.tg import Tensor
-    from tinyllm.tg.dflash import DFlash
+    from ugollm.tg import Tensor
+    from ugollm.tg.dflash import DFlash
 
     rng = np.random.default_rng(0)
     drafter = DFlash(_kv(), 64)
@@ -82,8 +82,8 @@ def _walk_reference(
 
 
 def test_selector_walk_matches_llama_cpp() -> None:
-    from tinyllm.tg import Tensor
-    from tinyllm.tg.dflash import DFlash
+    from ugollm.tg import Tensor
+    from ugollm.tg.dflash import DFlash
 
     rng = np.random.default_rng(1)
     drafter = DFlash(_kv(), 64)
@@ -104,7 +104,7 @@ class _Target:
     """What the drafter borrows from the target model: the token embedding."""
 
     def __init__(self, rng: np.random.Generator) -> None:
-        from tinyllm.tg import Tensor, nn
+        from ugollm.tg import Tensor, nn
 
         self.token_embd = nn.Embedding(VOCAB, DIM)
         self.token_embd.weight = Tensor(rng.standard_normal((VOCAB, DIM)).astype(np.float32))
@@ -114,8 +114,8 @@ class _Target:
 def test_block_reads_the_window_and_nothing_after_it(changed: int) -> None:
     """A block at positions 10..17 with a window of 6 sees injected rows 5..9 (its first row's window) and its own
     rows; an injected row at 2 is outside every row's window, one at 9 inside."""
-    from tinyllm.tg import Tensor, UOp, dtypes
-    from tinyllm.tg.dflash import DFlash
+    from ugollm.tg import Tensor, UOp, dtypes
+    from ugollm.tg.dflash import DFlash
 
     rng = np.random.default_rng(2)
     drafter, target = DFlash(_kv(), 64), _Target(rng)

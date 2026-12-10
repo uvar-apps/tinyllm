@@ -39,10 +39,10 @@ def main() -> int:
     ap.add_argument("--timing", action="store_true")
     args = ap.parse_args()
 
-    from tinyllm import tg
-    from tinyllm.tg import Tensor, TinyJit, UOp, dtypes, mtp
-    from tinyllm.tg import kernels as tl_kernels
-    from tinyllm.tg.tokenizer import GGUFTokenizer
+    from ugollm import tg
+    from ugollm.tg import Tensor, TinyJit, UOp, dtypes, mtp
+    from ugollm.tg import kernels as tl_kernels
+    from ugollm.tg.tokenizer import GGUFTokenizer
 
     tg.set_polling_wait()
     tl_kernels.install()

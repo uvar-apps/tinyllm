@@ -21,7 +21,7 @@ Three programs, run on --sessions sessions taking turns, each checked against a 
 
 The (sessions, positions, dim) buffer is one demand-backed region (docs/07, section 5, mechanism 1): address space
 reserved, then backed session by session, all of it before any kernel runs (a kernel reaching an unbacked page
-faults on the GPU that drives the display). The programs are made through `tinyllm.tg.programs.Programs` with
+faults on the GPU that drives the display). The programs are made through `ugollm.tg.programs.Programs` with
 --programs as its directory: the first run captures and saves them, a second run in a new process restores them
 and must give the same results on a new region at another address. Calls touching a buffer as large as the
 region would show as a copy in the list of each program's kernels and in its time per call.
@@ -57,7 +57,7 @@ def main() -> int:
     ap.add_argument("--load-seconds", type=float, default=15.0, help="GPU load before the loaded host timing")
     args = ap.parse_args()
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     import numpy as np
@@ -72,8 +72,8 @@ def main() -> int:
     from tinygrad.runtime.support.system import MAP_FIXED, MAP_NORESERVE, FileIOInterface
     from tinygrad.uop.ops import AxisType, KernelInfo, Ops, UOp
 
-    from tinyllm.tg import set_wait, synchronize
-    from tinyllm.tg.programs import Programs
+    from ugollm.tg import set_wait, synchronize
+    from ugollm.tg.programs import Programs
 
     dev = Device[Device.DEFAULT]
     iface = dev.iface

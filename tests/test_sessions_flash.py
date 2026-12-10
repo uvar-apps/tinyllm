@@ -1,6 +1,6 @@
-"""Qwen3.8-Flash-Next's sessions (`tinyllm.sessions.flash`): the session attributes the host code changes between
+"""Qwen3.8-Flash-Next's sessions (`ugollm.sessions.flash`): the session attributes the host code changes between
 calls, all classified; the attributes a session object has in each mode; what the sessions refuse; and the dispatch
-of `tinyllm serve --sessions N` to Flash-Next's module."""
+of `ugollm serve --sessions N` to Flash-Next's module."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-SRC = Path(__file__).resolve().parent.parent / "src" / "tinyllm"
+SRC = Path(__file__).resolve().parent.parent / "src" / "ugollm"
 
 
 def _changed(path: Path, classes: set[str]) -> set[str]:
@@ -43,8 +43,8 @@ def _changed(path: Path, classes: set[str]) -> set[str]:
 
 
 def test_every_flash_session_attribute_changed_between_calls_is_classified() -> None:
-    import tinyllm.tg  # noqa: F401  (chooses tinygrad's device before the session's modules import tinygrad)
-    from tinyllm.sessions import flash
+    import ugollm.tg  # noqa: F401  (chooses tinygrad's device before the session's modules import tinygrad)
+    from ugollm.sessions import flash
 
     changed = _changed(SRC / "tg" / "upstream.py", {"UpstreamSession"})
     # written before a call and read before the next; settings and objects whose attributes `places` covers
@@ -53,8 +53,8 @@ def test_every_flash_session_attribute_changed_between_calls_is_classified() -> 
 
 
 def test_every_runner_attribute_is_shared_or_a_sessions() -> None:
-    import tinyllm.tg  # noqa: F401
-    from tinyllm.sessions import flash
+    import ugollm.tg  # noqa: F401
+    from ugollm.sessions import flash
 
     changed = _changed(SRC / "runner" / "upstream.py", {"UpstreamRunner"})
     # the session object is shared, and what the runner changes on it is the session's (`HOST`); the warm-up's
@@ -68,8 +68,8 @@ def _session(speculative: int = 4, copy: int = 15, dflash: Any = None, rotation:
 
 
 def test_host_names_follow_the_session_objects_mode() -> None:
-    import tinyllm.tg  # noqa: F401
-    from tinyllm.sessions import flash
+    import ugollm.tg  # noqa: F401
+    from ugollm.sessions import flash
 
     assert flash.host_names(_session()) == flash.HOST
     assert "_text" not in flash.host_names(_session(copy=0))
@@ -81,8 +81,8 @@ def test_host_names_follow_the_session_objects_mode() -> None:
 
 
 def test_the_session_objects_one_factor_is_refused() -> None:
-    import tinyllm.tg  # noqa: F401
-    from tinyllm.sessions import flash
+    import ugollm.tg  # noqa: F401
+    from ugollm.sessions import flash
 
     assert flash.unsupported(_session()) == []
     assert flash.unsupported(_session(dflash=object())) == []
@@ -90,8 +90,8 @@ def test_the_session_objects_one_factor_is_refused() -> None:
 
 
 def test_programs_that_never_run_in_a_mode_are_unused() -> None:
-    import tinyllm.tg  # noqa: F401
-    from tinyllm.sessions import flash
+    import ugollm.tg  # noqa: F401
+    from ugollm.sessions import flash
 
     mtp = SimpleNamespace(_ple=object(), pads=True)
     drafter = SimpleNamespace(_ple=object(), pads=False)
@@ -102,8 +102,8 @@ def test_programs_that_never_run_in_a_mode_are_unused() -> None:
 
 
 def test_an_item_of_a_list_is_a_place() -> None:
-    import tinyllm.tg  # noqa: F401
-    from tinyllm.sessions import flash
+    import ugollm.tg  # noqa: F401
+    from ugollm.sessions import flash
 
     cache = ["layer 0", "layer 1"]
     item = flash._Item(cache, 1)
@@ -115,8 +115,8 @@ def test_an_item_of_a_list_is_a_place() -> None:
 
 
 def test_dynamic_yarn_makes_the_rotation_a_sessions_own() -> None:
-    import tinyllm.tg  # noqa: F401
-    from tinyllm.sessions import flash
+    import ugollm.tg  # noqa: F401
+    from ugollm.sessions import flash
 
     assert flash.host_names(_session(rotation=object()))[-1] == "_rotation"
     assert "_rotation" not in flash.host_names(_session())
@@ -125,7 +125,7 @@ def test_dynamic_yarn_makes_the_rotation_a_sessions_own() -> None:
 def _yarn_block(positions: int, rope: int, native: int) -> Any:
     from tinygrad import Tensor
 
-    from tinyllm.tg import yarn as tl_yarn
+    from ugollm.tg import yarn as tl_yarn
 
     table = tl_yarn.table(rope, positions, 10000.0, None, 1.0, native).contiguous().realize()
     import numpy as np
@@ -138,9 +138,9 @@ def _yarn_block(positions: int, rope: int, native: int) -> Any:
 def test_a_factor_change_rotates_the_backed_positions_only_and_tables_follow_bit_for_bit() -> None:
     import numpy as np
 
-    import tinyllm.tg  # noqa: F401
-    from tinyllm.sessions.flash_yarn import SessionRotation
-    from tinyllm.tg import yarn as tl_yarn
+    import ugollm.tg  # noqa: F401
+    from ugollm.sessions.flash_yarn import SessionRotation
+    from ugollm.tg import yarn as tl_yarn
 
     positions, rope, native, backed = 64, 8, 16, 32
     block = _yarn_block(positions, rope, native)
@@ -177,8 +177,8 @@ def test_a_factor_change_rotates_the_backed_positions_only_and_tables_follow_bit
 def test_zeroing_writes_its_positions_only_from_rows_of_one_position() -> None:
     import numpy as np
 
-    import tinyllm.tg  # noqa: F401
-    from tinyllm.sessions import flash
+    import ugollm.tg  # noqa: F401
+    from ugollm.sessions import flash
 
     rng = np.random.default_rng(3)
     from tinygrad import Tensor
@@ -204,7 +204,7 @@ def test_zeroing_writes_its_positions_only_from_rows_of_one_position() -> None:
 
 
 def _args(**changes: Any) -> argparse.Namespace:
-    from tinyllm.server import serve
+    from ugollm.server import serve
 
     parser = argparse.ArgumentParser()
     serve.add_parser(parser.add_subparsers())
@@ -215,10 +215,10 @@ def _args(**changes: Any) -> argparse.Namespace:
 
 
 def _dispatch(monkeypatch: pytest.MonkeyPatch, arch: str, qwen4: bool, **changes: Any) -> str:
-    """The message `tinyllm serve` ends with for a model of `arch` (Qwen4-35B-A3B's own when `qwen4`)."""
-    from tinyllm import qwen4 as q4
-    from tinyllm.server import serve
-    from tinyllm.weights import resolve
+    """The message `ugollm serve` ends with for a model of `arch` (Qwen4-35B-A3B's own when `qwen4`)."""
+    from ugollm import qwen4 as q4
+    from ugollm.server import serve
+    from ugollm.weights import resolve
 
     monkeypatch.setattr(resolve, "find_model", lambda name: Path(name))
     monkeypatch.setattr(serve, "architecture", lambda path: arch)

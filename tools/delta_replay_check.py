@@ -4,7 +4,7 @@
     DEV=KFD+AMD uv run python tools/delta_replay_check.py <...-00001-of-00004.gguf> [--mtp mtp.gguf]
 
 A verify keeps no state after each row: it writes the state it started from and each row's operands, and a
-rollback to row n replays rows 0..n from there (`tinyllm.tg.kernels.deltanet.replay_rows`). For a few DeltaNet
+rollback to row n replays rows 0..n from there (`ugollm.tg.kernels.deltanet.replay_rows`). For a few DeltaNet
 layers of the model, for verifies of 5, 8 and 16 rows (K + 1, K + extend + 1, a copied block's) on random inputs
 after a prefill, and every n from 0 to T - 2: from n = 2 (a verify takes at least the convolution's 3 rows), the
 recurrent and convolution states after `restore_from(n)` against those after a verify of the first n + 1 rows from
@@ -47,14 +47,14 @@ def main() -> int:
     ap.add_argument("--mtp", default=None)
     args = ap.parse_args()
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     from tinygrad import Tensor, UOp
 
-    from tinyllm.server.serve import find_mtp
-    from tinyllm.tg import speculative as spec
-    from tinyllm.tg.upstream import UpstreamSession
+    from ugollm.server.serve import find_mtp
+    from ugollm.tg import speculative as spec
+    from ugollm.tg.upstream import UpstreamSession
 
     model = Path(args.model).expanduser()
     mtp = Path(args.mtp).expanduser() if args.mtp else find_mtp(model)
@@ -109,7 +109,7 @@ def main() -> int:
             print(f"{'ok  ' if ok else 'FAIL'} layer {s.model.blk.index(b)}, {T} rows, every n: restore(n) against "
                   f"{against}the rule in float64 {worst_rule:.2e} of the largest value", flush=True)  # fmt: skip
         reset()
-    print(f"tinyllm delta replay check: {failures} failure(s)")
+    print(f"ugollm delta replay check: {failures} failure(s)")
     return 1 if failures else 0
 
 

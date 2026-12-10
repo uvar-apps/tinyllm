@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The small float layers that tinygrad's fp16 matrix-vector kernel takes (`tinyllm.tg.kernels.hook.keep_f16`):
+"""The small float layers that tinygrad's fp16 matrix-vector kernel takes (`ugollm.tg.kernels.hook.keep_f16`):
 their outputs do not depend on the calls made before, on the GPU.
 
     DEV=KFD+AMD uv run python tools/small_float_check.py [--quick]
@@ -37,7 +37,7 @@ def main() -> int:
     args = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")  # before tinygrad is imported
     from tinygrad import Tensor, dtypes
@@ -45,13 +45,13 @@ def main() -> int:
     from tinygrad.llm.kernels import amd
     from tinygrad.uop.ops import UOp
 
-    from tinyllm.tg import kernels as tl_kernels
-    from tinyllm.tg.kernels import hook
+    from ugollm.tg import kernels as tl_kernels
+    from ugollm.tg.kernels import hook
 
     tl_kernels.install()
     rng = np.random.default_rng(0)
     failures = 0
-    print("small float layers through " + ("tinygrad's own Linear.__call__" if args.baseline else "tinyllm's hook"))
+    print("small float layers through " + ("tinygrad's own Linear.__call__" if args.baseline else "ugollm's hook"))
 
     def make(out: int, inp: int, bias: bool, w32: np.ndarray, b32: np.ndarray) -> object:
         layer = amd.Linear(inp, out, bias=bias)

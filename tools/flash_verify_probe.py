@@ -1,4 +1,4 @@
-"""Batched draft and verify of Qwen3.8-Flash-Next's sessions (`tinyllm.sessions.flash_verify`, docs/07 step C5),
+"""Batched draft and verify of Qwen3.8-Flash-Next's sessions (`ugollm.sessions.flash_verify`, docs/07 step C5),
 `tools/verify_probe.py` (C4's, for Qwen4-35B-A3B) on Flash-Next's runner and modules: what a
 verify of B sessions gives each against its own one-row decode, whether its in-program rollback leaves each session
 as after its accepted rows, whether a row depends on anything but its own session, how batched cycles compare with
@@ -6,8 +6,8 @@ C1's cycles of one session, and what a cycle costs.
 
     DEV=KFD+AMD uv run python tools/flash_verify_probe.py <first shard of Qwen3.8-Flash-Next> --programs DIR --rows 2
 
-The runner is built and warmed up as `tinyllm serve` builds it, and N sessions are made as `--sessions N` makes them
-(`tinyllm.sessions.flash.build`), with the MTP file beside the model. Each session takes a prompt of its own (tinyllm's
+The runner is built and warmed up as `ugollm serve` builds it, and N sessions are made as `--sessions N` makes them
+(`ugollm.sessions.flash.build`), with the MTP file beside the model. Each session takes a prompt of its own (ugollm's
 sources, a few thousand tokens).
 
 1. Reference: each session alone, its prompt, then `--tokens` one-row decode steps (`feed`) fed the text that follows
@@ -97,8 +97,8 @@ def main() -> int:
     if max(counts) > args.sessions:
         raise SystemExit("more rows than sessions")
 
-    from tinyllm import qwen4
-    from tinyllm.server.serve import (
+    from ugollm import qwen4
+    from ugollm.server.serve import (
         ARCH_BEAM,
         ARCH_CHUNK,
         ARCH_COPY,
@@ -117,23 +117,23 @@ def main() -> int:
         raise SystemExit(f"no MTP block next to {args.model.name}")
     if ARCH_BEAM[arch]:
         os.environ.setdefault("JITBEAM", str(ARCH_BEAM[arch]))
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     from tinygrad import TinyJit
     from tinygrad.engine.jit import CapturedJit
 
-    from tinyllm.runner.checkpoints import CHECKPOINTS
-    from tinyllm.runner.upstream import UpstreamRunner
-    from tinyllm.sessions import flash as s_flash
-    from tinyllm.sessions import flash_batch as qb
-    from tinyllm.sessions import flash_verify as qv
-    from tinyllm.sessions.flash_rows_alike import rows_alike
-    from tinyllm.tg import ngram as tl_ngram
-    from tinyllm.tg import synchronize
-    from tinyllm.tg.sampler import CANDIDATES, OUTPUT, PARAMS
-    from tinyllm.tg.tokenizer import GGUFTokenizer
-    from tinyllm.tg.upstream import _mapped
+    from ugollm.runner.checkpoints import CHECKPOINTS
+    from ugollm.runner.upstream import UpstreamRunner
+    from ugollm.sessions import flash as s_flash
+    from ugollm.sessions import flash_batch as qb
+    from ugollm.sessions import flash_verify as qv
+    from ugollm.sessions.flash_rows_alike import rows_alike
+    from ugollm.tg import ngram as tl_ngram
+    from ugollm.tg import synchronize
+    from ugollm.tg.sampler import CANDIDATES, OUTPUT, PARAMS
+    from ugollm.tg.tokenizer import GGUFTokenizer
+    from ugollm.tg.upstream import _mapped
 
     # an input that is also one of a program's own buffers is copied to a staging buffer of its full size
     # (`CapturedJit.__call__`): for a region that copy would read unbacked pages. Refused before any call.
@@ -147,7 +147,7 @@ def main() -> int:
     CapturedJit.__call__ = checked
 
     start = time.perf_counter()
-    runner = UpstreamRunner(  # as `tinyllm.sessions.flash_serve` builds it, with the server's defaults
+    runner = UpstreamRunner(  # as `ugollm.sessions.flash_serve` builds it, with the server's defaults
         args.model,
         default_context(args.model),
         chunk=ARCH_CHUNK[arch],
@@ -178,12 +178,12 @@ def main() -> int:
     r1 = int(session._chain_rows) + 1
     print(f"K={K} drafts a cycle, verify of R={R} rows; the MTP block's catch-up over {r1} rows")
     tok = GGUFTokenizer(runner.kv)
-    root = Path(__file__).resolve().parent.parent / "src" / "tinyllm"
+    root = Path(__file__).resolve().parent.parent / "src" / "ugollm"
     prompts, following = [], []  # each session's prompt, and the tokens that follow it in its file
     if args.bench:  # batch_bench.py's requests, rendered as the server renders them
         import batch_bench
 
-        from tinyllm.frontend.template import ChatTemplate
+        from ugollm.frontend.template import ChatTemplate
 
         template = ChatTemplate(tok.chat_template, tok.bos_token, tok.eos_token)
         for i in range(args.sessions):

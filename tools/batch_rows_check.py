@@ -1,10 +1,10 @@
-"""The batched steps that `tinyllm serve --sessions N --batch` runs (`tinyllm.sessions.qwen4_batch_step.Batch`), on
+"""The batched steps that `ugollm serve --sessions N --batch` runs (`ugollm.sessions.qwen4_batch_step.Batch`), on
 Qwen4-35B-A3B: whether a row gives what any other row gives, over hundreds of steps of every program, and whether a
 session goes from batched steps to C1's draft-and-verify cycles and back with its host state in order.
 
     DEV=KFD+AMD uv run python tools/batch_rows_check.py <first shard> --programs DIR --batch-programs DIR2
 
-The runner is built and warmed up as `tinyllm serve` builds it, the sessions as `--sessions N` makes them, and the
+The runner is built and warmed up as `ugollm serve` builds it, the sessions as `--sessions N` makes them, and the
 batched programs as `--batch` builds them (loaded from --batch-programs, or captured and saved there).
 
 1. Rows alike: for each program of B rows, sessions 0 .. B-1 each take the same prompt (C1's prefill), then --steps
@@ -47,25 +47,25 @@ def main() -> int:
     ap.add_argument("--cycles", type=int, default=40, help="C1 cycles in each part of the back and forth")
     args = ap.parse_args()
 
-    from tinyllm import qwen4
+    from ugollm import qwen4
 
     if not qwen4.handles(args.model):
         raise SystemExit(f"{args.model} is not Qwen4-35B-A3B")
-    from tinyllm.qwen4 import serve as q4_serve
+    from ugollm.qwen4 import serve as q4_serve
 
     if q4_serve.BEAM:
         os.environ.setdefault("JITBEAM", str(q4_serve.BEAM))
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
-    from tinyllm.engine.sampling import Sampler, SamplingParams
-    from tinyllm.qwen4.runner import Qwen4Runner
-    from tinyllm.qwen4.tg.tokenizer import Qwen4Tokenizer
-    from tinyllm.runner.checkpoints import CHECKPOINTS
-    from tinyllm.sessions import qwen4 as s_qwen4
-    from tinyllm.sessions import qwen4_batch as qb
-    from tinyllm.sessions.qwen4_batch_step import Batch
-    from tinyllm.weights import gguf
+    from ugollm.engine.sampling import Sampler, SamplingParams
+    from ugollm.qwen4.runner import Qwen4Runner
+    from ugollm.qwen4.tg.tokenizer import Qwen4Tokenizer
+    from ugollm.runner.checkpoints import CHECKPOINTS
+    from ugollm.sessions import qwen4 as s_qwen4
+    from ugollm.sessions import qwen4_batch as qb
+    from ugollm.sessions.qwen4_batch_step import Batch
+    from ugollm.weights import gguf
 
     kv = gguf.read(args.model, header_only=True).kv
     start = time.perf_counter()
@@ -101,7 +101,7 @@ def main() -> int:
     )
 
     tok = Qwen4Tokenizer(runner.kv)
-    text = (Path(__file__).resolve().parent.parent / "src" / "tinyllm" / "tg" / "upstream.py").read_text()
+    text = (Path(__file__).resolve().parent.parent / "src" / "ugollm" / "tg" / "upstream.py").read_text()
     prompt = tok.encode(text[: args.chars])
     call, kpool = runner.chunk, None
     for b in session.model.blk:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The DeltaNet block's fused prefill path (tinyllm.tg.kernels.deltafuse) against tinygrad's own.
+"""The DeltaNet block's fused prefill path (ugollm.tg.kernels.deltafuse) against tinygrad's own.
 
     DEV=KFD+AMD uv run python tools/deltanet_check.py <model.gguf> [--tokens 256] [--blocks 2]
 
@@ -8,7 +8,7 @@ state, both paths compute a prefill call at position 0 (where the state is reset
 block's output, the recurrent state and the convolution state after the call must agree to rounding: the fused
 kernels sum the convolution's taps and the norms in another order than tinygrad's generic kernels, nothing more.
 
-Then the same for a padded call (`tinyllm.tg.speculative.padded`): rows past `real` are padding, and the state
+Then the same for a padded call (`ugollm.tg.speculative.padded`): rows past `real` are padding, and the state
 after row `mid` - 1 is kept. The fused path is compared with the padded path on tinygrad's kernels and the scan in
 tinygrad's layout, including the kept state.
 
@@ -35,17 +35,17 @@ def main() -> int:
     args = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
 
-    from tinyllm.tg import Tensor, UOp, default_device  # chooses the device, before anything imports tinygrad
-    from tinyllm.tg import speculative as spec
-    from tinyllm.tg.kernels import deltafuse, deltanet
-    from tinyllm.tg.upstream import SMALL_CHUNK, GatedDeltaNetBlock, UpstreamSession
+    from ugollm.tg import Tensor, UOp, default_device  # chooses the device, before anything imports tinygrad
+    from ugollm.tg import speculative as spec
+    from ugollm.tg.kernels import deltafuse, deltanet
+    from ugollm.tg.upstream import SMALL_CHUNK, GatedDeltaNetBlock, UpstreamSession
 
     s = UpstreamSession(Path(args.model).expanduser(), 4096, rows=1, chunk=2048)
     model, cfg = s.model, s.model.config
     blocks = [b for b in model.blk if isinstance(b, GatedDeltaNetBlock)]
     if not blocks:
         raise SystemExit("the model has no DeltaNet blocks")
-    spec.recurrent_blocks(model)  # the padded path lives on tinyllm's block class
+    spec.recurrent_blocks(model)  # the padded path lives on ugollm's block class
     picked = [blocks[i * (len(blocks) - 1) // max(args.blocks - 1, 1)] for i in range(min(args.blocks, len(blocks)))]
     T, rng = args.tokens, np.random.default_rng(0)
     variable = UOp.variable("start_pos", 0, int(model.max_context) - 1)
@@ -102,7 +102,7 @@ def main() -> int:
                 ("kept convolution state", 4),
             ):
                 check(f"{name}: {label}", got[i], want[i], STATE)
-    print(f"tinyllm deltanet check: {failures} failure(s)")
+    print(f"ugollm deltanet check: {failures} failure(s)")
     return 1 if failures else 0
 
 

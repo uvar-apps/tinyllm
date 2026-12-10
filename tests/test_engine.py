@@ -10,8 +10,8 @@ from collections.abc import Iterator
 import pytest
 from fakes import CountingRunner, DeviceCountingRunner, SpecCountingRunner
 
-from tinyllm.engine.core import Engine, EngineRequest, Event, FinishEvent, TokenEvent
-from tinyllm.engine.sampling import SamplingParams
+from ugollm.engine.core import Engine, EngineRequest, Event, FinishEvent, TokenEvent
+from ugollm.engine.sampling import SamplingParams
 
 GREEDY = SamplingParams(temperature=0)
 
@@ -130,7 +130,7 @@ def test_a_failing_request_does_not_stop_the_engine() -> None:
     thread.join(5)
     assert failed.reason == "error" and "device fault" in (failed.error or "")
     assert tokens == [2, 3] and done.reason == "length"
-    assert eng.metrics.finished["error"] == 1 and "tinyllm_requests_finished_total" in eng.metrics.render()
+    assert eng.metrics.finished["error"] == 1 and "ugollm_requests_finished_total" in eng.metrics.render()
 
 
 def test_late_cancels_are_forgotten(engine: Engine) -> None:
@@ -264,8 +264,8 @@ def test_latency_and_decode_metrics(engine: Engine) -> None:
         "time_per_output_token_seconds",
         "inter_token_latency_seconds",
     ):
-        assert f"tinyllm_{name}_count 1" in text or f"tinyllm_{name}_count 4" in text, name
-    assert 'tinyllm_inter_token_latency_seconds_bucket{le="+Inf"} 4' in text
+        assert f"ugollm_{name}_count 1" in text or f"ugollm_{name}_count 4" in text, name
+    assert 'ugollm_inter_token_latency_seconds_bucket{le="+Inf"} 4' in text
 
 
 def test_a_request_that_never_started_records_only_its_wait(engine: Engine) -> None:
@@ -281,7 +281,7 @@ def test_a_request_that_never_started_records_only_its_wait(engine: Engine) -> N
 
 
 def test_histograms_take_their_own_buckets() -> None:
-    from tinyllm.engine.metrics import TOKEN_BUCKETS, Histogram
+    from ugollm.engine.metrics import TOKEN_BUCKETS, Histogram
 
     h = Histogram(TOKEN_BUCKETS)
     for value in (0.0005, 0.04, 5.0):

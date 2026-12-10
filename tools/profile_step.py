@@ -8,7 +8,7 @@
 Runs the model in a child process with tinygrad's DEBUG=2, which times every kernel on the device.
 The model is warmed past JIT capture, then one call is marked and its kernels are grouped by name.
 Times include the synchronisation DEBUG=2 adds after each kernel, so the total is larger than a
-normal step; use the shares to find where time goes and `tinyllm bench` for absolute speed.
+normal step; use the shares to find where time goes and `ugollm bench` for absolute speed.
 
 Kernel names: `linear_<type>` and `moe_<type>` are tinygrad's packed-weight kernels, `*_f16_wmma`
 their matrix-core prefill variants, `linear_f16_gemv` the small dense kernel, `flash_*` and
@@ -27,33 +27,33 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-MARK_START, MARK_END = "=== TINYLLM PROFILE START", "=== TINYLLM PROFILE END"
+MARK_START, MARK_END = "=== UGOLLM PROFILE START", "=== UGOLLM PROFILE END"
 _LINE = re.compile(r"^\*\*\* \S+\s+\d+ (?P<name>.+?)\s+arg\s+\d+ mem\s+[\d.]+ GB tm\s+(?P<t>[\d.]+)(?P<unit>us|ms|s)/")
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _SCALE = {"us": 1e-6, "ms": 1e-3, "s": 1.0}
 
 CHILD = r"""
 import ast, importlib, sys
-from tinyllm import device
+from ugollm import device
 device.configure("amd")
-from tinyllm.tg.upstream import UpstreamSession
+from ugollm.tg.upstream import UpstreamSession
 path, rows, kind, chunk, context = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
 max_context = int(sys.argv[6]) or context + 2048
-for setting in sys.argv[7:]:  # module.NAME=value, applied to tinyllm.tg.kernels.<module>
+for setting in sys.argv[7:]:  # module.NAME=value, applied to ugollm.tg.kernels.<module>
     target, value = setting.split("=", 1)
     module, name = target.rsplit(".", 1)
-    setattr(importlib.import_module(f"tinyllm.tg.kernels.{module}"), name, ast.literal_eval(value))
+    setattr(importlib.import_module(f"ugollm.tg.kernels.{module}"), name, ast.literal_eval(value))
 import os
 k = int(kind[len("speculate"):] or 3) if kind.startswith("speculate") else 0
-drafter = os.environ.get("TINYLLM_PROFILE_DRAFTER") or None  # a DFlash2 GGUF; the MTP block otherwise
+drafter = os.environ.get("UGOLLM_PROFILE_DRAFTER") or None  # a DFlash2 GGUF; the MTP block otherwise
 logits = bool(k) or kind in ("logits", "sampled")
-mtp = None  # the MTP block's own GGUF, found as `tinyllm serve` finds it, for a model that does not carry it
+mtp = None  # the MTP block's own GGUF, found as `ugollm serve` finds it, for a model that does not carry it
 if k and not drafter:
     from pathlib import Path
-    from tinyllm.server.serve import find_mtp, has_mtp
+    from ugollm.server.serve import find_mtp, has_mtp
     mtp = None if has_mtp(Path(path)) else find_mtp(Path(path))
-extend = int(os.environ.get("TINYLLM_PROFILE_EXTEND") or 0)  # drafts a sure chain continues by, as the server
-verify = int(os.environ.get("TINYLLM_PROFILE_VERIFY") or 0) or None  # the cycle's verified drafts, forced
+extend = int(os.environ.get("UGOLLM_PROFILE_EXTEND") or 0)  # drafts a sure chain continues by, as the server
+verify = int(os.environ.get("UGOLLM_PROFILE_VERIFY") or 0) or None  # the cycle's verified drafts, forced
 s = UpstreamSession(
     path, max_context, rows=rows, chunk=chunk, logits=logits, speculative=k, drafter=drafter, mtp_path=mtp,
     extend=extend,
@@ -63,8 +63,8 @@ def one():
     if kind == "logits": return s.step([1000] * rows)
     if kind == "sampled": return s.decode_sampled([1000], greedy)
     return s.step()
-text = os.environ.get("TINYLLM_PROFILE_TEXT")  # a text file: its tokens instead of the synthetic ids
-call = int(os.environ.get("TINYLLM_PROFILE_CALL") or chunk)  # tokens of the timed prefill call
+text = os.environ.get("UGOLLM_PROFILE_TEXT")  # a text file: its tokens instead of the synthetic ids
+call = int(os.environ.get("UGOLLM_PROFILE_CALL") or chunk)  # tokens of the timed prefill call
 if text:
     ids = s.tokenizer().encode(open(text).read())
     assert len(ids) >= context + call, f"{text} has {len(ids)} tokens, fewer than --context + the call"
@@ -155,19 +155,19 @@ def main() -> None:
     )
     args = ap.parse_args()
 
-    from tinyllm.weights.resolve import find_model
+    from ugollm.weights.resolve import find_model
 
     model = str(find_model(args.model))
     env = {**os.environ, "DEBUG": "2"}
     if args.source:  # DEBUG=4 also prints every kernel's source as it is compiled
         env["DEBUG"] = "4"
     if args.drafter:
-        env["TINYLLM_PROFILE_DRAFTER"] = os.path.expanduser(args.drafter)
+        env["UGOLLM_PROFILE_DRAFTER"] = os.path.expanduser(args.drafter)
     if args.text:
-        env["TINYLLM_PROFILE_TEXT"] = os.path.abspath(os.path.expanduser(args.text))
+        env["UGOLLM_PROFILE_TEXT"] = os.path.abspath(os.path.expanduser(args.text))
     if args.call:
-        env["TINYLLM_PROFILE_CALL"] = str(args.call)
-    env["TINYLLM_PROFILE_EXTEND"], env["TINYLLM_PROFILE_VERIFY"] = str(args.extend), str(args.verify)
+        env["UGOLLM_PROFILE_CALL"] = str(args.call)
+    env["UGOLLM_PROFILE_EXTEND"], env["UGOLLM_PROFILE_VERIFY"] = str(args.extend), str(args.verify)
     cmd = [sys.executable, "-c", CHILD, model, str(args.rows), args.kind, str(args.chunk), str(args.context)]
     cmd += [str(args.max_context), *args.set]
     proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=1800)

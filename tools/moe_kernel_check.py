@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Correctness and speed of tinyllm's Q5_0/Q5_1/Q2_0 expert kernels on the GPU, on Qwen3.8-Flash-Next shapes.
+"""Correctness and speed of ugollm's Q5_0/Q5_1/Q2_0 expert kernels on the GPU, on Qwen3.8-Flash-Next shapes.
 
     uv run python tools/moe_kernel_check.py                    # Q5_1, the down projection, 1, 4 and 32 tokens
     uv run python tools/moe_kernel_check.py --type q5_0
@@ -58,21 +58,21 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--type", choices=sorted(TYPES), default="q5_1")
     ap.add_argument("--quick", action="store_true")
-    ap.add_argument("--baseline", action="store_true", help="do not install tinyllm's kernels")
+    ap.add_argument("--baseline", action="store_true", help="do not install ugollm's kernels")
     ap.add_argument("--tokens", default="1,4,32")
     ap.add_argument("--slots", type=int, default=10)
     ap.add_argument("--iters", type=int, default=20)
     args = ap.parse_args()
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     from tinygrad.llm import gguf as tg_gguf
     from tinygrad.llm.kernels.amd import ExpertWeights
 
-    from tinyllm import tg
-    from tinyllm.tg import kernels
-    from tinyllm.tg.kernels import moe_small
+    from ugollm import tg
+    from ugollm.tg import kernels
+    from ugollm.tg.kernels import moe_small
 
     tg.set_polling_wait()
     moe_small.install_decoders()
@@ -110,7 +110,7 @@ def main() -> int:
                     got = jit(sel, x)
                     tg.synchronize()
                     times.append(time.perf_counter() - start)
-                path = "tinyllm" if layer.__dict__.get("_tinyllm_moe") else "tinygrad"
+                path = "ugollm" if layer.__dict__.get("_ugollm_moe") else "tinygrad"
                 xs = x_np.reshape(tokens, x_slots, in_f)
                 result = got.numpy().reshape(tokens, slots, out_f)
                 err = 0.0
@@ -119,13 +119,13 @@ def main() -> int:
                         row = xs[t, s if x_slots > 1 else 0][None]
                         xr = row.astype(np.float64)
                         we = w[sel_np[t, s]]
-                        if path == "tinyllm":
+                        if path == "ugollm":
                             ref, size = xr @ we.T, np.abs(xr) @ np.abs(we).T
                         else:  # tinygrad's path rounds the weights to fp16
                             wh = we.astype(np.float16).astype(np.float64)
                             ref, size = xr @ wh.T, np.abs(xr) @ np.abs(wh).T
                         err = np.maximum(err, float(np.max(np.abs(result[t, s] - ref[0]) / (size[0] + 1e-30))))
-                tol = 2e-5 if path == "tinyllm" else 2e-3
+                tol = 2e-5 if path == "ugollm" else 2e-3
                 ms = statistics.median(times) * 1e3
                 gbs = tokens * slots * out_f * in_f // elems * block_bytes / (ms / 1e3) / 1e9
                 bad = not err <= tol

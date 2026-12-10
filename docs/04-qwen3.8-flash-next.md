@@ -32,7 +32,7 @@ Two properties make it attractive on this machine:
 
 The pinned tinygrad already implements the architecture. On `UD-Q4_K_XL` it loads, fits in 76.9 GiB of GPU memory and writes correct text, but decodes at 6.9 tok/s, a quarter of Gufo's 28.3. It cannot load the current `UD-IQ4_XS`, which has Q2_0 tensors. The work is mostly kernels and session integration, not the model graph.
 
-After F1 (section 11) both files run in tinyllm's session and server:
+After F1 (section 11) both files run in ugollm's session and server:
 - **Decode:** 26.6 tok/s (`UD-Q4_K_XL`) and 29.3 (`UD-IQ4_XS`) with a 4,096-token context.
 - **Agreement:** llama.cpp b12675 picks the same most likely token at 93–96% of positions.
 - **What limits it now:** the sparse attention, which in tinygrad's generic path costs more as the context size and the position grow, and expert prefill.
@@ -89,7 +89,7 @@ The types in bold have no packed kernel in the pinned tinygrad (`kernels/amd_ggu
   - With `UD-IQ4_XS` the table fits in RAM next to the weights (61 + 27 GiB).
   - With `UD-Q4_K_XL` it competes for the remaining 30 GiB, and cold rows come from the SSD. Strata ships it that way; Gufo measured cold rows costing 2 to 4% of decode in a first run.
 
-**Servers at the native 262,144 context (2026-12-02).** Serving, `UD-IQ4_XS` holds 82.5 GiB of GPU memory (32.5 GiB of the 123 GB left); `UD-Q4_K_XL` holds 99.4 GiB at the end of its program build (11.7 GiB left). The first start of `UD-IQ4_XS` at this context ran the machine out of memory while building its programs: the kernel's OOM killer took the user's session services before tinyllm, whose GPU memory does not count as its own. Each program with more than one embedding lookup (any prefill call, a verify, the draft program's steps) held its own 2.4 GiB copy of the decoded IQ4_XS table: tinygrad decodes IQ4_XS through a codebook read, which its scheduler cannot fuse into the lookup's masked sum, so it writes the whole table out as float32 first. With the 25 programs that is about 40 GiB. Q8_0 tables (`UD-Q4_K_XL`) decode by arithmetic that fuses, so they never paid it. `tinyllm.tg.embedding.lookup` reads the tokens' packed rows first and decodes only those, with tinygrad's decoder: the same bits, and 6 ms rather than 27 ms for a lookup of 5 or 2,048 tokens outside a program. Each program now adds 0.2–0.8 GiB, in proportion to its rows. The warm-up also empties tinygrad's cache of freed buffers after each stage (5.4 GiB after the first prefill pass), which tinygrad itself empties only when an allocation fails, and on this APU that comes after the OOM killer.
+**Servers at the native 262,144 context (2026-12-02).** Serving, `UD-IQ4_XS` holds 82.5 GiB of GPU memory (32.5 GiB of the 123 GB left); `UD-Q4_K_XL` holds 99.4 GiB at the end of its program build (11.7 GiB left). The first start of `UD-IQ4_XS` at this context ran the machine out of memory while building its programs: the kernel's OOM killer took the user's session services before ugollm, whose GPU memory does not count as its own. Each program with more than one embedding lookup (any prefill call, a verify, the draft program's steps) held its own 2.4 GiB copy of the decoded IQ4_XS table: tinygrad decodes IQ4_XS through a codebook read, which its scheduler cannot fuse into the lookup's masked sum, so it writes the whole table out as float32 first. With the 25 programs that is about 40 GiB. Q8_0 tables (`UD-Q4_K_XL`) decode by arithmetic that fuses, so they never paid it. `ugollm.tg.embedding.lookup` reads the tokens' packed rows first and decodes only those, with tinygrad's decoder: the same bits, and 6 ms rather than 27 ms for a lookup of 5 or 2,048 tokens outside a program. Each program now adds 0.2–0.8 GiB, in proportion to its rows. The warm-up also empties tinygrad's cache of freed buffers after each stage (5.4 GiB after the first prefill pass), which tinygrad itself empties only when an allocation fails, and on this APU that comes after the OOM killer.
 
 ## 5. Cost of one decode token
 
@@ -119,8 +119,8 @@ The dense layers, not the experts, are most of it. `UD-IQ4_XS` reads about 5.4 G
 | Strata 0.1.40, `UD-IQ4_XS` | — | MTP and lookup, int8 KV: 53.8 at 8k, 51.4 at 128k | ~1,300 tok/s |
 | Strata 0.1.40, `UD-Q4_K_XL` | — | 52.6 at 8k, 43.3 at 128k | ~1,170 tok/s |
 | tinygrad (pinned, upstream code), `UD-Q4_K_XL` | 6.9 tok/s (4k context) | — | first token after 54 s, mostly compiling |
-| tinyllm after F1, `UD-Q4_K_XL` | 26.6 tok/s (4k context), 17.8 in the server (32k context) | — | 82–108 tok/s |
-| tinyllm after F1, `UD-IQ4_XS` | 31.6 tok/s (2k context) → 29.3 (4k) → 20.4 (32k) | — | — |
+| ugollm after F1, `UD-Q4_K_XL` | 26.6 tok/s (4k context), 17.8 in the server (32k context) | — | 82–108 tok/s |
+| ugollm after F1, `UD-IQ4_XS` | 31.6 tok/s (2k context) → 29.3 (4k) → 20.4 (32k) | — | — |
 
 Radiance (checked 2026-11-25) is not in the table:
 - **Different hardware:** its published Flash-Next numbers are on two Radeon AI PRO R9700 cards (gfx1201, about 5 times this machine's bandwidth together). One stream there takes 12.5 ms per decode step at about 2.4 accepted MTP tokens, 15.2 ms behind 178k of context. Prefill is about 6,700 tok/s on a 24k prompt. On one card, 4,096-token prefill steps run at 2,545 tok/s against 1,413 for 2,048-token steps.
@@ -177,16 +177,16 @@ That is 4,802 kernels and 70.8 ms of kernel time against 145 ms of wall time per
 
 Two upstream limits beyond speed:
 - **Attention reads the whole cache.** With an indexer mask, `TransformerBlock._attention` takes the generic attention path over the whole cache and masks the unselected positions. Decode cost then grows with context as for dense attention, and QSA's sparsity buys nothing.
-- **The n-gram rows are written only by `generate`.** tinyllm's sessions call the compiled programs directly, so every call path (prefill, decode, sampled decode, verify) must write them itself.
+- **The n-gram rows are written only by `generate`.** ugollm's sessions call the compiled programs directly, so every call path (prefill, decode, sampled decode, verify) must write them itself.
 
-## 8. What tinyllm needs
+## 8. What ugollm needs
 
 1. **Kernels for the missing expert types:** Q5_1 (`UD-Q4_K_XL`), Q5_0 and Q2_0 (`UD-IQ4_XS`). Expert down projections are 640 → 2,560, decode and prefill. Q2_0 also needs a decoder, since tinygrad has none.
 2. **Session support:**
    - n-gram row writes before every call;
    - logits and the GPU sampler over the gated-residual head;
    - the n-gram convolution state and the indexer's pooled keys in state checkpoints (prompt reuse);
-   - `tinyllm serve` picking the model up, including its chat template and tool calls.
+   - `ugollm serve` picking the model up, including its chat template and tool calls.
 3. **Sparse attention for decode:** gather each query's selected positions (at most 2,051) instead of masking the whole cache, and score the pooled keys with one kernel. This is what keeps decode flat with context. Done, for prefill too (section 13).
 4. **Decode speed toward the 6.3 GB floor:**
    - the dense Q8_0/Q6_K projections at one row;
@@ -206,7 +206,7 @@ Two upstream limits beyond speed:
 
 | Step | Work | Done when |
 |---|---|---|
-| F1. Correct and served (done, section 11) | Q5_1, Q5_0 and Q2_0 expert kernels (decode first, a correct prefill path); Q2_0 decoding; n-gram rows in every session call path; the model in `tinyllm serve` with its template; the llama.cpp b12675 oracle at short and long (> 2,051) contexts; goldens | Both files serve and agree with llama.cpp at the 27B's standard; `UD-Q4_K_XL` decodes at 20 tok/s or more |
+| F1. Correct and served (done, section 11) | Q5_1, Q5_0 and Q2_0 expert kernels (decode first, a correct prefill path); Q2_0 decoding; n-gram rows in every session call path; the model in `ugollm serve` with its template; the llama.cpp b12675 oracle at short and long (> 2,051) contexts; goldens | Both files serve and agree with llama.cpp at the 27B's standard; `UD-Q4_K_XL` decodes at 20 tok/s or more |
 | F2. Decode (the sparse attention done, section 13) | Experts at bandwidth; dense one-row projections; fused gated-residual mixers; the sparse decode attention; host overhead down | `UD-Q4_K_XL` 28 tok/s and `UD-IQ4_XS` 32 or more, within 5% from 4k to 128k |
 | F3. Prefill (in progress, section 14) | Grouped expert prefill on the matrix cores in passes of 2,048 tokens or more (section 6), QSA prefill, n-gram gathers with prefetch | 1,500 tok/s or more on a 16k prompt (Gufo 1,801, Strata about 1,200–1,300) |
 | F4. Speculative decoding (the MTP block and DFlash2 done, section 15) | Flash-Next MTP with a bit-exact verify; prompt lookup | Output identical to plain decoding (not met: equal up to rounding); 50 tok/s or more on code (met: 52–55; Strata 52.6 on `UD-Q4_K_XL`) |
@@ -234,14 +234,14 @@ After F1, for agent-style coding (long prompts, many turns), the order is:
 
 ### What was built
 
-- **Expert kernels for Q5_1, Q5_0 and Q2_0** (`tinyllm.tg.kernels.moe_small`, kernel name `moe`):
+- **Expert kernels for Q5_1, Q5_0 and Q2_0** (`ugollm.tg.kernels.moe_small`, kernel name `moe`):
   - Layout: tinygrad's decode-kernel layout (one wave per output and up to 1,024 inputs, one lane per group of 32 weights).
   - Arithmetic: each lane multiplies its 32 codes, as floats, by fp32 activations. A first version used tinygrad's int8 activations with `sudot4`. It ran at the same speed, so the version without activation rounding was kept: 1e-7 relative error against float64, where tinygrad's generic path, which rounds the weights to fp16, has 2–3e-7.
   - Speed: one token's down projection (10 experts of 2,560 × 640) takes 0.11 ms, against 0.85 ms on tinygrad's generic code. 32 tokens run at 211 GB/s (`tools/moe_kernel_check.py`).
   - Prefill goes through the same kernel, one row per token and expert, as tinygrad's own expert kernels do.
 - **Q2_0 decoding:** `moe_small.install_decoders` adds type 42 to tinygrad's GGUF reader and decoder when the session module is imported. It matches ggml's `dequantize_row_q2_0` exactly (`tests/test_kernels.py`).
 - **N-gram rows on every call path:** for this model only, the session keeps the ids it has fed and writes each call's rows before the call. This covers prefill chunks, decode with host-chosen tokens, decode with the GPU sampler, and sample mode, which uses the ids it read back. For now the model runs one row, without speculative decoding, and with state checkpoints off (F5).
-- **N-gram rows read from the file** (`tinyllm.tg.ngram.FileRows`):
+- **N-gram rows read from the file** (`ugollm.tg.ngram.FileRows`):
   - The problem: tinygrad copies rows out of its own mapping of the GGUF file, which `DiskDevice` sets up with `MADV_HUGEPAGE`. On this kernel and btrfs, a fault on a row not in the page cache then reads a large block of the file. A token's 16 rows of 90 bytes took 63–68 ms, twice a decode step.
   - The fix: `FileRows` reads from its own descriptor, opened with `POSIX_FADV_RANDOM`. A first pass of non-blocking reads (`preadv2` with `RWF_NOWAIT`, through ctypes) copies the cached rows in under a microsecond each. The rest go to 16 threads that read in parallel.
   - The result: 1.6 ms per token when the rows are cold (median under decode load), 0.03 ms when cached. On a file system without non-blocking reads (tmpfs) every row goes to the threads.
@@ -290,7 +290,7 @@ The cause is the indexer path:
   They reread each expert's weights for every token routed to it.
 - **32,768 context:** 1,098 ms. The extra 414 ms is the indexer's sort (three kernels of 233, 30 and 13 ms) and the masked attention (80 ms).
 
-**Server:** `tinyllm serve` loads `UD-Q4_K_XL` in 32 s and then compiles for 266 s. `tools/openai_sdk_check.py`:
+**Server:** `ugollm serve` loads `UD-Q4_K_XL` in 32 s and then compiles for 266 s. `tools/openai_sdk_check.py`:
 - **Pass:** streaming, reasoning on and off, stop sequences, seeds, a tool-call round trip and two clients at once.
 - **Fail, the speed check:**
   - decode 17.8 tok/s at the default 32,768 context (the indexer's cost above; short requests showed 17.3–19.7);
@@ -298,14 +298,14 @@ The cause is the indexer path:
 
 ### Correctness
 
-Greedy records captured on the GPU (`tests/golden/qwen3.8-flash-next-*.amd.json`; the six standard prompts plus a 3,128-token source file, past the 2,051 positions where QSA becomes sparse) and compared with llama.cpp b12675 on the CPU (`tinyllm oracle reference`):
+Greedy records captured on the GPU (`tests/golden/qwen3.8-flash-next-*.amd.json`; the six standard prompts plus a 3,128-token source file, past the 2,051 positions where QSA becomes sparse) and compared with llama.cpp b12675 on the CPU (`ugollm oracle reference`):
 
 | Run | Same top token as llama.cpp | Mean / max log-probability difference |
 |---|---|---|
-| `UD-Q4_K_XL`, tinyllm | 104 / 112 (92.9%) | 0.060 / 0.93 |
-| `UD-IQ4_XS`, tinyllm | 108 / 112 (96.4%) | 0.044 / 0.44 |
-| `UD-IQ4_XS`, tinygrad's own code (`TINYLLM_KERNELS=none`) | 107 / 112 (95.5%) | 0.035 / 0.55 |
-| `UD-IQ4_XS`, tinyllm without `moe` | 111 / 112 (99.1%) | 0.034 / 0.83 |
+| `UD-Q4_K_XL`, ugollm | 104 / 112 (92.9%) | 0.060 / 0.93 |
+| `UD-IQ4_XS`, ugollm | 108 / 112 (96.4%) | 0.044 / 0.44 |
+| `UD-IQ4_XS`, tinygrad's own code (`UGOLLM_KERNELS=none`) | 107 / 112 (95.5%) | 0.035 / 0.55 |
+| `UD-IQ4_XS`, ugollm without `moe` | 111 / 112 (99.1%) | 0.034 / 0.83 |
 | For comparison, Qwen3.8-27B `UD-Q4_K_XL` (doc 01, section 5.5) | 95 / 96 | 0.012 / 0.15 |
 
 In every run our token is in llama.cpp's top 8, and the tokenizers agree.
@@ -344,7 +344,7 @@ Greedy decoding of the palindrome prompt gives llama.cpp's exact tokens on both 
 
 ### The agent benchmark
 
-`tools/agent_bench.py` against `tinyllm serve` on `UD-Q4_K_XL`:
+`tools/agent_bench.py` against `ugollm serve` on `UD-Q4_K_XL`:
 - **Server:** 32,768 context, 8 checkpoints, 128-token chunks.
 - **Session:** eight steps, greedy with thinking on, 400 tokens per reply, the client not sending reasoning back.
 
@@ -398,7 +398,7 @@ A chat in Jan showed that reuse failed whenever a client sent another request be
 
 The checkpoints only described the sequence the state held. The title request replaced that sequence, so every checkpoint was dropped, and the next turn prefilled the whole conversation.
 
-What a side request really destroys is small: the recurrent state, which a checkpoint puts back, and the cache entries of its own positions (0 to about 580 here). The conversation's checkpoints and its cache entries past those positions are intact. So (`tinyllm.runner.checkpoints`):
+What a side request really destroys is small: the recurrent state, which a checkpoint puts back, and the cache entries of its own positions (0 to about 580 here). The conversation's checkpoints and its cache entries past those positions are intact. So (`ugollm.runner.checkpoints`):
 
 - **A checkpoint remembers the tokens it stands for** and matches any prompt that starts with them, whatever the state holds now.
 - **The runner records which token sequence wrote each cache position** (`Ownership`). A position serves a prompt only if that sequence agrees with the prompt up to it.
@@ -433,7 +433,7 @@ What is left in those waits is the speed of short calls: the 1,498 tokens ran at
 
 ### What was built
 
-`tinyllm.tg.kernels.qsa`, kernel name `qsa` (on by default). It takes over a QSA layer's attention (`TransformerBlock._attention` and `_indexer_mask`, and `Indexer._init_state` for one new cache) whenever the indexer selects, that is when the context exceeds 2,048, on gfx11. Below that tinygrad's own dense flash attention runs, as before. Four kernels, on Radiance's design (section 6):
+`ugollm.tg.kernels.qsa`, kernel name `qsa` (on by default). It takes over a QSA layer's attention (`TransformerBlock._attention` and `_indexer_mask`, and `Indexer._init_state` for one new cache) whenever the indexer selects, that is when the context exceeds 2,048, on gfx11. Below that tinygrad's own dense flash attention runs, as before. Four kernels, on Radiance's design (section 6):
 - **Block keys.** Each call recomputes the keys of the blocks its tokens fall in (the mean of 4 raw keys, RMSNorm, rotary at the block's start) into a cache of block keys: 128 floats per block, 4 MiB per layer at a 32,768 context. A block's key is final when its fourth token arrives. The cache is indexed by position, so it needs no checkpoint.
 - **Scores.** One thread per query and complete block of the live history, not of the configured context.
 - **Selection.** One workgroup per query, exact and linear: a 16-way search over the scores' float bits finds the 512th largest score in 8 passes (scores are sums of relus, never negative, so their bits order like their values). Then each thread counts its run of blocks above it and equal to it, a prefix sum places the runs, and the list is written in ascending order. Equal scores at the threshold are taken lowest block first. A query that sees at most 512 blocks takes them all without reading a score. The list ends with the query's incomplete block.
@@ -518,7 +518,7 @@ Starting point (F2): about 140 tok/s in the agent benchmark, 128-token chunks.
 
 ### What was built
 
-- **Grouped expert kernels** (`tinyllm.tg.kernels.moe_mm`, kernel name `moe_mm`): prefill calls of 32 tokens or more.
+- **Grouped expert kernels** (`ugollm.tg.kernels.moe_mm`, kernel name `moe_mm`): prefill calls of 32 tokens or more.
   - A route kernel sorts the (token, expert) pairs by expert.
   - Each expert's rows are cut into tiles of 64 rows plus one tile of 16, 32, 48 or 64 rows for the rest.
   - Each tile runs on the matrix cores with the expert's weights dequantized once for all its rows.
@@ -532,37 +532,37 @@ Starting point (F2): about 140 tok/s in the agent benchmark, 128-token chunks.
     - **Activations are staged in local memory** 32 inputs at a time. The local-memory writes, reads and barriers are C blocks whose barriers fence local memory only: tinygrad's own barrier waits for every global load in flight, which would wait for the prefetched weights.
     - **No instruction for matrix tiles a tile's rows don't reach.** A 16-row tile issues one matrix instruction per step where a full tile issues eight, so small experts take a 128-row kernel too: a matrix tile past the tile's rows issues nothing.
     - **Gate/up is two launches,** gate into an fp32 scratch buffer, then up with SwiGLU in its stores. A gate/up pair in one wave needs 128 accumulator registers and cannot also hold a block of weights.
-- **The residual mixer's norm and gates** (`tinyllm.tg.kernels.hc`, `hc`): one kernel per token reads the 4 × 2,560 streams once and writes the fp16 normalised streams (the down projection's input), each stream's 1 / rms and the inject gates. The mix rebuilds the fp32 normalised streams from those, as tinygrad's computes them.
-- **A tiled matrix-core kernel for Q8_0 and Q6_K** (`tinyllm.tg.kernels.gemm`): calls of whole 128-row blocks.
+- **The residual mixer's norm and gates** (`ugollm.tg.kernels.hc`, `hc`): one kernel per token reads the 4 × 2,560 streams once and writes the fp16 normalised streams (the down projection's input), each stream's 1 / rms and the inject gates. The mix rebuilds the fp32 normalised streams from those, as tinygrad's computes them.
+- **A tiled matrix-core kernel for Q8_0 and Q6_K** (`ugollm.tg.kernels.gemm`): calls of whole 128-row blocks.
   - A workgroup of 8 waves computes 256 rows × 128 outputs, each wave a 64 × 64 tile.
   - Each step stages 32 inputs of activations and dequantized weights in local memory, shared by all waves.
   - Split-K for narrow layers.
   - Per layer at 2,048 rows: 29–30 TFLOPS against about 20 for the per-wave loop, on the 27B's shapes (`tools/prefill_kernel_check.py`).
-  - It also takes the 27B's 128-token calls, where it is neutral (`tinyllm bench --chunk 128 --prefill 2048`, tiled against per-wave). Q8_0: 362.9 against 364.9 tok/s. `UD-Q4_K_XL`: 358.1 against 361.8. At 128 rows it needs split-K, and summing the splits costs 46 of the pass's 342 ms of kernel time.
+  - It also takes the 27B's 128-token calls, where it is neutral (`ugollm bench --chunk 128 --prefill 2048`, tiled against per-wave). Q8_0: 362.9 against 364.9 tok/s. `UD-Q4_K_XL`: 358.1 against 361.8. At 128 rows it needs split-K, and summing the splits costs 46 of the pass's 342 ms of kernel time.
 - **Grouped sparse attention** (`qsa`, prefill calls of 64 rows or more). Groups of 4 consecutive rows share their keys. A union kernel merges the group's 4 lists and records, per block, which rows listed it. The attention kernel runs the group's 48 queries (4 rows × 12 query heads per KV head, three matrix tiles, no padding) over the union, gathering each 32-key tile once and masking each key by its row's mark and position. It normalises in place, so no combine kernel runs. The one-row kernel had all 4 waves compute the same scores: 160 matrix operations per row and tile where 64 are needed.
   - The union for any context (2026-11-28). As first written it kept one mark per 4-position block of the whole configured cache in local memory, capped at 60 KiB, so only contexts up to about 61,000 tokens took the grouped kernel; larger ones fell back to the one-row kernel, and section 13's claim that prefill does not depend on the context size no longer held. The lists are ascending and name each block once, so the union is now a merge of 4 sorted lists of at most 513 entries: a block belongs to the first list that holds it, and an entry's place is the number of distinct blocks below it, counted per list by a binary search and a prefix sum of owned entries. Its local memory (32 KiB) is set by the lists' length, and its work no longer grows with the position. No store is gated: tinygrad simplifies a gated store under its gate, and with the prefix sums in the addresses it copied the whole scan once per gate (positions past a list's end hold a sentinel instead, and write the union's length). `tools/qsa_check.py` checks the unions against numpy, `--context 262144` at the model's full context. 16,384 tokens of code (`UD-Q4_K_XL`, 2,048-token calls):
     - At a 32,768 context the old and new unions give bit-identical logits, at 1,270 tok/s both.
     - At 262,144 the old code's one-row fallback ran 1,156 tok/s and the merge runs 1,261.
     - With BEAM off, every call's logits at 262,144 are bit-identical to those at 32,768. With `JITBEAM=2` the last logits differ by up to 0.53 (same top token). The likely cause, not checked kernel by kernel: BEAM's choices are cached by kernel shape, so the kernels whose shapes hold the cache length are searched again and may sum in another order.
     - Prefill still slows with position, a cause not yet profiled: the 16,384-token calls climb from about 1,500 to 1,660 ms, and the server ran a 166,705-token prompt at 943 tok/s.
-    - `tinyllm serve` now defaults this model to the context its file states, 262,144 (`serve.ARCH_NATIVE_CTX`; other models keep 32,768). The full cache takes about 7 GiB more than 32,768.
+    - `ugollm serve` now defaults this model to the context its file states, 262,144 (`serve.ARCH_NATIVE_CTX`; other models keep 32,768). The full cache takes about 7 GiB more than 32,768.
   - Each query tile has a pair of waves that split the 256 output dimensions. Since 2026-11-26 they also split each key tile's scores, 16 keys each, instead of both computing all 32. They exchange their rows' maxima through local memory (one more barrier per tile) and share one probability tile. Their partial row sums travel with it, at the barrier before the value product. That is a third fewer matrix operations. 16,384 tokens of code: 861 → 878 tok/s, the later calls about 60 ms faster.
 - **The residual mix in the up projection's stores** (`gemm.mix_linear`). The tiled gemm gives each wave's four 16-output tiles the same 16 dimensions of the four streams. Its stores then form mean(sigmoid(up) × stream / rms × weight), and the 2,048 × 10,240 fp32 up-projection output is never written. Logits are bit-identical. 16,384 tokens of code: 780 → 795 tok/s.
 - **fp16 expert outputs** (`moe_mm.HALF_DOWN`). The down projection writes its 2,048 × 10 × 2,560 outputs in fp16 instead of fp32, and the weighted sum over each token's experts reads them back in fp32. Calls are about 100 ms faster (16,384 tokens of code: 1,822–2,053 against 1,921–2,151 ms). On 2,600 tokens of code the last logits move by at most 0.80 (mean 0.11). A control that only changes the call size moves them by 0.93 (mean 0.13).
-- **The n-gram rows off the critical path** (`tinyllm.tg.ngram`, `UpstreamSession._prefetch_ple`). Before each prefill call the host computes and copies 16 table rows per token. That took up to 3.7 s of a 16,384-token prompt. Three changes:
+- **The n-gram rows off the critical path** (`ugollm.tg.ngram`, `UpstreamSession._prefetch_ple`). Before each prefill call the host computes and copies 16 table rows per token. That took up to 3.7 s of a 16,384-token prompt. Three changes:
   - **Written ahead.** A background thread writes the next call's rows while the current call runs. The host table has a slot per position, so the running call's rows are not touched.
   - **Gathered from a mapping.** numpy gathers the rows from a mapping of the file (MADV_RANDOM, no huge pages), split over a thread pool so that page faults read from the NVMe in parallel. The old reader made one `preadv2` call per row from Python.
   - **Hashed in numpy** (`row_ids`). tinygrad's `write_rows` builds Python lists per position. Inside a model process the collector then walks millions of objects: 999 ms for 2,048 positions, against 4.7 ms in an empty process. The numpy version takes 0.2 ms and gives the same rows, checked against `write_rows`.
 
   Time outside the calls on 16,384 tokens of code went from 3.0–3.3 s to 0.02 s, with bit-identical logits. With the server's wait (`yield`, which releases the interpreter lock) the prompt runs at 1,016 tok/s.
 - **The router** (F32 in the file, rounded to fp16 by tinygrad's loader) takes the matrix cores in prefill (`dense_mm`, F32 words): 0.94 ms at 2,048 rows against 4.2 ms on tinygrad's one-row kernel. Since 2026-11-28 its large calls run on the tiled kernel ("The expert router on kernels of its own", below).
-- **Prefill passes of 2,048 tokens** (`tinyllm serve` default for this model).
+- **Prefill passes of 2,048 tokens** (`ugollm serve` default for this model).
   - A third program for calls of at most 256 tokens.
   - The prompt's last call starts at its last multiple of 256, so the checkpoint before it lies close to the prompt's end. The checkpoint is also on a grid every request shares: a request that resumes there makes the same calls as the one that took it. A first version that started the last call 256 tokens before the end made a replayed request diverge (`tools/checkpoint_check.py`).
   - In a symbolic chunk, the matrix-core kernels skip the blocks of padding rows (bit-identical logits with and without).
   - The sparse attention skips its padding rows.
 - **BEAM search for tinygrad's generic kernels** (`--beam`, default 2 for this model). It runs at the first start (573 s against 156 s to compile) and is cached on disk after.
-- **The DeltaNet block on kernels of its own** (2026-11-27; `tinyllm.tg.kernels.deltafuse` and `deltanet.gated_delta_rows`). Fixed-length calls of 32 rows or more, on any model with this block (the 27B too).
+- **The DeltaNet block on kernels of its own** (2026-11-27; `ugollm.tg.kernels.deltafuse` and `deltanet.gated_delta_rows`). Fixed-length calls of 32 rows or more, on any model with this block (the 27B too).
   - **Around the scan, three kernels** (`delta_qk`, `delta_v`, `delta_out`). tinygrad builds the convolution's window, sums its taps, applies SiLU, splits the result into queries, keys and values, normalises queries and keys, repeats them for the value heads that share them, transposes all three, and after the scan normalises and gates the outputs. That is about ten generic kernels, each a pass over the call's data: about 147 ms a call, as much as the scan. The three kernels read the projection's output once and write what the scan reads: 54 ms (output norm and gate 23, values 18, queries and keys 13).
   - **Queries and keys once per key head.** The scan reads head h modulo the key heads, where tinygrad wrote a copy per value head.
   - **The scan with a state row on four lanes** (`gated_delta_span4`). tinygrad's layout spreads a row over all 32 lanes, four values a lane. Each of a row's two dot products is then summed across the wave, five swizzles and five adds: 80 of the about 170 vector operations per token for a wave of four rows. With a row on four lanes, a lane sums 32 products itself and the row's sum takes two swizzles, and a wave holds eight rows. That is about 21 operations per row and token against 42: 150 → 101 ms a call.
@@ -577,7 +577,7 @@ Starting point (F2): about 140 tok/s in the agent benchmark, 128-token chunks.
   - **A range used through `//` and `%`.** The norm kernel had one range of 256 threads and took the wave as `tid // 32`. When its stores began to use `tid % 32` too, tinygrad split the range into two hardware dimensions, 8 by 32. A hardware wave was then 4 lanes of each of 8 of the kernel's "waves", and its sums across a wave mixed them: 1 / rms wrong by up to 0.3, logits by 17. The timed run with that bug looked like a clean result (1,159–1,168 tok/s); only the comparison of its logits showed it. The kernel now declares the lane as a `WARP` range and the wave as a `LOCAL` one, as the matrix kernels do.
 - **The expert router on kernels of its own** (2026-11-28). Besides the experts themselves, an FFN block computes the router's matrix product (2,560 → 512, F32 weights), chooses 10 experts a token with their weights, and builds the tables that group the 20,480 token–expert pairs by expert. In the profile of a 2,048-token call these took 44, 31 and 19 ms.
   - **The matrix product on the tiled kernel** (`gemm`, type F32). A thread reads 16 fp32 weights and rounds them to fp16 as tinygrad's loader does. Calls of whole 128-row blocks go there; smaller ones keep the per-wave loop (`densemm`). It runs unsplit and gives the per-wave loop's logits bit for bit.
-  - **Selection in one kernel** (`tinyllm.tg.kernels.moe_select`; calls of 128 rows or more with a fixed number of rows). tinygrad's `pairwise_topk` ranks every logit of a row against the 511 others, and the gather and softmax that follow are two more generic kernels. Here a wave takes a row. Each lane holds 16 logits as integer keys that order as the floats do, and ten rounds each take the wave's largest remaining key, the lowest index first among equal ones: `pairwise_topk`'s order. The kernel also writes the softmax over the selected logits. 0.07 ms against 0.61 (`tools/moe_route_check.py --time`).
+  - **Selection in one kernel** (`ugollm.tg.kernels.moe_select`; calls of 128 rows or more with a fixed number of rows). tinygrad's `pairwise_topk` ranks every logit of a row against the 511 others, and the gather and softmax that follow are two more generic kernels. Here a wave takes a row. Each lane holds 16 logits as integer keys that order as the floats do, and ten rounds each take the wave's largest remaining key, the lowest index first among equal ones: `pairwise_topk`'s order. The kernel also writes the softmax over the selected logits. 0.07 ms against 0.61 (`tools/moe_route_check.py --time`).
   - **Routing tables in chunks** (`moe_mm.route`; calls of 2,048 pairs or more). The table kernel was one workgroup, so it ran on one compute unit: every expert's thread read all the pairs twice. Now a first kernel counts each chunk of 512 pairs per expert, a workgroup per chunk, and the table kernel runs a workgroup per chunk too, each placing its own pairs after those of the chunks before. 0.06 ms against 0.62, the same tables.
   - **One fp16 copy of the block's input.** By the kernel counts, the experts converted the block's fp32 input to fp16 for themselves, and the router and the shared expert shared a second conversion. All now read one copy (`moe_mm._shares_input`), handed to each reader in the shape it uses: asked for a contiguous tensor, tinygrad copies a reshaped one again even when it already is contiguous.
   - **Per call** (profile, complete kernel lists): 1,621 → 1,541 ms in 2,696 → 2,504 kernels. Selection 31.1 → 2.7 ms, routing tables 19.3 → 1.9, the elementwise kernels of the input's size (the conversions among them) 16.2 → 13.7 in 144 → 96 calls. The router's product with the shared expert's gate and up, which the profile now times together (next point): 58.6 → 33.4.
@@ -600,7 +600,7 @@ Starting point (F2): about 140 tok/s in the agent benchmark, 128-token chunks.
   - `tools/delta_scan_check.py` (no model) compares every layout of the scan with the recurrence in float64: outputs and state agree to 2e-7 of the largest value, with shared key heads or not, from position 0 and from a later one, and with the state kept at a row inside the call.
   - `tools/deltanet_check.py` compares the block's path on these kernels with tinygrad's, on the model's own blocks with random inputs and states: outputs to 1.6e-4 (they pass through fp16), the recurrent state to 1.5e-6, the convolution state bit for bit, the kept states of a padded call included.
   - In the model, the last logits of the 16,384-token prompt move by 0.80 with the three kernels and by 0.64 more with the scan, the top token unchanged. A control that only changes the call size moves them by 0.93.
-  - **The stored records** (`tests/golden/*.amd.json`) prefill in 32-token calls, which these kernels take, so every record moved: by 0.04 logits on the 27B's BF16 file, 0.14 to 0.43 on its quantized files, 0.2 on the small model, against a tolerance of 0.02 between runs on one device. The quantized files move more, probably because decoding quantizes their activations to 8 bits, which turns a last-bit difference into a visible one (not checked further). No file of the 27B or the small model changed a token. Each record was captured again and both captures compared with llama.cpp (`tinyllm oracle reference`, 96 positions per file):
+  - **The stored records** (`tests/golden/*.amd.json`) prefill in 32-token calls, which these kernels take, so every record moved: by 0.04 logits on the 27B's BF16 file, 0.14 to 0.43 on its quantized files, 0.2 on the small model, against a tolerance of 0.02 between runs on one device. The quantized files move more, probably because decoding quantizes their activations to 8 bits, which turns a last-bit difference into a visible one (not checked further). No file of the 27B or the small model changed a token. Each record was captured again and both captures compared with llama.cpp (`ugollm oracle reference`, 96 positions per file):
 
     | File | Same top token, before and after | Mean / max log-probability difference before | After |
     |---|---|---|---|
@@ -681,18 +681,18 @@ The same pass of `UD-IQ4_XS`:
 At 128-token chunks the pass was 717 ms for 128 tokens, 11.6 times as long per token. Experts at 2,048 rows against the one-row kernels, one call at the model's shapes (`tools/moe_mm_check.py`): Q4_K gate 5.0 against 83.5 ms, Q5_1 down 7.1 against 110.5 ms.
 
 Wall clock, `UD-Q4_K_XL`, 2,048-token calls:
-- `tinyllm bench --chunk 2048 --prefill 10240 --ctx 24576` (positions 0 to 20k): 2,362 ms per call, 867 tok/s, before the grouped attention.
-- **16,384 tokens of code** (tinyllm's sources; a scratch script timing each call and checking the last logits are finite): grouped attention and fused mix 795–797 tok/s, calls 2,096 → 2,400 ms. One-row attention: 773 tok/s, calls 2,198 → 2,486 ms.
+- `ugollm bench --chunk 2048 --prefill 10240 --ctx 24576` (positions 0 to 20k): 2,362 ms per call, 867 tok/s, before the grouped attention.
+- **16,384 tokens of code** (ugollm's sources; a scratch script timing each call and checking the last logits are finite): grouped attention and fused mix 795–797 tok/s, calls 2,096 → 2,400 ms. One-row attention: 773 tok/s, calls 2,198 → 2,486 ms.
 - **The same with the block expert kernel: 861 tok/s,** calls 1,911 → 2,212 ms, the same last-row top token. With the key-split grouped attention too: **878 tok/s**, calls 1,921 → 2,151 ms. With fp16 expert outputs and the n-gram rows off the critical path, measured with the server's wait mode: **1,016 tok/s**, calls 1,810 → 2,076 ms, 0.02 s outside the calls. `UD-IQ4_XS`, the same prompt: 995 tok/s, calls 1,863 → 2,119 ms.
 - **With the DeltaNet kernels** (2026-11-27, the same prompt and wait mode, two timed runs per setting, one process after the other): 1,010–1,013 tok/s before, 1,058–1,061 with the three kernels around the scan, **1,089 tok/s** with the scan's rows on four lanes too. Calls 1,760 → 1,932 ms (before: 1,900 → 2,076).
 - **With activations by tile** (2026-11-28, the same prompt, two timed runs per setting): rows as before 1,067–1,078 tok/s; tiles with the rows' splits 1,127; tiles and the new splits **1,166–1,173 tok/s**, calls 1,624 → 1,799 ms.
 - **The server with the DeltaNet kernels** (one run each, my own instance): in the agent benchmark a step with about 1,310 new tokens, one call padded to 1,536, waits 1.71–1.72 s for its first token, and a step with about 1,550, padded to 1,792, waits 1.89–1.92 s. Before: 1.89–1.91 s (1,514–1,533 new tokens) and 2.11–2.12 s. The first step's 4,402 tokens: 4.88 → 4.58 s. The SDK check's 6,412-token prompt: 968 → 1,045 tok/s, first token 6.62 → 6.14 s.
 - **With the router's kernels** (2026-11-28, the same prompt, two timed runs per setting, one process after the other): as before 1,171–1,175 tok/s (calls of 1,743–1,749 ms on average); the router's product on the tiled kernel 1,187–1,190; with the selection kernel 1,206–1,210; with the tables in chunks 1,229–1,231; with one fp16 copy **1,234–1,235 tok/s** (1,659–1,660 ms, calls from 1,537 to 1,708).
-- **The server with activations by tile** (2026-11-28, one run, my own instance): in the agent benchmark a step with about 1,400 new tokens, one call padded to 1,536, waits 1.56–1.65 s for its first token, and a step with about 1,600, padded to 1,792, waits 1.74–1.78 s (the day before 1.71–1.72 and 1.89–1.92 s). The first step's 4,402 tokens: 4.58 → 4.18 s. The SDK check's 6,412-token prompt: 1,045 → 1,141 tok/s, first token 6.14 → 5.62 s. The 27B's Q8_0 file, whose output projection takes tiles in blocks of 128 rows, is unchanged: 372.5 tok/s (`tinyllm bench --chunk 128 --prefill 2048`).
+- **The server with activations by tile** (2026-11-28, one run, my own instance): in the agent benchmark a step with about 1,400 new tokens, one call padded to 1,536, waits 1.56–1.65 s for its first token, and a step with about 1,600, padded to 1,792, waits 1.74–1.78 s (the day before 1.71–1.72 and 1.89–1.92 s). The first step's 4,402 tokens: 4.58 → 4.18 s. The SDK check's 6,412-token prompt: 1,045 → 1,141 tok/s, first token 6.14 → 5.62 s. The 27B's Q8_0 file, whose output projection takes tiles in blocks of 128 rows, is unchanged: 372.5 tok/s (`ugollm bench --chunk 128 --prefill 2048`).
 - **With the mixer on fewer bytes** (2026-11-28, the same prompt, two timed runs per setting, one process after the other): as before 1,222–1,231 tok/s (1,663–1,676 ms a call), now **1,263 tok/s** in both runs (1,621 ms, calls from 1,502 to 1,672).
 - **The server with the router's kernels** (2026-11-28, one run, my own instance): in the agent benchmark a step with about 1,310 new tokens, one call padded to 1,536, waits 1.49–1.52 s for its first token, and a step with about 1,550, padded to 1,792, waits 1.67–1.69 s (earlier that day 1.56–1.65 and 1.74–1.78 s). The first step's 4,402 tokens: 4.18 → 3.95 s. The SDK check's 6,412-token prompt: 1,141 → 1,199 tok/s, first token 5.62 → 5.35 s. The start that rebuilt the programs was ready after 860 s, the next one after 60 s with its 33 programs loaded. The 27B has no layer these kernels take (its only two-dimensional F32 tensors are the DeltaNet convolutions), and its golden records pass unchanged.
 - **The server with the mixer on fewer bytes** (2026-11-28, one run, my own instance): the SDK check's 6,412-token prompt 1,199 → 1,220 tok/s, first token 5.35 → 5.26 s. In the agent benchmark the first step's 4,402 tokens wait 3.88 s instead of 3.95; the steps with one padded call are within the run-to-run spread (1.51 s for about 1,310 new tokens, 1.66–1.68 s for about 1,550). The start that rebuilt the programs was ready after 820 s.
-- **The 27B with the DeltaNet kernels** (`tinyllm bench --chunk 128 --prefill 2048`, two runs per setting, `TINYLLM_KERNELS` without and with `delta`): `UD-Q4_K_XL` 355–359 → 372–373 tok/s, Q8_0 364–365 → 373–374. Decode is unchanged (12.44 and 7.94 tok/s): the kernels take prefill calls only.
+- **The 27B with the DeltaNet kernels** (`ugollm bench --chunk 128 --prefill 2048`, two runs per setting, `UGOLLM_KERNELS` without and with `delta`): `UD-Q4_K_XL` 355–359 → 372–373 tok/s, Q8_0 364–365 → 373–374. Decode is unchanged (12.44 and 7.94 tok/s): the kernels take prefill calls only.
 - The timed text is frozen since 2026-11-26 (a copy of the sources and tools of that day), so that source edits do not change the prompt. Host time varies with the page cache: the n-gram table (28.8 GB) does not stay cached beside the GPU's 111 GB. A profile of real code at positions 2k to 4k: 2,200 → 2,060 ms summed, experts 782 → about 575.
 
 **Expert routing on real code** (a dump of every layer's selections over the 8 calls of those 16,384 tokens). Per layer, about 437 of the 512 experts get rows:
@@ -727,7 +727,7 @@ The matrix work alone runs near the chip's peak. Weight traffic still does not o
 
 A first measurement gave the grouped attention 924 tok/s against 757, with calls getting faster as the context grew. That was the NaN bug below: once some rows' hidden states were NaN, their expert routing degenerated onto a few experts, and the pass got cheaper. A kernel bug can make a pass faster. Check the output of every timed run. The two-wave split of the output dimensions was chosen in that run (against 4: 888, and 1: 862) and not re-measured.
 
-`tinyllm bench`'s synthetic prompt (token ids 1,000 to 1,999, repeated) is a poor stand-in for this model, because block selection and expert routing follow the content. Measure Flash-Next on real text.
+`ugollm bench`'s synthetic prompt (token ids 1,000 to 1,999, repeated) is a poor stand-in for this model, because block selection and expert routing follow the content. Measure Flash-Next on real text.
 
 In use:
 - **A 16,384-token prompt in a session:** 20.5 s, 800 tok/s, of which 0.9 s is host time (the n-gram rows).
@@ -800,9 +800,9 @@ Measured in the model at 2,048 rows unless noted:
 
 ### What limits it, and what is next
 
-Gufo's 2,048-token pass on this machine takes 1,116 ms. Its own breakdown (`docs/internal/models/qwen3.8-flash-next/EXPERIMENTS.md`, 2026-10-24) is in the first column. The others are tinyllm's, from profiles of real code at positions 2k to 4k (`tools/profile_step.py --text --max-context 10240`; kernel time with a sync after each kernel): with the per-wave expert kernels (2,200 ms in all), and with the block kernel (2,060 ms):
+Gufo's 2,048-token pass on this machine takes 1,116 ms. Its own breakdown (`docs/internal/models/qwen3.8-flash-next/EXPERIMENTS.md`, 2026-10-24) is in the first column. The others are ugollm's, from profiles of real code at positions 2k to 4k (`tools/profile_step.py --text --max-context 10240`; kernel time with a sync after each kernel): with the per-wave expert kernels (2,200 ms in all), and with the block kernel (2,060 ms):
 
-| | Gufo, ms | tinyllm, per-wave experts | tinyllm, block experts |
+| | Gufo, ms | ugollm, per-wave experts | ugollm, block experts |
 |---|---|---|---|
 | routed experts | 388 (its "DRAM floor about 305") | 782 | about 575: down Q5_1 224, up with SwiGLU 148, gate 138, down Q8_0 32, route 29 |
 | dense GEMMs | about 350 (F16) + 62 (W8A8) | 621 | 569 (Q8_0, the mix's up projection included) |
@@ -857,14 +857,14 @@ With the MTP block drafting 4 tokens a cycle, `UD-Q4_K_XL` decodes code at 52–
 
 ### What was built
 
-- **The block.** Flash-Next's MTP block ships in a GGUF of its own (`MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`, 2.8 GB, 32 tensors `blk.48.*`). `tinyllm.tg.mtp.load_streams` loads it next to the main model. It is one sparse-attention layer of the main architecture with its own experts, caches and mixers (llama.cpp b12675, `src/models/qwen4exp.cpp`, `graph_mtp`), fed per residual stream by `eh_proj(concat(enorm(embed(token)), hnorm(h)))`, where `h` holds the main model's four streams before its final mixer. Its streams are the next draft's `h`, and its own mixer (`hc_head`) feeds the main model's output head.
+- **The block.** Flash-Next's MTP block ships in a GGUF of its own (`MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`, 2.8 GB, 32 tensors `blk.48.*`). `ugollm.tg.mtp.load_streams` loads it next to the main model. It is one sparse-attention layer of the main architecture with its own experts, caches and mixers (llama.cpp b12675, `src/models/qwen4exp.cpp`, `graph_mtp`), fed per residual stream by `eh_proj(concat(enorm(embed(token)), hnorm(h)))`, where `h` holds the main model's four streams before its final mixer. Its streams are the next draft's `h`, and its own mixer (`hc_head`) feeds the main model's output head.
 - **The cycle** (`UpstreamSession.speculate`), two programs with a host step between them:
   1. Draft. The MTP block runs over the previous verify's K + 1 rows, which writes its attention cache for the accepted ones, and the last accepted row gives the first draft. K − 1 more one-row steps chain the others. Each draft is the largest logit of a Q4_0 copy of the output head (of its first 98,304 rows since 2026-11-29: "The verify's experts in output order", section 15).
   2. The host copies the n-gram rows of the last token and the drafts: a position's rows hash the tokens before it, so they are not known until the drafts are.
   3. Verify. The main model runs the K + 1 rows on decoding's kernels and samples each. The drafts are accepted while they equal the sampled tokens.
 - **Rolling back.** The DeltaNet blocks keep the state after each row (`SpecDeltaNetBlock`, as on the 27B), and the n-gram layer keeps its convolution's inputs (`SpecPLELayer`). When a draft is rejected, a restore program puts back the state after the last accepted row. The sparse attention and its indexer are indexed by position and need nothing.
 - **Prefill** also runs the MTP block over every row, so its attention cache covers the prompt, in all three prefill programs.
-- **Server.** `tinyllm serve` finds an `mtp-*.gguf` of the model's architecture next to the model, in the directory above, or in an `MTP` directory of either (`--mtp` names one), and then drafts 4 tokens a cycle.
+- **Server.** `ugollm serve` finds an `mtp-*.gguf` of the model's architecture next to the model, in the directory above, or in an `MTP` directory of either (`--mtp` names one), and then drafts 4 tokens a cycle.
 - **DFlash2.** `--draft-model` takes the model's DFlash2 drafter instead (below). The 27B's drafter code loads it as it is. The session hands it the mean of the four streams at its target layers and splits the cycle in two programs like the MTP's.
 
 Teacher-forced on 128 positions of code, the block's first draft is the main model's own next token at 93.0% of them.
@@ -916,7 +916,7 @@ The verify reads the dense weights once, about 3.5 GB, and each row's experts, a
 
 ### The server
 
-`tinyllm serve` on `UD-Q4_K_XL` with a 32,768 context, the MTP block found next to the model, 4 drafts, and the programs for partial prefill calls (below):
+`ugollm serve` on `UD-Q4_K_XL` with a 32,768 context, the MTP block found next to the model, 4 drafts, and the programs for partial prefill calls (below):
 - **Start.** The first start took 1,090 s, 1,048 s of it compiling and tuning the new programs: the MTP block in prefill, the draft, verify and restore programs, and three more prefill programs. Later starts read them from tinygrad's cache.
 - **`tools/openai_sdk_check.py`.** Streaming, reasoning on and off, stop sequences, seeds, the tool-call round trip and two clients at once pass. Its speed request, a sampled story, decodes at 27–28 tok/s, plain decoding's speed (the sampled table above). Prefill of its 6,412-token prompt runs at 968 tok/s.
 - **`tools/agent_bench.py`** (8 steps over Python and Rust files, greedy, thinking on, replies of up to 400 tokens):
@@ -1065,7 +1065,7 @@ Through the server, `tools/agent_bench.py` (the conversation differs from run to
 
 **What a call costs.** With the fixed-length programs a call takes about 430 ms plus 0.81 ms a token: 1,071 ms for 768, 1,459 for 1,280, 1,735 for 1,536, 2,083 for 2,048. The 430 ms are mostly the experts: a call of a few hundred tokens already touches most of the experts that code uses, about 1.3 GB a layer. The tail call pays them a second time, 0.37 to 0.49 s whatever its length. Taking them away needs a single call per step: a fixed-length call padded past the prompt's end, with the state after its last real row kept and the checkpoint taken inside the call. That was the next step for this number, worth about 0.2 to 0.3 s, and was done the same day (below).
 
-**Start-up.** Every prefill program is traced twice by tinygrad at each start, 100 to 140 s a program even with the kernels cached. A start with ten prefill programs took 1,661 s, two of them new. The programs for up to 1,024 and 1,536 tokens were then dropped (about 280 s), since the fixed-length ones cover the calls that used them. `tinyllm serve` logs the seconds by program. `TINYLLM_STATIC_SIZES=0` starts without the fixed-length programs, about 8 minutes sooner. Since the same day the programs are kept between starts, and only the first start after a change pays this (section 16).
+**Start-up.** Every prefill program is traced twice by tinygrad at each start, 100 to 140 s a program even with the kernels cached. A start with ten prefill programs took 1,661 s, two of them new. The programs for up to 1,024 and 1,536 tokens were then dropped (about 280 s), since the fixed-length ones cover the calls that used them. `ugollm serve` logs the seconds by program. `UGOLLM_STATIC_SIZES=0` starts without the fixed-length programs, about 8 minutes sooner. Since the same day the programs are kept between starts, and only the first start after a change pays this (section 16).
 
 ### One call for a prompt's last stretch (2026-11-27)
 
@@ -1115,7 +1115,7 @@ While checking this the runner's record of overwritten positions became exact: i
 
 ### The verify's experts in output order (2026-11-29)
 
-**Why.** In the user's agent sessions (the pi coding agent, 2026-11-28 and 29) Gufo decoded 49.0 tok/s over its 14 replies, tinyllm 39.6 over its 43. Both figures weigh each reply by its tokens (all tokens over all decode time, from each request's own decode rate), so one long reply dominates: Gufo's 5,302-token reply, half its tokens, ran 43.1 tok/s. Per request Gufo's median was 55.2 tok/s (four of 14 below 52). One-token decoding is level: Gufo publishes 28.3 tok/s (35.3 ms a step), and tinyllm's step takes 36 to 38 ms. Gufo's notes put its sampled MTP round at about 47 ms: verify 43 ms for 3.2 rows, drafting 3.7 ms. Its dense Q8_0 layers take about 18 ms a pass at any width, and each further row adds about 4 ms of experts.
+**Why.** In the user's agent sessions (the pi coding agent, 2026-11-28 and 29) Gufo decoded 49.0 tok/s over its 14 replies, ugollm 39.6 over its 43. Both figures weigh each reply by its tokens (all tokens over all decode time, from each request's own decode rate), so one long reply dominates: Gufo's 5,302-token reply, half its tokens, ran 43.1 tok/s. Per request Gufo's median was 55.2 tok/s (four of 14 below 52). One-token decoding is level: Gufo publishes 28.3 tok/s (35.3 ms a step), and ugollm's step takes 36 to 38 ms. Gufo's notes put its sampled MTP round at about 47 ms: verify 43 ms for 3.2 rows, drafting 3.7 ms. Its dense Q8_0 layers take about 18 ms a pass at any width, and each further row adds about 4 ms of experts.
 
 **The cycle, measured.** One 4-draft cycle at position 16,000 of real code (`tools/profile_step.py --kind speculate4 --context 16000 --text`, DEBUG=2, kernel times summed) takes 78.9 ms: drafting 14.1 ms (6.5 of it the Q4_0 draft head over 248,320 rows) and the verify 64.8 ms. Of the verify, the dense Q8_0 layers take 24.3 ms and the experts 24.4 (`moe_q4_k` 13.8, `moe_q5_1` 9.2, `moe_q8_0` 1.1, `moe_q5_k` 0.3).
 
@@ -1123,7 +1123,7 @@ While checking this the runner's record of overwritten positions became exact: i
 
 **A first design, not kept.** The first pair of each expert computed the dot products of every row that chose it, so its weights were loaded once and multiplied by up to five activation rows; the other pairs' waves did nothing. It was slower: Q4_K gate/up at 5 rows 0.192 → 0.336 ms, Q5_1 down 0.267 → 0.711. Each such wave formed all five rows' dot products whether they chose its expert or not, about three times the arithmetic, while the per-pair kernel already read at about 240 GB/s. The float types (Q5_1, Q5_0, Q2_0, IQ4_XS) also lost the per-pair kernels' bits: HIP compiles with `-ffp-contract=fast`, and the compiler fused the multiplies and adds of a kernel holding several rows' sums differently.
 
-**What was built** (`tinyllm.tg.kernels.moe_rows`). Calls of 2 to 15 rows with a fixed count, the verify and the MTP block's rows, run the per-pair kernels themselves (tinygrad's `_moe_decode_kernel` and `moe_small`'s arithmetic) with their grid in another order: output block first, then pair. All the pairs' workgroups for the same output rows run together, so the pairs that chose the same expert read the same weight rows at about the same time and the cache serves the later reads. Every wave computes what it computes in the per-pair kernel with the same code: the outputs were the same bit for bit, for every type (`tools/moe_rows_check.py`: ten types, both layer shapes, 2 to 15 rows), until a wave also summed its row's chunks itself (2026-11-30, `CHUNKS_IN_WAVE`, "Against Gufo on the same requests"), which rounds differently. One row (decoding) keeps the per-pair order, 16 rows or more `moe_mm`. `moe_rows.ENABLED = False` turns it off without changing the program key.
+**What was built** (`ugollm.tg.kernels.moe_rows`). Calls of 2 to 15 rows with a fixed count, the verify and the MTP block's rows, run the per-pair kernels themselves (tinygrad's `_moe_decode_kernel` and `moe_small`'s arithmetic) with their grid in another order: output block first, then pair. All the pairs' workgroups for the same output rows run together, so the pairs that chose the same expert read the same weight rows at about the same time and the cache serves the later reads. Every wave computes what it computes in the per-pair kernel with the same code: the outputs were the same bit for bit, for every type (`tools/moe_rows_check.py`: ten types, both layer shapes, 2 to 15 rows), until a wave also summed its row's chunks itself (2026-11-30, `CHUNKS_IN_WAVE`, "Against Gufo on the same requests"), which rounds differently. One row (decoding) keeps the per-pair order, 16 rows or more `moe_mm`. `moe_rows.ENABLED = False` turns it off without changing the program key.
 
 **Why the gain is smaller than the shared share** (inferred from the bandwidth below, not measured with counters). The per-pair order already found most repeats in the 32 MB cache: a repeated expert comes back one token's ten experts (about 9 MB) later. On 512 experts with the cache cold (six copies of a layer run in turn), the per-pair Q4_K gate/up reads at an effective 259 GB/s, above what memory delivers. Output order then takes Q4_K gate/up 0.178 → 0.172 ms, Q5_1 down 0.253 → 0.216 and Q8_0 about 10% off. In the model, where other layers' reads compete for the cache, it does better.
 
@@ -1131,7 +1131,7 @@ While checking this the runner's record of overwritten positions became exact: i
 - Profile of the same cycle: the verify's experts 24.4 → 20.0 ms (`moe_rows_q4_k` 11.6, `moe_rows_q5_1` 7.3), the cycle 78.9 → 74.9 ms.
 - Decode through the runner (`tools/spec_check.py -k 4 --spec-only --chunk 2048 --ctx 16384`, greedy, `JITBEAM=2`, six prompts of 256 tokens, one run per setting): **44.5 → 48.9 tok/s**, the same tokens per cycle. The wall clock gains more (9.9%) than the profile's kernel sum (5%); why is not established. Python 57.4 → 62.2, Rust 53.2 → 59.0, the refrigerator explanation 34.4 → 37.9, the story 34.2 → 37.8.
 
-**The draft head's first 98,304 rows** (`TINYLLM_DRAFT_HEAD=q4:98304`, as Gufo drafts): 48.9 → **51.4 tok/s** on the same six prompts, tokens per cycle unchanged but for the refrigerator prompt (2.74 → 2.68). The user chose it as Flash-Next's default (2026-11-29; `ARCH_DRAFT_HEAD` in `tinyllm.tg.upstream`, the server's start line says "from the head's first 98,304 tokens"). The cost: research findings section 5.7 found only 44 to 48% of the tokens of Chinese, Japanese and Russian text below that id (82% of French), whose drafts then mostly miss; `TINYLLM_DRAFT_HEAD=q4` drafts from the whole head for such text. The 27B keeps the whole head.
+**The draft head's first 98,304 rows** (`UGOLLM_DRAFT_HEAD=q4:98304`, as Gufo drafts): 48.9 → **51.4 tok/s** on the same six prompts, tokens per cycle unchanged but for the refrigerator prompt (2.74 → 2.68). The user chose it as Flash-Next's default (2026-11-29; `ARCH_DRAFT_HEAD` in `ugollm.tg.upstream`, the server's start line says "from the head's first 98,304 tokens"). The cost: research findings section 5.7 found only 44 to 48% of the tokens of Chinese, Japanese and Russian text below that id (82% of French), whose drafts then mostly miss; `UGOLLM_DRAFT_HEAD=q4` drafts from the whole head for such text. The 27B keeps the whole head.
 
 - Drafts per cycle after it: K = 3 47.5 tok/s, K = 4 48.9, K = 5 43.9; 4 stays the default.
 - The server at its default 262,144 context, two sampled coding requests of about 320 tokens: cycles of 73.6 and 76.4 ms, 82% and 79% of the drafts accepted (Gufo's log in the user's session: rounds of 63 to 70 ms).
@@ -1140,7 +1140,7 @@ While checking this the runner's record of overwritten positions became exact: i
 
 ### Longer chains when the drafts are sure (2026-11-29)
 
-**Why.** In the user's second pi session (2026-11-29, the same 8,088-token first prompt on both servers) tinyllm decoded 49.1 tok/s and Gufo 55.1 (tokens over decode time; Gufo's per-request median 57.9). Tokens per round were nearly level (3.77 against 3.89) and the rounds cost 76.8 against 70.6 ms; Gufo drafted 3.66 a round on average, adaptively up to 7, tinyllm always 4. Gufo's notes (EXPERIMENTS.md, "Confidence-gated MTP chains", October 29) end a chain after its first draft below a draft-head probability of 0.85 (0.95 sampled), +11% at one user. pi sets no temperature, so its requests sample at the model file's defaults: temperature 1, top-k 20, top-p 0.95.
+**Why.** In the user's second pi session (2026-11-29, the same 8,088-token first prompt on both servers) ugollm decoded 49.1 tok/s and Gufo 55.1 (tokens over decode time; Gufo's per-request median 57.9). Tokens per round were nearly level (3.77 against 3.89) and the rounds cost 76.8 against 70.6 ms; Gufo drafted 3.66 a round on average, adaptively up to 7, ugollm always 4. Gufo's notes (EXPERIMENTS.md, "Confidence-gated MTP chains", October 29) end a chain after its first draft below a draft-head probability of 0.85 (0.95 sampled), +11% at one user. pi sets no temperature, so its requests sample at the model file's defaults: temperature 1, top-k 20, top-p 0.95.
 
 **The draft program now returns each draft's probability** under the draft head, at the request's temperature (1 when greedy): the largest logit against the log-sum-exp of the head's rows. On Qwen3.8-Flash-Next's default head that is over the first 98,304 rows only, so for text whose tokens lie above them it overstates the confidence. A chain's drafts by probability, all 4 verified (14 runs of 384 tokens, code and prose, greedy and sampled):
 
@@ -1155,7 +1155,7 @@ While checking this the runner's record of overwritten positions became exact: i
 **Verifying fewer drafts does not pay here (built, measured, removed).** Verify programs for 1, 2 and 3 drafts beside the 4-draft one, and a host gate that verified the drafts up to the first below a threshold:
 - A cycle costs 50.0, 55.1, 61.1 and 67.1 ms verifying 1 to 4 drafts (4 always drafted, short context; 53.8 to 72.0 at 16k): about 5 to 6.6 ms a verify row. An accepted token is worth about 18 to 20 ms, so dropping a draft only pays where it is accepted less than about 30% of the time, which is the bins below 0.4: about 5% of the drafts.
 - End to end, alternated in one process at the server's context: no gate 51.8 tok/s greedy and 49.9 sampled, a 0.6/0.7 gate 49.9 and 48.8, Gufo's 0.85/0.95 48.2 and 48.1; `spec_check` 49.1 against 47.2. A simulation from the calibration had predicted +2 to 3%: its cycle costs, measured with a forced count in an earlier and cooler run, sat 3 to 5 ms under the real 4-draft cycles, which flatters any policy that adds cycles.
-- The difference from Gufo: by a fit of its 11 requests in the session above (inferred), a further draft costs it about 12 ms a round, and its gate also stops drafting. tinyllm's verify row costs about 6 ms and the drafts are already computed when the gate decides. The three shorter verifies also added 265 s to a cold start.
+- The difference from Gufo: by a fit of its 11 requests in the session above (inferred), a further draft costs it about 12 ms a round, and its gate also stops drafting. ugollm's verify row costs about 6 ms and the drafts are already computed when the gate decides. The three shorter verifies also added 265 s to a cold start.
 
 **Drafting more when the drafts are sure does.** On code, 30 to 40% of the cycles have all 4 drafts at 0.95 or more, and 95 to 98% of those accept all 4.
 - A session drafting 7 (verify sizes rotating cycle by cycle within each generation, 7 always drafted) costs 56.2, 61.3, 68.0, 74.7, 81.7, 85.2 and 91.9 ms verifying 1 to 7 drafts: about 6 ms a row past 4 as well. The 13 ms a K = 5 session added over K = 4 in the sweep above does not come from the sixth verify row.
@@ -1182,15 +1182,15 @@ While checking this the runner's record of overwritten positions became exact: i
 
 ### Against Gufo on the same requests (2026-11-30)
 
-**The replay** (`tools/pi_replay.py`, `tools/pi_requests.mjs`). Live sessions differ in their texts, so the user's pi session of 2026-11-29 is now a benchmark: pi's own request builder (pi-ai's `streamSimple`, with the tinyllm provider's settings) rebuilds its 30 requests against a recorder, and `run` sends them in order to a server, each with its reply's original length as `max_tokens` and pi's sampling (none: the GGUF's temperature 1, top-k 20, top-p 0.95). Prompts grow from 4.6k to 30.4k tokens. It prints each request's first-token time and decode rate, then the per-request median, mean and range beside the token-weighted rate. With `--seed S` request i samples with seed S + i, so a run repeats its texts exactly (two seeded runs gave the same 14,936 tokens); timing noise is then about 5% on a rate.
+**The replay** (`tools/pi_replay.py`, `tools/pi_requests.mjs`). Live sessions differ in their texts, so the user's pi session of 2026-11-29 is now a benchmark: pi's own request builder (pi-ai's `streamSimple`, with the ugollm provider's settings) rebuilds its 30 requests against a recorder, and `run` sends them in order to a server, each with its reply's original length as `max_tokens` and pi's sampling (none: the GGUF's temperature 1, top-k 20, top-p 0.95). Prompts grow from 4.6k to 30.4k tokens. It prints each request's first-token time and decode rate, then the per-request median, mean and range beside the token-weighted rate. With `--seed S` request i samples with seed S + i, so a run repeats its texts exactly (two seeded runs gave the same 14,936 tokens); timing noise is then about 5% on a rate.
 
 | 30 requests | Median tok/s | Range | Token-weighted | Cycle (round) | Tokens a cycle | Drafts verified | Accepted |
 |---|---|---|---|---|---|---|---|
 | Gufo | 53.7 | 38.9–65.0 | 53.1 | 65.0 ms | 3.44 | 3.11 | 77% |
-| tinyllm, unseeded (two runs) | 42.9, 41.3 | 27.8–63.8 | 41.8, 45.2 | 85.4 ms | 3.98 | 5.17 | 58% |
-| tinyllm, seed 1000 (two runs) | 42.5, 43.6 | 26.7–66.8 | 44.0, 46.5 | | | | |
+| ugollm, unseeded (two runs) | 42.9, 41.3 | 27.8–63.8 | 41.8, 45.2 | 85.4 ms | 3.98 | 5.17 | 58% |
+| ugollm, seed 1000 (two runs) | 42.5, 43.6 | 26.7–66.8 | 44.0, 46.5 | | | | |
 
-Per token Gufo spends 18.9 ms and tinyllm 21.5. tinyllm gets more tokens a cycle from more drafts, but its cycle costs 20 ms more, and it accepts 58% of its drafts against Gufo's 77%.
+Per token Gufo spends 18.9 ms and ugollm 21.5. ugollm gets more tokens a cycle from more drafts, but its cycle costs 20 ms more, and it accepts 58% of its drafts against Gufo's 77%.
 
 **One cycle on the GPU's own clock.** A 4-draft cycle of the server's shape at position 24,000 of the session's text, traced with tinygrad's profiler (`PROFILE=1`: each kernel of a graph writes its start and end; no syncs between kernels): drafting 9.0 ms, the host step between the programs 2.6 ms, the verify 65.5 ms of kernels. Of the verify, the experts take 28.1 ms (about 170 GB/s on the distinct experts' bytes), the dense Q8_0 layers 24.4 (about 187 GB/s) and the rest 13.0. Memory delivers about 240 GB/s. The verify's graph is idle for about 1.2 ms in all, and small kernels cost about what they cost alone.
 - The DEBUG=2 profiles above (`tools/profile_step.py`) understated the experts by about 40%: the warm-up calls repeated one token, so the timed call found its experts in the 32 MB cache. The tool now varies the tokens; the expert figures in "The verify's experts in output order" are such cache-warm ones.
@@ -1211,13 +1211,13 @@ Per token Gufo spends 18.9 ms and tinyllm 21.5. tinyllm gets more tokens a cycle
 
 ### Speculative sampling for sampled requests (2026-11-30)
 
-**Why.** pi samples (temperature 1, top-k 20, top-p 0.95), and tinyllm drafted the draft head's most likely token and accepted it when the main model's own sample at that row was that token: a draft then holds with probability p(draft), low wherever the model hesitates between several tokens. That rule was chosen so that a seed gives plain decoding's tokens. Gufo draws its drafts from the draft head at the request's settings and accepts each with probability min(1, p / q), replacing a rejected one from max(0, p − q) (Leviathan et al. 2023, Chen et al. 2023; its notes, EXPERIMENTS.md "Sampled MTP decode", and its code, `mtp_sampling.hpp`). Both are exact: every token is distributed as plain decoding samples it. Speculative sampling accepts Σ min(p, q) on average. A seed still reproduces a run, but no longer gives plain decoding's tokens, and other draft settings give other tokens. The user chose it (2026-11-30).
+**Why.** pi samples (temperature 1, top-k 20, top-p 0.95), and ugollm drafted the draft head's most likely token and accepted it when the main model's own sample at that row was that token: a draft then holds with probability p(draft), low wherever the model hesitates between several tokens. That rule was chosen so that a seed gives plain decoding's tokens. Gufo draws its drafts from the draft head at the request's settings and accepts each with probability min(1, p / q), replacing a rejected one from max(0, p − q) (Leviathan et al. 2023, Chen et al. 2023; its notes, EXPERIMENTS.md "Sampled MTP decode", and its code, `mtp_sampling.hpp`). Both are exact: every token is distributed as plain decoding samples it. Speculative sampling accepts Σ min(p, q) on average. A seed still reproduces a run, but no longer gives plain decoding's tokens, and other draft settings give other tokens. The user chose it (2026-11-30).
 
 **What was built.**
-- The draft program draws each draft with sampler settings of its own, read from its input (`draft_row` in `tinyllm.tg.sampler`, `sample_row`'s filters): temperature 0 gives the most likely token, as before. One set of programs serves both rules, and `UpstreamSession.draft_temperature` (a host setting) chooses: None the old rule, F drafts at F times the request's temperature. It returns each draft's 32 candidates and how sure the head was of its most likely token.
+- The draft program draws each draft with sampler settings of its own, read from its input (`draft_row` in `ugollm.tg.sampler`, `sample_row`'s filters): temperature 0 gives the most likely token, as before. One set of programs serves both rules, and `UpstreamSession.draft_temperature` (a host setting) chooses: None the old rule, F drafts at F times the request's temperature. It returns each draft's 32 candidates and how sure the head was of its most likely token.
 - The host recomputes both distributions from the candidates as the device computes them (`candidates`), tests each draft and draws the replacement (`speculative_accept`), and writes the tokens produced into the verify's rows. Two more uniform numbers per position come from the request's generator (`Sampler.speculative_rows`).
 - Unchanged: greedy requests, copied blocks and the 3 continued drafts. A point mass checked by sample-match is already speculative sampling. While a copied block waits for its confirming drafts, they are the most likely tokens, so that copies are found as before. A chain continues when the head is sure at each of its 4 positions, whichever token was drawn there.
-- `tinyllm serve` samples the drafts by default (`DRAFT_TEMPERATURE` in `tinyllm.server.serve`); `--draft-temperature off` gives seed-identical outputs again.
+- `ugollm serve` samples the drafts by default (`DRAFT_TEMPERATURE` in `ugollm.server.serve`); `--draft-temperature off` gives seed-identical outputs again.
 
 **Correctness.**
 - `tests/test_speculative.py` computes the exact distribution of the token a draft leaves at its row: accepted with probability min(1, p / q), else replaced from the residual. It equals the target distribution, within 1e-6, for six pairs of distributions: same tokens ranked otherwise, no token in common, equal, a flatter and a sharper draft head, part overlap. It also checks the thresholds, the replacement draw and the host's copy of the device sampler.
@@ -1246,9 +1246,9 @@ Drawing the drafts at 0.7 times the temperature was no better (0.915, 0.745, 0.9
 +7% and +16% per request (median), +7% and +9% token-weighted. The first run with the most likely drafts reads higher than the seeded runs above (42.5, 43.6), which predate the two verify changes; the texts differ too, so how much of that the changes explain is not established.
 
 **What is left against Gufo** (from its code, branch `gufo-org` of the user's `~/projects/gufo`):
-- Its round costs less: by its own table (`mtp_costs.hpp`, the 98,304-row head, sampled) 35 ms with no draft, 43 with 1, 61 with 4 and 81 with 7, nearly the same at 4k and 32k context. tinyllm's does not grow with the context either: one 4-draft cycle with the server's kernels (no `JITBEAM`), traced on the GPU clock, drafts in 8.3 ms at 4k and 9.1 at 24k and verifies in 69.6 and 67.1 ms of kernels, with 6.1 and 3.0 ms of host step between the programs. That is about 80 ms against Gufo's 61: about 20 ms of fixed cost a round.
+- Its round costs less: by its own table (`mtp_costs.hpp`, the 98,304-row head, sampled) 35 ms with no draft, 43 with 1, 61 with 4 and 81 with 7, nearly the same at 4k and 32k context. ugollm's does not grow with the context either: one 4-draft cycle with the server's kernels (no `JITBEAM`), traced on the GPU clock, drafts in 8.3 ms at 4k and 9.1 at 24k and verifies in 69.6 and 67.1 ms of kernels, with 6.1 and 3.0 ms of host step between the programs. That is about 80 ms against Gufo's 61: about 20 ms of fixed cost a round.
 - The 24k verify's kernels: experts 27.3 ms, dense Q8_0 and the output head 24.5, about 2,070 generic tinygrad kernels (mixers, norms, adds) 8.2, DeltaNet 2.6, sparse attention 1.9, F16 projections 1.4, activation quantizing 0.9, sampling 0.3. Its draft program: the draft head 2.6 ms (4 drafts), the MTP block's dense layers 1.9, its experts 2.0 (1.3 of them for the 8 rows it runs again before the first draft), generic kernels 1.5, sparse attention 0.6. Gufo writes the MTP cache for those rows and computes the rest of the block for the last one only ("final-tile catch-up").
-- Its draft vocabulary: the first 98,304 rows and a per-request table of up to 1,024 more, the special tokens (`<tool_call>`, `</think>`, `<|im_end|>` ...) and every token above 98,304 the request has used; the full head when new rare tokens keep coming (`draft_vocab.hpp`). tinyllm drafted none of them; the special tokens since, below ("Cheaper rounds").
+- Its draft vocabulary: the first 98,304 rows and a per-request table of up to 1,024 more, the special tokens (`<tool_call>`, `</think>`, `<|im_end|>` ...) and every token above 98,304 the request has used; the full head when new rare tokens keep coming (`draft_vocab.hpp`). ugollm drafted none of them; the special tokens since, below ("Cheaper rounds").
 - Its draft count: learned per request from the acceptance at each depth and the cost table (`mtp_policy.hpp`), and a sampled chain ends after its first draft whose q is below 0.95.
 
 ### Cheaper rounds (2026-11-30)
@@ -1264,7 +1264,7 @@ Drawing the drafts at 0.7 times the temperature was no better (0.915, 0.745, 0.9
 | The rest | 3.38 | 4.49 | 0.28 |
 
 **Changes.**
-- **Expert selection for small calls** (`moe_select.install`, `SMALL`). Calls under 128 rows chose their experts with tinygrad's `pairwise_topk`, every router logit against every other: in the verify 47 us a block, about 2.4 ms. They now take the selection from tinyllm's selection kernel (a wave a row), which prefill already used, and keep tinygrad's gather and softmax: the same experts in the same order and the same weights bit for bit at 1, 5, 8, 16 and 40 rows (`tools/moe_route_check.py`). The verify's generic kernels 8.2 → 5.0 ms.
+- **Expert selection for small calls** (`moe_select.install`, `SMALL`). Calls under 128 rows chose their experts with tinygrad's `pairwise_topk`, every router logit against every other: in the verify 47 us a block, about 2.4 ms. They now take the selection from ugollm's selection kernel (a wave a row), which prefill already used, and keep tinygrad's gather and softmax: the same experts in the same order and the same weights bit for bit at 1, 5, 8, 16 and 40 rows (`tools/moe_route_check.py`). The verify's generic kernels 8.2 → 5.0 ms.
 - **Embedding a few tokens** (`tl_mtp.embed`). tinygrad's embedding is a masked sum over the vocabulary that its scheduler makes a gather for one token but not for a few: 8 tokens 540 us, eight one-token lookups 97 us, the same values. Calls of 2 to 16 tokens (the MTP block's 8-row catch-up, a verify of 8 or 16 rows) look their tokens up one by one: the draft program's 1 ms embedding is gone.
 - **One row of the MTP block where one is read** (`StreamMTPBlock.hidden(..., row)`). The draft program's catch-up over the previous verify's 8 rows, the MTP pass of a prefill call and that of a copied block write the attention cache for every row, but only one row's output is read (none, in the last two). The streams are now cut to that row between the attention and the feed-forward, as Gufo's "final-tile catch-up" does: the catch-up's experts for 8 rows (1.3 ms) become one row's.
 - **The special tokens in the draft head** (`_special_rows`). The 33 special tokens, at the end of the vocabulary, follow the head's first 98,304 rows (padded to a multiple of 4 rows with the last one, which the host's q sums over), so `</think>`, `<tool_call>`, `</tool_call>` and `<|im_end|>` can be drafted. In the user's pi replies they are 0.6% of the tokens, about four a reply; the other tokens above 98,304, 0.02%.
@@ -1274,9 +1274,9 @@ Drawing the drafts at 0.7 times the temperature was no better (0.915, 0.745, 0.9
 
 **The host's share.** Each program launch and wait timed through the runner, 171 generated cycles at 24k: while the GPU had nothing queued, a 4-draft cycle spent 0.71 ms before its draft program, 2.97 ms between drafting and the verify, 0.32 ms after the verify, and 1.03 ms inside the two launches; a continued cycle 8.77 ms between, which also holds the continuation program's own run and a second wait. Between them the host read the n-gram rows of every position of the verify, though the first position's are known before drafting and, in a continued cycle, the first five before the continuation. `_feed_ple` now writes a cycle's rows in parts, each while the GPU has work queued (`offset`): the first position's while the drafts are made, the drafts' once they are known, and in a continued cycle the last three alone after the continuation. Measured again with the parts in order, a 4-draft cycle took 69.7 ms (the host's idle share 0.7 ms, about Gufo's "under 1 ms"), a continued one 95.4. That overstates the change: the two runs were apart, and what it does not touch moved too (the time inside the launches 1.03 → 0.52 ms, before the draft 0.71 → 0.27), so the CPU's clock differed between them. Through the server on the pi replay the cycle went 83.3 → 82.7 and 83.6 → 83.0 ms (seeds 1000 and 2000): about 0.6 ms. `tools/verify_rows_check.py` (the verify's rows against one-token steps) and the saved-programs test pass on it.
 
-**The experts of a verify row, and the GPU's clock.** The 5-row expert kernels took 155 to 200 us a layer in the traced verify but 133 us alone, on the model's own weights, with the synthetic sharing of `tools/moe_rows_check.py` (about 32 distinct experts of 50). Ruled out, one test each: the kernel's place (the first and the second of a pair alike), the weights' placement (fresh copies alike), the address translation (cycling over every layer's gate and up weights, 45 GB, alike), dependencies between the calls, and the clock. Sampled every 2 ms from another process, the GPU runs at a median 2,630 MHz while it decodes, never under 2 GHz at 96% busy, against 2,780 alone (sampled inside the process, a thread ran mostly while the GPU was idle and read 600 MHz half the time: wrong). With each layer's router and the selection kernel choosing the experts of 5 random rows, as the model chooses them (about 48 distinct), gate and up took 198 us. So the kernels read at about 220 GB/s of distinct experts' bytes either way, near the 240 the memory delivers and within Gufo's 165 to 220: a verify row costs the experts it adds. What is left there is how many rows a verify takes (Gufo's about 3.2 a round, tinyllm's about 6.4).
+**The experts of a verify row, and the GPU's clock.** The 5-row expert kernels took 155 to 200 us a layer in the traced verify but 133 us alone, on the model's own weights, with the synthetic sharing of `tools/moe_rows_check.py` (about 32 distinct experts of 50). Ruled out, one test each: the kernel's place (the first and the second of a pair alike), the weights' placement (fresh copies alike), the address translation (cycling over every layer's gate and up weights, 45 GB, alike), dependencies between the calls, and the clock. Sampled every 2 ms from another process, the GPU runs at a median 2,630 MHz while it decodes, never under 2 GHz at 96% busy, against 2,780 alone (sampled inside the process, a thread ran mostly while the GPU was idle and read 600 MHz half the time: wrong). With each layer's router and the selection kernel choosing the experts of 5 random rows, as the model chooses them (about 48 distinct), gate and up took 198 us. So the kernels read at about 220 GB/s of distinct experts' bytes either way, near the 240 the memory delivers and within Gufo's 165 to 220: a verify row costs the experts it adds. What is left there is how many rows a verify takes (Gufo's about 3.2 a round, ugollm's about 6.4).
 
-**The cycles of the user's pi session** (`tinyllm serve --spec-trace FILE`: one JSON line a cycle; the replay on both seeds, 7,186 cycles):
+**The cycles of the user's pi session** (`ugollm serve --spec-trace FILE`: one JSON line a cycle; the replay on both seeds, 7,186 cycles):
 
 | Cycle | Share | Accepted (mean) | Tokens a cycle | Accepted at each position, given the ones before | Cycle (24k) | A token |
 |---|---|---|---|---|---|---|
@@ -1284,9 +1284,9 @@ Drawing the drafts at 0.7 times the temperature was no better (0.915, 0.745, 0.9
 | Continued to 7 (all 4 sure) | 42% | 5.66 of 7 | 6.66 | 0.97, 0.96, 0.96, 0.95, 0.90, 0.89, 0.88 | 95.4 ms | 14.3 ms |
 | A copied block of 15 | 1.5% | 8.19 of 15 | 9.19 | 0.90 at the first, then 0.84 to 0.97 | | |
 
-A quarter of the 4-draft cycles accept nothing. The first draft's acceptance follows the head's confidence: 0.46 below 0.3, 0.54 at 0.3 to 0.6, 0.70 at 0.8 to 0.9, 0.98 at 0.99 and above (4,083 of the 7,081 cycles of the MTP block). For tinyllm's costs the draft count is near its best: the 4th draft of a 4-draft cycle is reached and accepted 23% of the time, worth about 4 ms of tokens against about 6 ms for its verify row (1 to 2% overall, by an estimate of the kind that has been optimistic before); verifying one draft instead of four in the least sure cycles comes out level (about 35 ms a token either way), since the four drafts are made anyway; and continuing past 7 in sure text is about break-even.
+A quarter of the 4-draft cycles accept nothing. The first draft's acceptance follows the head's confidence: 0.46 below 0.3, 0.54 at 0.3 to 0.6, 0.70 at 0.8 to 0.9, 0.98 at 0.99 and above (4,083 of the 7,081 cycles of the MTP block). For ugollm's costs the draft count is near its best: the 4th draft of a 4-draft cycle is reached and accepted 23% of the time, worth about 4 ms of tokens against about 6 ms for its verify row (1 to 2% overall, by an estimate of the kind that has been optimistic before); verifying one draft instead of four in the least sure cycles comes out level (about 35 ms a token either way), since the four drafts are made anyway; and continuing past 7 in sure text is about break-even.
 
-**On the user's pi session, after both** (the same replay, Gufo on the same seeds above): per-request median 53.5 and 51.3 tok/s, token-weighted 54.4 and 54.6, 18.3 and 18.2 ms a token. Request by request, tinyllm's rate over Gufo's has a median of 1.00 and 1.01 (tinyllm faster on 15 and 16 of the 30); token-weighted tinyllm is 4 to 5% ahead.
+**On the user's pi session, after both** (the same replay, Gufo on the same seeds above): per-request median 53.5 and 51.3 tok/s, token-weighted 54.4 and 54.6, 18.3 and 18.2 ms a token. Request by request, ugollm's rate over Gufo's has a median of 1.00 and 1.01 (ugollm faster on 15 and 16 of the 30); token-weighted ugollm is 4 to 5% ahead.
 
 **Result on the user's pi session** (`tools/pi_replay.py`, 30 requests, speculative sampling, the server at 262,144):
 
@@ -1298,16 +1298,16 @@ A quarter of the 4-draft cycles accept nothing. The first draft's acceptance fol
 | After, seed 2000 | 50.7 | 51.5 | 39.3–70.8 | 54.2 | 66% | 4.56 | 83.6 ms | 18.4 ms |
 | Gufo (one unseeded run) | 53.7 | 54.1 | 38.9–65.0 | 53.1 | 77% | 3.44 | 65.0 ms | 18.9 ms |
 
-Per token tinyllm now spends less than Gufo, and its token-weighted rate is above Gufo's. Gufo replayed on the same seeds (its own random numbers, so other texts):
+Per token ugollm now spends less than Gufo, and its token-weighted rate is above Gufo's. Gufo replayed on the same seeds (its own random numbers, so other texts):
 
 | | Median tok/s | Mean | Range | Token-weighted | Proposed a round | Accepted | Tokens a round |
 |---|---|---|---|---|---|---|---|
 | Gufo, seed 1000 | 52.5 | 53.0 | 40.4–66.0 | 51.7 | 2.79 | 74% | 3.07 |
-| tinyllm, seed 1000 | 53.6 | 54.0 | 35.9–75.3 | 54.0 | 5.40 | 65% | 4.52 |
+| ugollm, seed 1000 | 53.6 | 54.0 | 35.9–75.3 | 54.0 | 5.40 | 65% | 4.52 |
 | Gufo, seed 2000 | 52.4 | 53.2 | 40.3–76.3 | 52.3 | 2.98 | 75% | 3.25 |
-| tinyllm, seed 2000 | 50.7 | 51.5 | 39.3–70.8 | 54.2 | 5.41 | 66% | 4.56 |
+| ugollm, seed 2000 | 50.7 | 51.5 | 39.3–70.8 | 54.2 | 5.41 | 66% | 4.56 |
 
-Request by request, tinyllm's rate over Gufo's has a median of 1.00 on both seeds (tinyllm faster on 15 and 14 of the 30): level per request, 3 to 5% ahead token-weighted. A request's rate follows its acceptance (correlation 0.97 over both tinyllm runs): the seed decides how predictable each reply's text turns out (request 8, 218 tokens both times: 75.3 tok/s at 93% accepted with seed 1000, 49.6 at 60% with 2000), and with 30 requests the median moves with it (resampled, 90% of medians within 52.3–55.4 and 49.0–54.9 for the two seeds). Gufo's higher share accepted comes from proposing fewer drafts: per round it accepts fewer (2.1 to 2.3 against 3.5). By the reply's length, against Gufo's rate for the same request (median of the ratios, seeds 1000 and 2000): under 200 tokens 1.00 and 1.01, 200 to 600 tokens 0.94 and 0.84, 600 and more 1.03 and 0.99; the replies' texts and lengths differ from run to run. The first start after the change loaded the model in 152 s instead of 43 (the special rows' head, built once), then rebuilt the programs (841 s); the next start loaded in 46 s and was ready 17 s later.
+Request by request, ugollm's rate over Gufo's has a median of 1.00 on both seeds (ugollm faster on 15 and 14 of the 30): level per request, 3 to 5% ahead token-weighted. A request's rate follows its acceptance (correlation 0.97 over both ugollm runs): the seed decides how predictable each reply's text turns out (request 8, 218 tokens both times: 75.3 tok/s at 93% accepted with seed 1000, 49.6 at 60% with 2000), and with 30 requests the median moves with it (resampled, 90% of medians within 52.3–55.4 and 49.0–54.9 for the two seeds). Gufo's higher share accepted comes from proposing fewer drafts: per round it accepts fewer (2.1 to 2.3 against 3.5). By the reply's length, against Gufo's rate for the same request (median of the ratios, seeds 1000 and 2000): under 200 tokens 1.00 and 1.01, 200 to 600 tokens 0.94 and 0.84, 600 and more 1.03 and 0.99; the replies' texts and lengths differ from run to run. The first start after the change loaded the model in 152 s instead of 43 (the special rows' head, built once), then rebuilt the programs (841 s); the next start loaded in 46 s and was ready 17 s later.
 
 ### Against Gufo 0.38.1 (2026-11-30)
 
@@ -1319,14 +1319,14 @@ On the user's pi replay (same seeds):
 |---|---|---|---|---|---|---|---|---|
 | Gufo 0.38.1, seed 1000 | 60.4 | 59.6 | 56.6 | 2.79 | 74% | 3.07 | 54.8 ms | 17.7 ms |
 | Gufo 0.38.1, seed 2000 | 59.7 | 59.9 | 59.0 | 2.98 | 75% | 3.25 | 55.9 ms | 16.9 ms |
-| tinyllm, seed 1000 | 53.5 | 54.1 | 54.4 | 5.40 | 65% | 4.52 | 82.7 ms | 18.3 ms |
-| tinyllm, seed 2000 | 51.3 | 51.7 | 54.6 | 5.41 | 66% | 4.56 | 83.0 ms | 18.2 ms |
+| ugollm, seed 1000 | 53.5 | 54.1 | 54.4 | 5.40 | 65% | 4.52 | 82.7 ms | 18.3 ms |
+| ugollm, seed 2000 | 51.3 | 51.7 | 54.6 | 5.41 | 66% | 4.56 | 83.0 ms | 18.2 ms |
 
-Request by request tinyllm's rate over Gufo's has a median of 0.91 and 0.90 (tinyllm faster on 9 and 5 of the 30): Gufo is about 10% ahead per request, 4 to 8% token-weighted. Its drafting is what it was in 0.35.0; its rounds are cheaper (about 59 → 55 ms).
+Request by request ugollm's rate over Gufo's has a median of 0.91 and 0.90 (ugollm faster on 9 and 5 of the 30): Gufo is about 10% ahead per request, 4 to 8% token-weighted. Its drafting is what it was in 0.35.0; its rounds are cheaper (about 59 → 55 ms).
 
-Where: tinyllm's one-token step takes about 38 ms of kernels at 24k against Gufo's 31.7 ms (31.5 tok/s). The dense layers and output head (21.3 against about 20.9 ms) and the experts (about 8 against 7.4) are level; the rest, the norms, mixers, activation quantizing, routing, attention preparation and DeltaNet glue, takes about 8.7 ms in 3,300 to 3,500 kernels against Gufo's about 3 ms in 718 launches. A verify row adds about 6.2 ms against Gufo's 4.3, and the draft program takes 7.8 ms for 4 drafts.
+Where: ugollm's one-token step takes about 38 ms of kernels at 24k against Gufo's 31.7 ms (31.5 tok/s). The dense layers and output head (21.3 against about 20.9 ms) and the experts (about 8 against 7.4) are level; the rest, the norms, mixers, activation quantizing, routing, attention preparation and DeltaNet glue, takes about 8.7 ms in 3,300 to 3,500 kernels against Gufo's about 3 ms in 718 launches. A verify row adds about 6.2 ms against Gufo's 4.3, and the draft program takes 7.8 ms for 4 drafts.
 
-**The drive between reads.** Gufo found (`NgramTable::KeepWarm`) that with the kernel's default NVMe power states a 4 KiB read waits about 1 ms for the drive once it has idled 33 ms. tinyllm's `FileRows` now reads one page of the table directly (O_DIRECT) every 10 ms while a few positions' rows keep being read, until 250 ms after the last (`ngram.KEEP_AWAKE`). In blocks of 30 cycles on and off at 24k (144 cycles each): the rows read after the drafts, median 1.01 against 0.99 ms in the cycles that read the drive, 90th percentile 1.72 against 3.86 ms, slowest 5.3 against 10.5; 4-draft cycles 69.5 against 69.9 ms. It trims the tail, not the median, which is now the host's syscalls (about 33 rows from the drive a cycle).
+**The drive between reads.** Gufo found (`NgramTable::KeepWarm`) that with the kernel's default NVMe power states a 4 KiB read waits about 1 ms for the drive once it has idled 33 ms. ugollm's `FileRows` now reads one page of the table directly (O_DIRECT) every 10 ms while a few positions' rows keep being read, until 250 ms after the last (`ngram.KEEP_AWAKE`). In blocks of 30 cycles on and off at 24k (144 cycles each): the rows read after the drafts, median 1.01 against 0.99 ms in the cycles that read the drive, 90th percentile 1.72 against 3.86 ms, slowest 5.3 against 10.5; 4-draft cycles 69.5 against 69.9 ms. It trims the tail, not the median, which is now the host's syscalls (about 33 rows from the drive a cycle).
 
 ### Less glue in a pass (2026-11-30)
 
@@ -1346,7 +1346,7 @@ What is left of the glue is about 5.6 ms of the verify in some 2,500 kernels of 
 
 **The prompt's tokens.** The chat endpoint renders and encodes the whole conversation before every request. pi's prompts of 17,000 to 30,000 tokens took 25 to 44 ms to encode at full CPU clock, about three times that with the CPU clocked down under the GPU's load; `GGUFTokenizer.encode` now keeps the pieces between special tokens (every message is one), the same tokens in 1.2 ms.
 
-**Where a request's time goes, against Gufo 0.38.1** (pi replay, seed 1000; seed 2000's Gufo run found its prompts cached from the first and is left out): per request, the median first-token time is 0.93 s against 0.63 and the decode rate 55.6 against 60.4 tok/s; the request (first token and decode) takes 4.53 s against 4.22, 7% longer. Where the first token's 0.3 s goes is in "The first token against Gufo" below. (A first fit, on new tokens alone, put 0.2 s of it in a fixed cost per request: the rows a padded call adds hid in that constant. Fitted like for like, the fixed part is about 70 ms.) Part of the gap is the 256-token checkpoint grid: tinyllm resumes about 100 tokens earlier than Gufo, which resumes 5 or 6 tokens before the previous prompt's end. A checkpoint off the grid would break the rule that a resumed request makes a fresh one's prefill calls (so its outputs do not depend on what was cached). The user chose on 2026-12-01 to keep the grid.
+**Where a request's time goes, against Gufo 0.38.1** (pi replay, seed 1000; seed 2000's Gufo run found its prompts cached from the first and is left out): per request, the median first-token time is 0.93 s against 0.63 and the decode rate 55.6 against 60.4 tok/s; the request (first token and decode) takes 4.53 s against 4.22, 7% longer. Where the first token's 0.3 s goes is in "The first token against Gufo" below. (A first fit, on new tokens alone, put 0.2 s of it in a fixed cost per request: the rows a padded call adds hid in that constant. Fitted like for like, the fixed part is about 70 ms.) Part of the gap is the 256-token checkpoint grid: ugollm resumes about 100 tokens earlier than Gufo, which resumes 5 or 6 tokens before the previous prompt's end. A checkpoint off the grid would break the rule that a resumed request makes a fresh one's prefill calls (so its outputs do not depend on what was cached). The user chose on 2026-12-01 to keep the grid.
 
 Against b4 (the code before linear_rows, q8r and the encode cache) on the same tokens (59 of 60 requests the same; seed 2000's long write left the other run after some thousands of tokens and ran to its limit): the decode rate +1.4% and +0.9% per request (median), the first token 27 and 48 ms sooner, a request 1.5% and 1.2% shorter.
 
@@ -1360,7 +1360,7 @@ The share of drafts accepted fell: per request (median) 65.6 -> 63.1% and 64.2 -
 
 | | Fixed | A row of the call | A new token | Per 1,000 positions | Error (rms) |
 |---|---|---|---|---|---|
-| tinyllm | 0.29 s | 0.56 ms (padding included) | 0.19 ms more | 3.3 ms | 14 ms |
+| ugollm | 0.29 s | 0.56 ms (padding included) | 0.19 ms more | 3.3 ms | 14 ms |
 | Gufo 0.38.1 | 0.22 s | | 0.60 ms | 3.7 ms | 27 ms |
 
 - **A typical request:** 640 new tokens from the grid, run as one call padded to 768 rows at 23,000 positions. It waits 0.92 s for its first token; Gufo waits 0.62 s for its 517 new tokens.
@@ -1496,9 +1496,9 @@ The share of drafts accepted fell: per request (median) 65.6 -> 63.1% and 64.2 -
 
 | Kernel | A call | A block |
 |---|---|---|
-| `hc_update_norm_inject`: the attention's update and the feed-forward's norm (tinyllm's) | 64.4 ms | 1.34 ms |
+| `hc_update_norm_inject`: the attention's update and the feed-forward's norm (ugollm's) | 64.4 ms | 1.34 ms |
 | `E_256_40_8_16_4_4`: the feed-forward's update of the streams (tinygrad's) | 46.7 ms | 0.97 ms |
-| `hc_norm_inject`: the next block's norm (tinyllm's) | 39.8 ms | 0.81 ms |
+| `hc_norm_inject`: the next block's norm (ugollm's) | 39.8 ms | 0.81 ms |
 | `r_256_40_8_16_4_10`: the 10 experts' weighted sum (tinygrad's) | 33.4 ms | 0.70 ms |
 
 The norm kernel already formed a sublayer's update itself where one sublayer followed another inside a block (`FUSE_UPDATE`). At a block's end it could not: the block's tinygrad `function` returned the updated streams, written by a generic pass of 84 MB that the next block's norm read straight back.
@@ -1549,7 +1549,7 @@ The whole call varies by a few ms between runs; the kernels' own times are stead
 - **First token:** 0.05 and 0.04 s sooner per request (median; mean 0.07 and 0.06). About 0.02 s of that is the mapped inputs (b5a8c84), so today's kernels give about 0.03 s on a typical request (about 640 new tokens, a 768-row call), and 0.14–0.21 s on the few long prefills (first token over 1.5 s before).
 - **Against Gufo** (seed 1000): the median gap per request is 0.27 s, from 0.32. Gufo's seed-2000 run is not a reference for first tokens: it answered every request in 0.02–0.03 s from its prompt cache, which still held the seed-1000 replay's conversation.
 - **Decode** came out faster too (per-request median 58.8 against 55.4, 56.9 against 51.2), but nothing on the decode path changed. The prefill's new rounding changes the sampled replies, and with them what the drafts meet; it is not evidence of a faster decode.
-- **The token-weighted totals** are dominated by request 2's long reply: half of Gufo's tokens and 59% of c5's in seed 1000. Gufo slows to 49 tok/s on it while tinyllm keeps about 55, so the totals come out level while c5 decoded a typical request 5–10% slower than Gufo (58.9 against 56.1 tok/s token-weighted without requests 2 and 3; 61.2 against 55.4 per-request median).
+- **The token-weighted totals** are dominated by request 2's long reply: half of Gufo's tokens and 59% of c5's in seed 1000. Gufo slows to 49 tok/s on it while ugollm keeps about 55, so the totals come out level while c5 decoded a typical request 5–10% slower than Gufo (58.9 against 56.1 tok/s token-weighted without requests 2 and 3; 61.2 against 55.4 per-request median).
 
 **Not done:** the experts' weighted sum (0.70 ms a block) could go into the next block's norm kernel too, which would then read the 10 experts' fp16 rows instead of their sum. By the bytes, about 0.2 ms a block.
 
@@ -1674,7 +1674,7 @@ The weights are the same fp16 values on both paths (`_view_back` strips only exa
 | 1 (its first 128 tokens on the kernel, the rest after the switch) | 0.036 | 1.5e-2 | 0.487 |
 | 2 to 6 | 0.030 | 8.6e-3 | 0.504 |
 
-**The fix** (`tinyllm.tg.kernels.hook`, 709e81c). The hook routes these layers' calls itself:
+**The fix** (`ugollm.tg.kernels.hook`, 709e81c). The hook routes these layers' calls itself:
 - more than 32 rows, fixed or symbolic: the kept fp16 copy times the activations in float32, float32 out (`_small_float`). This is within 7e-6 of float64 at 128 rows; the generic product's longer sums are less exact than the kernel's tree of lanes.
 - at most 32 rows: tinygrad's kernel, as before.
 - `use_custom_quant` is never set.
@@ -1683,7 +1683,7 @@ What this changes:
 - served prefill keeps its kind of kernel, now with float32 output;
 - served decode and verify go back to the fp16 kernel `keep_f16` was made for;
 - the golden records' calls do not change;
-- with `TINYLLM_KERNELS=none` no hook is installed, so tinygrad's switch is still there in that comparison mode.
+- with `UGOLLM_KERNELS=none` no hook is installed, so tinygrad's switch is still there in that comparison mode.
 
 **Checks:**
 - `tools/first_run_check.py` (GPU test): three runs of a prompt at 128-token calls, all 17 rows bit for bit, and no layer with the flag.
@@ -1752,7 +1752,7 @@ One fixed-length prefill program (768 tokens), the first in a fresh process, tim
 
 ### What was built
 
-`tinyllm.tg.programs` saves, in one file after the warm-up:
+`ugollm.tg.programs` saves, in one file after the warm-up:
 
 - **The captured programs** (tinygrad's `CapturedJit`: compiled calls, not yet linked to addresses).
 - **What the first calls set on the model's objects:** the kernel chosen for each layer, weights re-viewed as packed bytes, caches and recurrent state (4,538 attributes). A later start must find the objects as the programs left them, for the code outside the programs (state checkpoints) and for a program built later.
@@ -1765,10 +1765,10 @@ The model is not in the file. Each buffer a program or one of those attributes h
 | Made later and written by a program (attention caches, recurrent and convolution state) | 122 | 1.16 GB | their size | made new and zeroed, as the model makes them |
 | Made later, only read (a rotation table, a program's constants) | 3 | 12.1 MB | their contents | copied back |
 
-- **Which buffers a program writes** comes from tinygrad's own lowering: it knows each compiled kernel's output arguments before it merges the calls into command buffers, and tinyllm notes them there.
+- **Which buffers a program writes** comes from tinygrad's own lowering: it knows each compiled kernel's output arguments before it merges the calls into command buffers, and ugollm notes them there.
 - **Objects that alias buffers from the host** are left alone: the session itself and the n-gram row reader. The reader's host buffer was made by the first write; it is now made when the session is constructed, so a loaded program and the reader hold the same one.
-- **The key.** A file is valid for the model files (names, sizes, modification times), the session's settings, the sources of tinygrad and of `tinyllm/tg`, tinygrad's context variables, the environment variables that reach the kernels (`JITBEAM`, `DEV`, `TINYLLM_*`) and the device. Anything else builds the programs again and saves them beside the old ones; the four most recently used sessions are kept.
-- **Where.** `tinyllm serve` keeps them under `~/.cache/tinyllm/programs` (`--program-cache DIR` or `TINYLLM_PROGRAM_CACHE`; `0` compiles at every start). The file is a pickle, so it is only read from a directory and a file that no other user can write, and it may only name tinygrad's and tinyllm's own classes.
+- **The key.** A file is valid for the model files (names, sizes, modification times), the session's settings, the sources of tinygrad and of `ugollm/tg`, tinygrad's context variables, the environment variables that reach the kernels (`JITBEAM`, `DEV`, `UGOLLM_*`) and the device. Anything else builds the programs again and saves them beside the old ones; the four most recently used sessions are kept.
+- **Where.** `ugollm serve` keeps them under `~/.cache/ugollm/programs` (`--program-cache DIR` or `UGOLLM_PROGRAM_CACHE`; `0` compiles at every start). The file is a pickle, so it is only read from a directory and a file that no other user can write, and it may only name tinygrad's and ugollm's own classes.
 - **Refusals.** If something a first call left cannot be written (a function, a large buffer no object holds) nothing is saved and the log says why; if a file does not fit the session it is not loaded. Either way the session builds its programs as before.
 - **A load that fails for a passing reason rebuilds.** Seen once (2026-11-28): a start right after other GPU jobs had exited reported `programs not loaded: BlockingIOError: [Errno 11] Resource temporarily unavailable` and compiled everything again; the next start, two minutes later, loaded the same 33 programs in 60 s. `restore` treats every error alike and does not try again. Not fixed yet.
 
@@ -1803,8 +1803,8 @@ The first start after a change compiled for 1,451 s (33 programs). It now compil
 | Tuned kernels lowered in worker processes | 1,187 |
 | and programs of a function already captured, captured by their first call | 867 |
 
-- **Tuned kernels in worker processes** (`tinyllm.tg.lowering`). tinygrad lowers a batch of kernels in its pool of worker processes unless one of them is to be tuned by BEAM search, which times its candidates on the device; then it lowers the whole batch in the main process, one kernel after another. A JIT with `JITBEAM` marks every generic kernel that way, so each program's 105 tuned kernels took about 30 s although their searches' results were on disk. A search whose result is on disk never touches the device, so those kernels now go to the pool, and tinygrad lowers in the main process only the ones whose search has to run. The capturing call of a 768-token program went from 59 to 37–39 s.
-- **Captured by the first call** (`tinyllm.tg.programs.Program`). tinygrad's first call of a program runs the graph as it is, for what a function does once (weights it realizes, caches it makes); captured, those would run at every call. A program whose function another program has already been through, the same function at another length, has nothing left to do once. Its first call captures it: the eight other prefill programs and fourteen of the fifteen restore programs. A 768-token program is built in 50 s instead of 108, the 512-token one in 37 instead of 87, the one for up to 512 tokens in 65 instead of 140.
+- **Tuned kernels in worker processes** (`ugollm.tg.lowering`). tinygrad lowers a batch of kernels in its pool of worker processes unless one of them is to be tuned by BEAM search, which times its candidates on the device; then it lowers the whole batch in the main process, one kernel after another. A JIT with `JITBEAM` marks every generic kernel that way, so each program's 105 tuned kernels took about 30 s although their searches' results were on disk. A search whose result is on disk never touches the device, so those kernels now go to the pool, and tinygrad lowers in the main process only the ones whose search has to run. The capturing call of a 768-token program went from 59 to 37–39 s.
+- **Captured by the first call** (`ugollm.tg.programs.Program`). tinygrad's first call of a program runs the graph as it is, for what a function does once (weights it realizes, caches it makes); captured, those would run at every call. A program whose function another program has already been through, the same function at another length, has nothing left to do once. Its first call captures it: the eight other prefill programs and fourteen of the fifteen restore programs. A 768-token program is built in 50 s instead of 108, the 512-token one in 37 instead of 87, the one for up to 512 tokens in 65 instead of 140.
 - **The check on that.** A capture records one linear per realize. If a first call records another number than the other program's capture did, it made something on the way; that is done by then, and the next call captures again. None did in the server's build. The warm-up now finishes the first program of each function before it calls the other lengths; calling every program once before any twice, as before, left nothing captured in time.
 - **Where the 867 s go:** the 2,048-token program and the one for up to 256 tokens 211 (two calls each), the two decode programs 63, draft and verify 56, the copied block's verify 110, the restore programs 3, then one call each: up to 512 tokens 65, up to 2,048 tokens 52, and the six fixed lengths 37 to 54.
 - **The same programs.** `tools/program_build_check.py` builds the 768-token program by its first call and again in two calls: logits and state are equal bit for bit. A session with 256-token chunks built this way reproduces every output of the build of that morning (prompts, plain and sampled decoding, cycles, a copied block, a resumed prompt) bit for bit.
@@ -1816,14 +1816,14 @@ Tried, not kept:
 
 ### What is left
 
-- **The first start after a change still compiles for about 15 minutes.** Any edit under `tinyllm/tg`, another tinygrad, other settings or another model file makes a new key. What remains per program is single-threaded Python: building the graph 9 s, exporting it 22, scheduling it 9, twice for the first program of each function. Past that lies building the programs in several processes at once.
+- **The first start after a change still compiles for about 15 minutes.** Any edit under `ugollm/tg`, another tinygrad, other settings or another model file makes a new key. What remains per program is single-threaded Python: building the graph 9 s, exporting it 22, scheduling it 9, twice for the first program of each function. Past that lies building the programs in several processes at once.
 - **The model's load time varies.** It is 40 s when the previous large job has just released its memory, which is the case of a server stopped and started again. Twice it took 146 and 249 s, both right after the CPU test suite had run; I have not established why (tinygrad reads the file directly, so the suspect is the kernel finding 85 GB of memory for the GPU when free memory is fragmented).
 - **Loading the model is most of a start:** about 40 s of the 65 for Flash-Next's 85 GB.
-- **`tinyllm bench` and the check tools** build their programs at every run; only the server and `tools/program_cache_check.py` use the program directory.
+- **`ugollm bench` and the check tools** build their programs at every run; only the server and `tools/program_cache_check.py` use the program directory.
 
 ## 17. Past the native context: YaRN (2026-12-03)
 
-`tinyllm serve` takes a `--ctx` above the model's own context (262,144, the file's `context_length`) with `--yarn dynamic` or `--yarn fixed`, as llama.cpp (`--rope-scaling yarn`), Gufo (`--enable-yarn`) and the other engines on this machine do. Without `--yarn` such a `--ctx` is refused with that hint. Code: `tinyllm/tg/yarn.py`; checks: `tools/yarn_check.py`, `tools/yarn_needle.py`, `tests/test_yarn.py`.
+`ugollm serve` takes a `--ctx` above the model's own context (262,144, the file's `context_length`) with `--yarn dynamic` or `--yarn fixed`, as llama.cpp (`--rope-scaling yarn`), Gufo (`--enable-yarn`) and the other engines on this machine do. Without `--yarn` such a `--ctx` is refused with that hint. Code: `ugollm/tg/yarn.py`; checks: `tools/yarn_check.py`, `tools/yarn_needle.py`, `tests/test_yarn.py`.
 
 ### What was built
 
@@ -1840,11 +1840,11 @@ Tried, not kept:
   - **What a change leaves:** whatever the old factor computed from those keys stays as it was: values, the later layers' inputs, the DeltaNet state. Gufo does the same. Each change rounds the cached keys to half once more.
   - **Going back:** a conversation back under 262,144 (another request) returns to factor 1, and the native table comes back bit for bit.
 - **Programs:** the mode and the native context are part of the saved programs' key. A server at a new context builds its programs once (at 524,288: 1,261 s dynamic, 1,082 s fixed), then loads them (ready in 155 s, 19 s of it the programs).
-- **Oracle:** `tinyllm oracle capture --yarn fixed|dynamic`. `oracle reference` gives llama.cpp the same factor for a fixed record. A dynamic record of prompts within 262,144 is compared with llama.cpp at the native rotation; past that there is no llama.cpp counterpart, since llama.cpp keeps one factor for the whole server.
+- **Oracle:** `ugollm oracle capture --yarn fixed|dynamic`. `oracle reference` gives llama.cpp the same factor for a fixed record. A dynamic record of prompts within 262,144 is compared with llama.cpp at the native rotation; past that there is no llama.cpp counterpart, since llama.cpp keeps one factor for the whole server.
 
 ### Correctness
 
-**The mechanism** (`tools/yarn_check.py`, the native context lowered to 1,024 so that short prompts cross it; P is 2,969 tokens of tinyllm's source, A is `fixed` at factor 3, B is `dynamic` at the same context):
+**The mechanism** (`tools/yarn_check.py`, the native context lowered to 1,024 so that short prompts cross it; P is 2,969 tokens of ugollm's source, A is `fixed` at factor 3, B is `dynamic` at the same context):
 
 | Check | 0.8B `Q8_0` | Flash-Next `UD-IQ4_XS` |
 |---|---|---|
@@ -1873,7 +1873,7 @@ The native records agree at 96 / 96, 0.014 (0.8B) and 108–110 / 112, about 0.0
 - **Flash-Next:** on these prompts the comparison cannot see YaRN. It moves Flash-Next's log-probabilities by 0.03–0.05 in either engine, even with the native context lowered to 1,024. That is the size of the two engines' own difference on this model. Position by position the shifts do not correlate (0.07–0.22).
   - **Not the context:** changing the context alone (4,096 or 8,192 against 1,048,576, native rotation) changes no number in either engine.
   - **Probably the router:** it picks 10 of 512 experts, and small differences change that pick, so a small change lands differently in each engine. A session's first run of a prompt differed from its later runs by KL 1.7e-2 before the fix in "A session's first prompt" (below).
-  - **Unexplained:** llama.cpp's shift is about 1.5 times tinyllm's in all three Flash-Next runs (0.040 against 0.028, 0.038 against 0.025, 0.047 against 0.030), while on the 0.8B the two are level.
+  - **Unexplained:** llama.cpp's shift is about 1.5 times ugollm's in all three Flash-Next runs (0.040 against 0.028, 0.038 against 0.025, 0.047 against 0.030), while on the 0.8B the two are level.
   - **What that leaves:** Flash-Next uses the same table as the 0.8B, and its kernels take it as any other input. That rests on reading the code: the keys and block keys are checked against keys rotated directly (above), but the query kernel's rotation with a stretched table has no check of its own. With YaRN its records agree with llama.cpp's at the level of its native records (109–111 / 112). A mismatch could hide only below the two engines' own difference on this model.
   - **Still to do:** a comparison at depth, where YaRN matters: a prompt past 262,144 against llama.cpp with and without it. On the CPU each of those prefills takes about 35–50 minutes.
 
@@ -1897,7 +1897,7 @@ The native records agree at 96 / 96, 0.014 (0.8B) and 108–110 / 112, about 0.0
 
 The dip after 262,144 comes with the text, a stretch the server without a factor change drafts worse still. Dynamic drafting after the change is level with or above fixed drafting in every window.
 
-**With `--yarn` off,** nothing changes: `tinyllm oracle check` of the stored AMD records of the 0.8B (`Q8_0`, `UD-Q4_K_XL`) and of `UD-IQ4_XS` reports a largest logit difference of 0.0000. A dynamic capture at 1,048,576 positions, factor 1, reproduced the stored `UD-IQ4_XS` record (captured at a 4,096 context) at every one of its 112 positions.
+**With `--yarn` off,** nothing changes: `ugollm oracle check` of the stored AMD records of the 0.8B (`Q8_0`, `UD-Q4_K_XL`) and of `UD-IQ4_XS` reports a largest logit difference of 0.0000. A dynamic capture at 1,048,576 positions, factor 1, reproduced the stored `UD-IQ4_XS` record (captured at a 4,096 context) at every one of its 112 positions.
 
 **The GPU tests on this branch** (`pytest -m gpu`, 64 tests, run in parts one after another): 62 pass, the 11 stored AMD records among them, and the Flash-Next model tests, the saved-programs tests and the server's check. The kernel list's `linear-rows` and `q8-repack` fail as they do on main: the harness passes `--quick` to `linear_rows_check.py` and `q8_repack_check.py`, which do not take it, so neither check ran. Run directly with `--no-timing`, both pass (`linear_rows` within 0 of the largest output at 2 to 15 rows, `q8_repack` bit for bit).
 

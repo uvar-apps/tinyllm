@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """A program captured by its first call against the same program built the ordinary way.
 
-    DEV=KFD+AMD JITBEAM=2 TINYLLM_STATIC_SIZES=768 uv run python tools/program_build_check.py <...-00001-of-00004.gguf>
+    DEV=KFD+AMD JITBEAM=2 UGOLLM_STATIC_SIZES=768 uv run python tools/program_build_check.py <...-00001-of-00004.gguf>
 
 tinygrad builds a program in two calls: one that runs the graph as it is, one that captures it. Once a session has
-built one program of a function, tinyllm captures the others of that function (its other lengths) on their first
-call (`tinyllm.tg.programs.Program`), and lowers a program's tuned kernels in worker processes
-(`tinyllm.tg.lowering`). Both only save time: the program must be the one two calls would have built.
+built one program of a function, ugollm captures the others of that function (its other lengths) on their first
+call (`ugollm.tg.programs.Program`), and lowers a program's tuned kernels in worker processes
+(`ugollm.tg.lowering`). Both only save time: the program must be the one two calls would have built.
 
 This tool builds the full chunk's prefill program in two calls, then the 768-token program once by its first call
 and once more in two calls, and compares the two at the same tokens from the same state: the logits and every
@@ -28,14 +28,14 @@ import numpy as np
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("model")
-    ap.add_argument("--mtp", default=None, help="the MTP block's GGUF (default: found as `tinyllm serve` does)")
+    ap.add_argument("--mtp", default=None, help="the MTP block's GGUF (default: found as `ugollm serve` does)")
     ap.add_argument("--length", type=int, default=768, help="the fixed length to check (one of the session's)")
     args = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
 
-    from tinyllm.server.serve import find_mtp
-    from tinyllm.tg import synchronize  # chooses the device, before anything imports tinygrad
-    from tinyllm.tg.upstream import UpstreamSession
+    from ugollm.server.serve import find_mtp
+    from ugollm.tg import synchronize  # chooses the device, before anything imports tinygrad
+    from ugollm.tg.upstream import UpstreamSession
 
     model_path = Path(args.model).expanduser()
     mtp = Path(args.mtp).expanduser() if args.mtp else find_mtp(model_path)
@@ -94,7 +94,7 @@ def main() -> int:
         same(plain, replay),
         f"max diff {worst:.3g}",
     )
-    print(f"tinyllm program build check: {failures} failure(s)")
+    print(f"ugollm program build check: {failures} failure(s)")
     return 1 if failures else 0
 
 

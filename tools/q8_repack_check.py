@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`tinyllm.tg.kernels.q8r` (Q8_0 decode on weights repacked into aligned arrays) against tinygrad's decode kernel on
+"""`ugollm.tg.kernels.q8r` (Q8_0 decode on weights repacked into aligned arrays) against tinygrad's decode kernel on
 the GGUF's 34-byte blocks, on random weights of Qwen3.8-Flash-Next's shapes.
 
     DEV=KFD+AMD uv run python tools/q8_repack_check.py [--rows 1,2,5,8] [--no-timing]
@@ -47,15 +47,15 @@ def main() -> int:
         os.environ.setdefault("PROFILE", "1")
         os.environ.setdefault("VIZ", "0")
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     from tinygrad import Device, Tensor, TinyJit
     from tinygrad.device import Compiled, ProfileGraphEvent
     from tinygrad.llm.kernels import amd_gguf
 
-    from tinyllm.tg import synchronize
-    from tinyllm.tg.kernels import q8r
+    from ugollm.tg import synchronize
+    from ugollm.tg.kernels import q8r
 
     rng = np.random.default_rng(0)
     dev = Device[Device.DEFAULT]
@@ -68,7 +68,7 @@ def main() -> int:
             packed = Tensor(q8_blocks(rng, out_features, in_features).reshape(-1).view(np.uint16)).realize()
             layer = SimpleNamespace(ggml_type=amd_gguf.Q8_0, groups=1, in_features=in_features,
                                     out_features=out_features, shard_axis=None, bias=None, weight=packed)  # fmt: skip
-            layer._tinyllm_q8r = q8r.repack(packed, out_features, in_features)
+            layer._ugollm_q8r = q8r.repack(packed, out_features, in_features)
             layers.append(layer)
         print(f"{what}: {out_features} x {in_features} ({size / 1e6:.2f} MB)", flush=True)
         for T in (int(r) for r in args.rows.split(",")):
@@ -102,7 +102,7 @@ def main() -> int:
             t, r = timed["tinygrad"], timed["repacked"]
             print(f"{line}; the linear kernel {t:6.1f} -> {r:6.1f} us ({size / t / 1e3:.0f} -> {size / r / 1e3:.0f} "
                   "GB/s)", flush=True)  # fmt: skip
-    print(f"tinyllm q8 repack check: {failures} failure(s)")
+    print(f"ugollm q8 repack check: {failures} failure(s)")
     return 1 if failures else 0
 
 

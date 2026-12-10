@@ -45,7 +45,7 @@ class CountingRunner:
 
 
 class DeviceCountingRunner(CountingRunner):
-    """CountingRunner with a device sampler, modelled in NumPy on tinyllm.tg.sampler.sample_row."""
+    """CountingRunner with a device sampler, modelled in NumPy on ugollm.tg.sampler.sample_row."""
 
     def __init__(self, **kwargs: object) -> None:
         super().__init__(**kwargs)  # type: ignore[arg-type]

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from tinyllm import device
+from ugollm import device
 
 
 def _topology(root: Path, gfx: int, name: str = "ip discovery") -> Path:

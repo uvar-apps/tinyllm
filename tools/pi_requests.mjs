@@ -3,7 +3,7 @@
 //     bun tools/pi_requests.mjs <session.jsonl> <recorder url> [pi-ai dist directory]
 //
 // For each assistant reply in the session (~/.pi/agent/sessions/<cwd>/<id>.jsonl), the conversation before it goes
-// through pi-ai's `streamSimple` (the openai-completions API, with the tinyllm provider's compat settings from
+// through pi-ai's `streamSimple` (the openai-completions API, with the ugollm provider's compat settings from
 // ~/.pi/agent/models.json), against a recorder (tools/pi_replay.py record) that keeps the request body pi sends and
 // answers with an empty reply. Prints one line per request: the reply's index, pi's recorded prompt tokens
 // (`usage.input`) and output tokens. tools/pi_replay.py then sends the recorded bodies to a server.
@@ -19,10 +19,10 @@ const entries = readFileSync(session, "utf8").trim().split("\n").map((line) => J
 const messages = entries.filter((e) => e.type === "message").map((e) => e.message);
 const levels = entries.filter((e) => e.type === "thinking_level_change").map((e) => e.thinkingLevel);
 const models = JSON.parse(readFileSync(join(homedir(), ".pi/agent/models.json"), "utf8"));
-const provider = models.providers.tinyllm;
+const provider = models.providers.ugollm;
 const model = {
   ...provider.models[0],
-  provider: "tinyllm",
+  provider: "ugollm",
   api: "openai-completions",
   baseUrl: recorder,
   compat: provider.compat,

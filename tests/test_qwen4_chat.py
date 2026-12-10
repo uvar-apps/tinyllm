@@ -1,4 +1,4 @@
-"""Qwen4's chat encoder (tinyllm.qwen4.chat) against the official encoder, and the pieces around it.
+"""Qwen4's chat encoder (ugollm.qwen4.chat) against the official encoder, and the pieces around it.
 
 The goldens are the official `encoding_qwen4.py` (Qwen/Qwen4-35B-A3B at revision 849378c8) run with its own tiktoken
 vocabulary, as recorded in Gufo's `tests/fixtures/chat_template_hf_goldens.json` (`qwen4`; inputs from its
@@ -18,9 +18,9 @@ from conftest import _find
 from fakes import ByteTokenizer, ScriptRunner
 from fastapi.testclient import TestClient
 
-from tinyllm.frontend.router import StreamRouter
-from tinyllm.frontend.template import TemplateRenderError
-from tinyllm.qwen4.chat import Qwen4Chat, effort
+from ugollm.frontend.router import StreamRouter
+from ugollm.frontend.template import TemplateRenderError
+from ugollm.qwen4.chat import Qwen4Chat, effort
 
 QWEN4 = "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
 GOLDENS = {  # case: (rendered sha256, token ids sha256, token count)
@@ -169,7 +169,7 @@ def _ids_sha(ids: list[int]) -> str:
 
 @pytest.fixture(scope="module")
 def qwen4_kv() -> dict[str, Any]:
-    from tinyllm.weights import gguf
+    from ugollm.weights import gguf
 
     path = _find(QWEN4)
     if path is None:
@@ -185,7 +185,7 @@ def test_rendered_text_is_the_official_encoders(name: str) -> None:
 
 def test_token_ids_are_the_official_encoders(qwen4_kv: dict[str, Any]) -> None:
     """Every case, through the GGUF's vocabulary and Qwen4's tokenizer (its `qwen4` pre-tokenizer)."""
-    from tinyllm.qwen4.tg.tokenizer import Qwen4Tokenizer
+    from ugollm.qwen4.tg.tokenizer import Qwen4Tokenizer
 
     tokenizer = Qwen4Tokenizer(qwen4_kv)
     for name, (messages, tools, options) in CASES.items():
@@ -196,7 +196,7 @@ def test_token_ids_are_the_official_encoders(qwen4_kv: dict[str, Any]) -> None:
 def test_data_that_spells_control_tokens_stays_text(qwen4_kv: dict[str, Any]) -> None:
     """The encoder tokenizes each segment on its own and message data as plain text: tokenized whole, the rendered
     text would let data spell control tokens and join a tool result's last newline to the next one."""
-    from tinyllm.qwen4.tg.tokenizer import Qwen4Template, Qwen4Tokenizer
+    from ugollm.qwen4.tg.tokenizer import Qwen4Template, Qwen4Tokenizer
 
     tokenizer = Qwen4Tokenizer(qwen4_kv)
     messages, tools, options = CASES["special_spelling"]
@@ -281,10 +281,10 @@ def test_router_on_tight_think_and_a_tool_call() -> None:
 def test_server_uses_the_encoder() -> None:
     """Through the HTTP server: OpenAI's `reasoning_effort` names map to the encoder's levels, and a message that
     spells a control token reaches the model as text."""
-    from tinyllm.engine.core import Engine
-    from tinyllm.qwen4.tg.tokenizer import Prompt, Qwen4Template
-    from tinyllm.server.app import ServerConfig, create_app
-    from tinyllm.server.client import EngineClient
+    from ugollm.engine.core import Engine
+    from ugollm.qwen4.tg.tokenizer import Prompt, Qwen4Template
+    from ugollm.server.app import ServerConfig, create_app
+    from ugollm.server.client import EngineClient
 
     class Bytes(ByteTokenizer):  # as `Qwen4Tokenizer`: plain text too, and a `Prompt`'s own tokens
         def encode(self, text: str) -> list[int]:

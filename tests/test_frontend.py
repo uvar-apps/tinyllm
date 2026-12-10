@@ -7,9 +7,9 @@ import json
 import pytest
 from conftest import _find
 
-from tinyllm.frontend.detokenizer import Detokenizer
-from tinyllm.frontend.router import StreamRouter, parse_tool_call
-from tinyllm.frontend.template import ChatTemplate, TemplateRenderError, normalize_messages
+from ugollm.frontend.detokenizer import Detokenizer
+from ugollm.frontend.router import StreamRouter, parse_tool_call
+from ugollm.frontend.template import ChatTemplate, TemplateRenderError, normalize_messages
 
 TARGET = "Qwen3.8-27B-UD-Q4_K_XL.gguf"
 WEATHER = {
@@ -26,7 +26,7 @@ WEATHER = {
 
 @pytest.fixture(scope="module")
 def qwen38_template() -> ChatTemplate:
-    from tinyllm.weights import gguf
+    from ugollm.weights import gguf
 
     path = _find(TARGET)
     if path is None:
@@ -36,8 +36,8 @@ def qwen38_template() -> ChatTemplate:
 
 @pytest.fixture(scope="module")
 def tokenizer():  # type: ignore[no-untyped-def]
-    from tinyllm.tg.tokenizer import GGUFTokenizer
-    from tinyllm.weights import gguf
+    from ugollm.tg.tokenizer import GGUFTokenizer
+    from ugollm.weights import gguf
 
     path = _find("Qwen3.5-0.8B-Q8_0.gguf")
     if path is None:

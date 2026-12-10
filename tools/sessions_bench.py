@@ -11,7 +11,7 @@
   most 32 out). The short request's first token, against one prefill call (2,048 tokens at the long prompt's rate)
   plus its own prompt's time alone (a short request sent alone first, at the start).
 
-Run it against `tinyllm serve` with `--sessions 1` and with `--sessions 2` to compare: alone, the rates should be
+Run it against `ugollm serve` with `--sessions 1` and with `--sessions 2` to compare: alone, the rates should be
 within 3%; with two sessions the short request starts after at most one call of the long prompt, with one it waits
 for the whole prompt.
 """

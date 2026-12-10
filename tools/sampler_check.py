@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The GPU sampler (`tinyllm.tg.sampler.sample_row`) against a NumPy model of the same arithmetic.
+"""The GPU sampler (`ugollm.tg.sampler.sample_row`) against a NumPy model of the same arithmetic.
 
     uv run python tools/sampler_check.py
 
@@ -33,13 +33,13 @@ def reference(x: np.ndarray, params: list[float], k: int) -> tuple[int, np.ndarr
 
 
 def main() -> int:
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     from tinygrad import Tensor, TinyJit
 
-    from tinyllm import tg
-    from tinyllm.tg.sampler import CANDIDATES, sample_row
+    from ugollm import tg
+    from ugollm.tg.sampler import CANDIDATES, sample_row
 
     tg.set_polling_wait()
     rng = np.random.default_rng(0)

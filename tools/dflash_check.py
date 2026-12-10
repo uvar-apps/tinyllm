@@ -46,11 +46,11 @@ def main() -> int:
 
     from tinygrad.llm.model import Transformer
 
-    from tinyllm import tg
-    from tinyllm.tg import Tensor, TinyJit, UOp, dtypes
-    from tinyllm.tg import kernels as tl_kernels
-    from tinyllm.tg.dflash import DFlash
-    from tinyllm.tg.tokenizer import GGUFTokenizer
+    from ugollm import tg
+    from ugollm.tg import Tensor, TinyJit, UOp, dtypes
+    from ugollm.tg import kernels as tl_kernels
+    from ugollm.tg.dflash import DFlash
+    from ugollm.tg.tokenizer import GGUFTokenizer
 
     tg.set_polling_wait()
     tl_kernels.install()
@@ -80,7 +80,7 @@ def main() -> int:
         return token
 
     def topk_id(logits: Tensor) -> Tensor:
-        from tinyllm.tg.kernels.topk import topk
+        from ugollm.tg.kernels.topk import topk
 
         return topk(logits, 1)[1].contiguous()
 

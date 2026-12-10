@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`tinyllm.sessions.regions` on the GPU, before a model uses it (docs/07, 14.5).
+"""`ugollm.sessions.regions` on the GPU, before a model uses it (docs/07, 14.5).
 
     DEV=KFD+AMD uv run python tools/regions_probe.py
 
@@ -35,14 +35,14 @@ def gtt() -> float:
 
 
 def main() -> int:
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     import numpy as np
     from tinygrad import Device, Tensor, dtypes
     from tinygrad.uop.ops import UOp
 
-    from tinyllm.sessions import regions
+    from ugollm.sessions import regions
 
     dev = Device.DEFAULT
     kfd = regions.Kfd(dev)

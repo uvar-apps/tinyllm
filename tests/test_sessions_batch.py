@@ -1,4 +1,4 @@
-"""The engine with batched decoding (tinyllm.sessions.qwen4_batch_engine, docs/07 step C3), on fakes: which decode
+"""The engine with batched decoding (ugollm.sessions.qwen4_batch_engine, docs/07 step C3), on fakes: which decode
 steps run batched, and what a request gets from them."""
 
 from __future__ import annotations
@@ -13,15 +13,15 @@ import numpy as np
 import pytest
 from fakes import DeviceCountingRunner
 
-from tinyllm.engine.core import EngineRequest, Event, FinishEvent, TokenEvent
-from tinyllm.engine.sampling import SamplingParams
-from tinyllm.sessions.qwen4_batch_engine import AFTER_PREFILL, BatchEngine, chunks
+from ugollm.engine.core import EngineRequest, Event, FinishEvent, TokenEvent
+from ugollm.engine.sampling import SamplingParams
+from ugollm.sessions.qwen4_batch_engine import AFTER_PREFILL, BatchEngine, chunks
 
 GREEDY = SamplingParams(temperature=0)
 
 
 class FakeBatch:
-    """`tinyllm.sessions.qwen4_batch_step.Batch` over device-sampling fakes: a step of B rows feeds each row's
+    """`ugollm.sessions.qwen4_batch_step.Batch` over device-sampling fakes: a step of B rows feeds each row's
     session its token and samples it as `feed_sampled` would, noting the rows."""
 
     def __init__(self, runners: Sequence[DeviceCountingRunner], counts: list[int] | None = None) -> None:

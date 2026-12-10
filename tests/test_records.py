@@ -7,9 +7,9 @@ from typing import Any
 
 import pytest
 
-from tinyllm import pin
-from tinyllm.bench import record as bench_record
-from tinyllm.oracle.record import OracleRecord, PromptRecord, Step, compare
+from ugollm import pin
+from ugollm.bench import record as bench_record
+from ugollm.oracle.record import OracleRecord, PromptRecord, Step, compare
 
 
 def _bench_doc(decode: float, prefill: float, fingerprint: str = "abc") -> dict[str, Any]:

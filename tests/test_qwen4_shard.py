@@ -1,5 +1,5 @@
-"""A file's tensors and a model's buffers realized together (tinyllm.qwen4.tg.shard,
-tinyllm.qwen4.tg.speculative.realize_all): the same tensors as one realize each, in one call."""
+"""A file's tensors and a model's buffers realized together (ugollm.qwen4.tg.shard,
+ugollm.qwen4.tg.speculative.realize_all): the same tensors as one realize each, in one call."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ from typing import Any
 import numpy as np
 import pytest
 
-from tinyllm.qwen4.tg import shard as tl_shard  # first: tinyllm.tg picks tinygrad's device before tinygrad is imported
-from tinyllm.qwen4.tg import speculative as spec
+from ugollm.qwen4.tg import shard as tl_shard  # first: ugollm.tg picks tinygrad's device before tinygrad is imported
+from ugollm.qwen4.tg import speculative as spec
 
 Tensor = tl_shard.Tensor
 F32, Q8_0 = 0, 8  # GGML types
@@ -76,7 +76,7 @@ def test_buffers_realized_together_stay_apart(monkeypatch: pytest.MonkeyPatch) -
     assert a.numpy().sum() == 6 and b.numpy().sum() == 0
 
 
-def test_gguf_shard_decodes_with_the_decoder_tinyllm_installs(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gguf_shard_decodes_with_the_decoder_ugollm_installs(monkeypatch: pytest.MonkeyPatch) -> None:
     from tinygrad.llm import gguf as tg_gguf
 
     seen: list[int] = []

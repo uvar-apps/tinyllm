@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Correctness and speed of tinyllm's BF16/F16 decode kernel on the GPU, on Qwen3.8-27B layer shapes.
+"""Correctness and speed of ugollm's BF16/F16 decode kernel on the GPU, on Qwen3.8-27B layer shapes.
 
     uv run python tools/dense_kernel_check.py                 # all shapes, 1 and 8 rows
     uv run python tools/dense_kernel_check.py --quick         # small shapes only, every code path
@@ -58,20 +58,20 @@ def to_float(bits: np.ndarray, half: bool) -> np.ndarray:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--quick", action="store_true")
-    ap.add_argument("--baseline", action="store_true", help="do not install tinyllm's kernel")
+    ap.add_argument("--baseline", action="store_true", help="do not install ugollm's kernel")
     ap.add_argument("--rows", default="1,8")
     ap.add_argument("--f16", action="store_true", help="F16 weights instead of BF16")
     ap.add_argument("--iters", type=int, default=20)
     args = ap.parse_args()
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     from tinygrad.llm.gguf import ggml_data_to_tensor
     from tinygrad.llm.kernels.amd import Linear
 
-    from tinyllm import tg
-    from tinyllm.tg import kernels
+    from ugollm import tg
+    from ugollm.tg import kernels
 
     tg.set_polling_wait()
     if not args.baseline:
@@ -108,10 +108,10 @@ def main() -> int:
             # fp16 weights in tinygrad's own path round BF16; compare relative to the row's scale
             scale = np.abs(x_np).astype(np.float64) @ np.abs(w_sample).T + 1e-30
             err = float(np.max(np.abs(y - ref) / scale))
-            path = "tinyllm" if getattr(layer, "_tinyllm_dense", None) else "tinygrad"
+            path = "ugollm" if getattr(layer, "_ugollm_dense", None) else "tinygrad"
             ms = statistics.median(times) * 1e3
             gbs = out_f * in_f * 2 / (ms / 1e3) / 1e9
-            tol = 2e-6 if path == "tinyllm" else 2e-3
+            tol = 2e-6 if path == "ugollm" else 2e-3
             bad = not err <= tol
             failed |= bad
             flag = "  FAIL" if bad else ""

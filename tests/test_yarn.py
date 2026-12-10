@@ -1,4 +1,4 @@
-"""YaRN (tinyllm.tg.yarn): the table tinygrad computes against Hugging Face's formula, the keys a session loads
+"""YaRN (ugollm.tg.yarn): the table tinygrad computes against Hugging Face's formula, the keys a session loads
 with, and which contexts serve accepts."""
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from tinyllm.tg import yarn as tl_yarn  # first: tinyllm.tg picks tinygrad's device before tinygrad is imported
+from ugollm.tg import yarn as tl_yarn  # first: ugollm.tg picks tinygrad's device before tinygrad is imported
 
 Transformer, YaRNConfig = tl_yarn.llm_model.Transformer, tl_yarn.llm_model.YaRNConfig
 precompute_freqs_cis = tl_yarn.llm_model.precompute_freqs_cis
@@ -112,7 +112,7 @@ def test_loading_gives_tinygrad_the_context_and_yarn(dev_model: Path) -> None:
 def test_reference_llama_cpp_takes_the_record_yarn() -> None:
     import sys
 
-    from tinyllm.oracle.llamacpp import ReferenceServer
+    from ugollm.oracle.llamacpp import ReferenceServer
 
     plain = ReferenceServer(Path("m.gguf"), Path(sys.executable), 262_144)
     assert "--rope-scaling" not in plain.cmd

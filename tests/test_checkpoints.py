@@ -1,4 +1,4 @@
-"""Prompt reuse past a divergence: the checkpoint bookkeeping (tinyllm.runner.checkpoints) on its own, and the
+"""Prompt reuse past a divergence: the checkpoint bookkeeping (ugollm.runner.checkpoints) on its own, and the
 runner resuming from a checkpoint on the development model (CPU), which must give exactly the logits that running
 the same calls without the detour gives."""
 
@@ -10,8 +10,8 @@ from typing import Any
 import numpy as np
 import pytest
 
-from tinyllm import tg  # noqa: F401  (chooses the device before a test imports tinygrad)
-from tinyllm.runner.checkpoints import Checkpoints, Ownership, common_prefix, plan
+from ugollm import tg  # noqa: F401  (chooses the device before a test imports tinygrad)
+from ugollm.runner.checkpoints import Checkpoints, Ownership, common_prefix, plan
 
 
 def test_common_prefix() -> None:
@@ -131,7 +131,7 @@ def test_plan_runs_only_what_the_caches_and_checkpoints_do_not_cover() -> None:
 
 
 def test_a_prompt_s_last_stretch_is_one_padded_call_where_programs_take_padding() -> None:
-    from tinyllm.tg.upstream import checkpoint_row, prefill_call
+    from ugollm.tg.upstream import checkpoint_row, prefill_call
 
     def calls(pos: int, end: int, padded: tuple[int, ...], limit: int = 32768) -> list[tuple[int, int]]:
         tail, out = (end - 1) // 256 * 256, []  # the checkpoint before the last call, where calls are cut
@@ -181,7 +181,7 @@ def test_checkpoints_hold_the_n_gram_convolution_state() -> None:
     from tinygrad import Tensor
     from tinygrad.llm.model import GatedDeltaNetBlock, TransformerBlock
 
-    from tinyllm.tg.upstream import UpstreamSession
+    from ugollm.tg.upstream import UpstreamSession
 
     ple, other = SimpleNamespace(), SimpleNamespace()  # stand-ins for tinygrad's PLELayer
     deltanet = [object.__new__(GatedDeltaNetBlock) for _ in range(3)]
@@ -211,7 +211,7 @@ def test_checkpoints_hold_the_n_gram_convolution_state() -> None:
 
 @pytest.fixture(scope="module")
 def runner(dev_model: Path) -> Any:
-    from tinyllm.runner.upstream import UpstreamRunner
+    from ugollm.runner.upstream import UpstreamRunner
 
     r = UpstreamRunner(dev_model, max_context=1024, chunk=32, checkpoints=4, checkpoint_every=16)
     r.warmup()

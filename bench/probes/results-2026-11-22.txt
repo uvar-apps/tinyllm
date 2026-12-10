@@ -3,7 +3,7 @@
 # CORRECTION (phase 0): every per-call time above 200 ms in this file is inflated. batch_probe.py waits
 # with Device.synchronize(), and tinygrad's default wait on this machine rounds a step longer than 200 ms
 # up to the next ~208 ms tick (415.6, 623.7, 831.7 ...). Times below 200 ms, including all decode steps
-# up to 8 rows, are accurate. Correct prefill numbers are in bench/baselines/, measured by `tinyllm bench`.
+# up to 8 rows, are accurate. Correct prefill numbers are in bench/baselines/, measured by `ugollm bench`.
 # batch_probe.py B model chunk steps
 ### batch 1 chunk 32
 B=1 load 17.0s

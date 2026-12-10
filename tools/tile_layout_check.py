@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Activations laid out by tile (tinyllm.tg.kernels.gemm.blocked_shape): the tiled kernel that reads them and the
+"""Activations laid out by tile (ugollm.tg.kernels.gemm.blocked_shape): the tiled kernel that reads them and the
 kernels that write them, against the same kernels on rows.
 
     DEV=KFD+AMD uv run python tools/tile_layout_check.py
@@ -40,15 +40,15 @@ def main() -> int:
     ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")  # before anything imports tinygrad
     import prefill_kernel_check as pkc
     from tinygrad.llm.gguf import ggml_data_to_tensor
     from tinygrad.llm.kernels.amd import Linear
 
-    from tinyllm.tg import Tensor, dtypes, kernels
-    from tinyllm.tg.kernels import deltafuse, gemm, hc, qsa
+    from ugollm.tg import Tensor, dtypes, kernels
+    from ugollm.tg.kernels import deltafuse, gemm, hc, qsa
 
     kernels.install()
     rng, failures = np.random.default_rng(0), 0
@@ -189,7 +189,7 @@ def main() -> int:
     own = (attn.transpose(1, 2).reshape(1, tokens, -1) * gate_view.sigmoid()).cast(dtypes.half).realize().numpy()[0]
     report(f"gated attention output kernel, {tokens} rows: against tinygrad's expression", got, own)
 
-    print(f"tinyllm tile layout check: {failures} failure(s)")
+    print(f"ugollm tile layout check: {failures} failure(s)")
     return 1 if failures else 0
 
 

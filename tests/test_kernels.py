@@ -1,4 +1,4 @@
-"""tinyllm's kernels: detection, layout and routing on the CPU, the kernels themselves on the GPU."""
+"""ugollm's kernels: detection, layout and routing on the CPU, the kernels themselves on the GPU."""
 
 from __future__ import annotations
 
@@ -9,14 +9,14 @@ import numpy as np
 import pytest
 from conftest import REPO
 
-from tinyllm import tg
+from ugollm import tg
 
 
 def _decoded(bits: np.ndarray, ggml_type: int, shape: tuple[int, int]):  # type: ignore[no-untyped-def]
     """A weight wrapped exactly as tinygrad's GGUF loader wraps one read from a file."""
     from tinygrad.llm.gguf import ggml_data_to_tensor
 
-    from tinyllm.tg import Tensor
+    from ugollm.tg import Tensor
 
     raw = Tensor(bits.reshape(-1).view(np.uint8)).realize()
     return ggml_data_to_tensor(raw, bits.size, ggml_type).reshape(shape).cast("float16")
@@ -25,8 +25,8 @@ def _decoded(bits: np.ndarray, ggml_type: int, shape: tuple[int, int]):  # type:
 def test_find_dense_recognises_bf16_and_f16_and_nothing_else() -> None:
     from tinygrad.llm.gguf import ggml_data_to_tensor
 
-    from tinyllm.tg import Tensor
-    from tinyllm.tg.kernels import find_dense
+    from ugollm.tg import Tensor
+    from ugollm.tg.kernels import find_dense
 
     bits = np.arange(64 * 32, dtype=np.uint16).reshape(64, 32)
     for ggml_type in (30, 1):
@@ -54,7 +54,7 @@ def test_find_dense_recognises_bf16_and_f16_and_nothing_else() -> None:
     ],
 )
 def test_layout(out_features: int, tokens: int, expected: tuple[int, int, int]) -> None:
-    from tinyllm.tg.kernels.dense import _layout
+    from ugollm.tg.kernels.dense import _layout
 
     tile, waves, rows = _layout(out_features, tokens)
     assert (tile, waves, rows) == expected
@@ -64,7 +64,7 @@ def test_layout(out_features: int, tokens: int, expected: tuple[int, int, int]) 
 def test_hook_is_idempotent_and_leaves_cpu_layers_alone() -> None:
     from tinygrad.llm.kernels.amd import Linear
 
-    from tinyllm.tg import Tensor, kernels
+    from ugollm.tg import Tensor, kernels
 
     kernels.install()
     hooked = Linear.__call__
@@ -77,7 +77,7 @@ def test_hook_is_idempotent_and_leaves_cpu_layers_alone() -> None:
     x = np.random.default_rng(0).standard_normal((2, 64)).astype(np.float32)
     got = layer(Tensor(x)).numpy()
     # on the CPU the layer is not eligible and keeps tinygrad's path (which rounds bf16 to fp16 first)
-    assert layer._tinyllm_dense is None
+    assert layer._ugollm_dense is None
     weights = (bits.astype(np.uint32) << 16).view(np.float32).astype(np.float16).astype(np.float32)
     np.testing.assert_allclose(got, x @ weights.T, rtol=1e-3, atol=1e-3)
 
@@ -87,8 +87,8 @@ def test_sparse_attention_hook_is_idempotent_and_leaves_other_layers_alone() -> 
 
     from tinygrad.llm.model import Indexer, TransformerBlock
 
-    from tinyllm.tg import Tensor, kernels
-    from tinyllm.tg.kernels import qsa
+    from ugollm.tg import Tensor, kernels
+    from ugollm.tg.kernels import qsa
 
     kernels.install()
     hooked = (TransformerBlock._attention, TransformerBlock._indexer_mask, Indexer._init_state)
@@ -110,7 +110,7 @@ def test_sparse_attention_hook_is_idempotent_and_leaves_other_layers_alone() -> 
 def _q4_decoded(ggml_type: int, rows: int, cols: int):  # type: ignore[no-untyped-def]
     from tinygrad.llm.gguf import ggml_data_to_tensor
 
-    from tinyllm.tg import Tensor
+    from ugollm.tg import Tensor
 
     block = 18 if ggml_type == 2 else 20
     raw = Tensor(np.arange(rows * cols // 32 * block, dtype=np.uint32).astype(np.uint8)).realize()
@@ -120,8 +120,8 @@ def _q4_decoded(ggml_type: int, rows: int, cols: int):  # type: ignore[no-untype
 def test_find_q4_recognises_q4_0_and_q4_1_only() -> None:
     from tinygrad.llm.gguf import ggml_data_to_tensor
 
-    from tinyllm.tg import Tensor
-    from tinyllm.tg.kernels import find_dense, find_q4
+    from ugollm.tg import Tensor
+    from ugollm.tg.kernels import find_dense, find_q4
 
     for ggml_type, block in ((2, 18), (3, 20)):
         found = find_q4(_q4_decoded(ggml_type, 8, 64), 64)
@@ -139,8 +139,8 @@ def test_prefill_finders_recognise_their_own_types_only() -> None:
 
     from tinygrad.llm.gguf import ggml_data_to_tensor
 
-    from tinyllm.tg import Tensor
-    from tinyllm.tg.kernels import iq4xs, q6k, q8, q45k
+    from ugollm.tg import Tensor
+    from ugollm.tg.kernels import iq4xs, q6k, q8, q45k
 
     finders = {"q45k": q45k.find_q45k, "iq4xs": iq4xs.find_iq4xs, "q6k": q6k.find_q6k, "q8": q8.find_q8}
     # ggml type: (bytes per 256 weights, the finder that serves it)
@@ -160,8 +160,8 @@ def test_q2_0_decodes_as_ggml_does() -> None:
     """ggml's dequantize_row_q2_0: d * (q - 1), weight j in bits 2(j % 4) of byte j // 4."""
     from tinygrad.llm import gguf as tg_gguf
 
-    from tinyllm.tg import Tensor
-    from tinyllm.tg.kernels import moe_small
+    from ugollm.tg import Tensor
+    from ugollm.tg.kernels import moe_small
 
     moe_small.install_decoders()
     moe_small.install_decoders()  # once is enough, twice is harmless
@@ -180,8 +180,8 @@ def test_q2_0_decodes_as_ggml_does() -> None:
 def test_find_small_recognises_q5_0_q5_1_and_q2_0_only() -> None:
     from tinygrad.llm import gguf as tg_gguf
 
-    from tinyllm.tg import Tensor
-    from tinyllm.tg.kernels import moe_small
+    from ugollm.tg import Tensor
+    from ugollm.tg.kernels import moe_small
 
     moe_small.install_decoders()
     # ggml type: bytes per 256 weights; Q5_0 has Q5_K's size and Q2_0 is new
@@ -204,14 +204,14 @@ def test_find_small_recognises_q5_0_q5_1_and_q2_0_only() -> None:
 def test_ngram_rows_read_from_the_file_match_tinygrad_s_own(  # type: ignore[no-untyped-def]
     tmp_path, monkeypatch, mapped: bool, cached: bool
 ) -> None:
-    """`tinyllm.tg.ngram.FileRows` writes the same host slots as `GGUFPackedTable.write`, cached rows or not: a
+    """`ugollm.tg.ngram.FileRows` writes the same host slots as `GGUFPackedTable.write`, cached rows or not: a
     write of a few positions row by row, one of many positions through the mapping (`mapped`) split over the
     thread pool. Not `cached`: no row is taken from the page cache by the first pass, so the pool reads them all."""
     from pathlib import Path
 
     from tinygrad.llm.gguf import GGUFPackedTable
 
-    from tinyllm.tg import Tensor, ngram
+    from ugollm.tg import Tensor, ngram
 
     monkeypatch.setattr(ngram, "MAPPED", mapped)
     rows, width, row_bytes, header = 1000, 64, 36, 100  # IQ4_NL rows of 64 weights: 2 blocks of 18 bytes
@@ -240,14 +240,14 @@ def test_ngram_rows_read_from_the_file_match_tinygrad_s_own(  # type: ignore[no-
 
 
 def test_ngram_row_ids_match_tinygrad_s_hashing() -> None:
-    """`tinyllm.tg.ngram.row_ids` (numpy) gives `PLELayer.write_rows`' rows: EOS tokens, starts near 0, and
+    """`ugollm.tg.ngram.row_ids` (numpy) gives `PLELayer.write_rows`' rows: EOS tokens, starts near 0, and
     Qwen3.8-Flash-Next's multipliers (products near 2**63)."""
     import random
     from types import SimpleNamespace
 
     from tinygrad.llm.model import PLELayer
 
-    from tinyllm.tg import ngram
+    from ugollm.tg import ngram
 
     ple = SimpleNamespace(
         multipliers=[23703573157769, 20109073645365, 8052911324071],
@@ -267,8 +267,8 @@ def test_ngram_row_ids_match_tinygrad_s_hashing() -> None:
 def test_dense_mm_serves_multiples_of_16_rows_of_large_layers() -> None:
     from types import SimpleNamespace
 
-    from tinyllm.tg import Tensor
-    from tinyllm.tg.kernels import densemm
+    from ugollm.tg import Tensor
+    from ugollm.tg.kernels import densemm
 
     layer = SimpleNamespace(out_features=5120)
     for rows, served in ((1, False), (8, False), (12, False), (16, True), (24, False), (32, True), (128, True)):
@@ -297,13 +297,13 @@ ALL_KERNELS += ("delta",)
     ],
 )
 def test_kernel_selection_from_the_environment(value: str | None, expected: tuple[str, ...]) -> None:
-    from tinyllm.tg.kernels import ENV, requested
+    from ugollm.tg.kernels import ENV, requested
 
     assert requested({} if value is None else {ENV: value}) == expected
 
 
 def test_unknown_kernel_names_are_rejected() -> None:
-    from tinyllm.tg.kernels import ENV, install, requested
+    from ugollm.tg.kernels import ENV, install, requested
 
     with pytest.raises(ValueError, match="unknown kernel"):
         requested({ENV: "q5"})
@@ -432,7 +432,7 @@ def test_kernel_on_the_gpu(check: list[str]) -> None:
             cmd += ["--rows", "1,3,8,32"]
         proc = subprocess.run(cmd, capture_output=True, text=True, cwd=REPO, timeout=600, env=_gpu_env())
         assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-2000:]
-        assert ("tinyllm" in proc.stdout or "draws match" in proc.stdout) and "FAIL" not in proc.stdout
+        assert ("ugollm" in proc.stdout or "draws match" in proc.stdout) and "FAIL" not in proc.stdout
 
 
 @pytest.mark.gpu
@@ -440,7 +440,7 @@ def test_flash_next_resumes_from_checkpoints_past_the_sparse_attention_bound() -
     """Qwen3.8-Flash-Next `UD-IQ4_XS`: resuming from a checkpoint gives the logits of the calls it replaces, bit for
     bit, before the 2,051-position bound (request 2 at 2,048) and past it (request 3, where the indexer selects),
     with the n-gram embedding's state in the checkpoint."""
-    from tinyllm.weights.resolve import find_model
+    from ugollm.weights.resolve import find_model
 
     try:
         path = find_model("Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf")
@@ -458,7 +458,7 @@ def test_flash_next_first_run_of_a_prompt_equals_later_runs() -> None:
     prompt, which makes every program's first call, gives the logits of the capture and of a replay bit for bit, and
     no layer has tinygrad's fp16 kernel turned off. The first symbolic call used to turn it off for the DeltaNet
     alpha/beta projections, and the later runs then rounded them to fp16."""
-    from tinyllm.weights.resolve import find_model
+    from ugollm.weights.resolve import find_model
 
     try:
         path = find_model("Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf")
@@ -477,8 +477,8 @@ def test_flash_next_verify_computes_rows_independently_and_rolls_back() -> None:
     drafts and of a chain continued to 7, a rollback puts back the state after the accepted row, the n-gram layer's
     included, after both and after a copied block's of 15, and a continued chain's drafts are those of one chain of
     7, its verify's first rows those of the 4-draft verify (`tools/verify_rows_check.py`)."""
-    from tinyllm.server.serve import find_mtp
-    from tinyllm.weights.resolve import find_model
+    from ugollm.server.serve import find_mtp
+    from ugollm.weights.resolve import find_model
 
     try:
         path = find_model("Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf")
@@ -494,10 +494,10 @@ def test_flash_next_verify_computes_rows_independently_and_rolls_back() -> None:
 
 @pytest.mark.gpu
 def test_flash_next_fused_deltanet_prefill_matches_tinygrad_s() -> None:
-    """Qwen3.8-Flash-Next `UD-IQ4_XS` (`tools/deltanet_check.py`): the DeltaNet block's prefill on tinyllm's kernels
+    """Qwen3.8-Flash-Next `UD-IQ4_XS` (`tools/deltanet_check.py`): the DeltaNet block's prefill on ugollm's kernels
     (convolution, norms and output gate around a scan with a state row on 4 lanes) against tinygrad's own path, at
     position 0 and later, and for a padded call with the state kept inside it."""
-    from tinyllm.weights.resolve import find_model
+    from ugollm.weights.resolve import find_model
 
     try:
         path = find_model("Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf")
@@ -515,8 +515,8 @@ def test_flash_next_padded_prefill_call_ends_in_and_keeps_the_right_state() -> N
     DeltaNet block and the n-gram layer in the state after its last real row, keeps the state at the grid's last
     position before its end for the checkpoint, and its logits choose as plain calls' do
     (`tools/padded_call_check.py`). A 640-row program: its checkpoint row (512) is 128 rows before its end."""
-    from tinyllm.server.serve import find_mtp
-    from tinyllm.weights.resolve import find_model
+    from ugollm.server.serve import find_mtp
+    from ugollm.weights.resolve import find_model
 
     try:
         path = find_model("Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf")
@@ -524,7 +524,7 @@ def test_flash_next_padded_prefill_call_ends_in_and_keeps_the_right_state() -> N
         pytest.skip(str(e))
     if find_mtp(path) is None:
         pytest.skip(f"no MTP block next to {path.name}")
-    env = {**_gpu_env(), "TINYLLM_STATIC_SIZES": "640"}  # one padded program besides the full chunk's
+    env = {**_gpu_env(), "UGOLLM_STATIC_SIZES": "640"}  # one padded program besides the full chunk's
     cmd = [sys.executable, "tools/padded_call_check.py", str(path), "--length", "640"]
     proc = subprocess.run(cmd, capture_output=True, text=True, cwd=REPO, timeout=2400, env=env)
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-2000:]
@@ -536,8 +536,8 @@ def test_flash_next_resumes_from_a_checkpoint_taken_inside_a_padded_call() -> No
     """Qwen3.8-Flash-Next `UD-IQ4_XS` with its MTP block (`tools/checkpoint_check.py --mtp find`): the next request
     resumes at the state the prompt's padded last call kept, bit for bit whatever was decoded in between and up to
     rounding against calls that end there; the checkpoints taken while decoding stay bit for bit."""
-    from tinyllm.server.serve import find_mtp
-    from tinyllm.weights.resolve import find_model
+    from ugollm.server.serve import find_mtp
+    from ugollm.weights.resolve import find_model
 
     try:
         path = find_model("Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf")
@@ -555,4 +555,4 @@ def test_flash_next_resumes_from_a_checkpoint_taken_inside_a_padded_call() -> No
 def _gpu_env() -> dict[str, str]:
     import os
 
-    return {k: v for k, v in os.environ.items() if k not in ("TINYLLM_DEVICE", "DEV")}
+    return {k: v for k, v in os.environ.items() if k not in ("UGOLLM_DEVICE", "DEV")}

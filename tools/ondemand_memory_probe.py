@@ -45,7 +45,7 @@ def main() -> int:
     ap.add_argument("--chunk-mib", type=int, default=256)
     args = ap.parse_args()
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     import numpy as np

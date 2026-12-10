@@ -1,5 +1,5 @@
-"""The batched draft-and-verify cycles that `tinyllm serve --sessions N --batch-verify` runs on Qwen3.8-Flash-Next
-(`tinyllm.sessions.flash_verify_step.VerifyBatch`, C5): whether a session gives what any other session gives in any
+"""The batched draft-and-verify cycles that `ugollm serve --sessions N --batch-verify` runs on Qwen3.8-Flash-Next
+(`ugollm.sessions.flash_verify_step.VerifyBatch`, C5): whether a session gives what any other session gives in any
 place of a cycle, over many cycles of every count's programs, and whether a session goes from batched cycles to C1's
 draft-and-verify cycles and back with its host state in order. Flash-Next's own copy of
 `tools/verify_batch_rows_check.py` (Qwen4's): a program's kernels come from a search, and what a search chose belongs
@@ -7,7 +7,7 @@ to the set built (docs/07 16.2), so each set is checked.
 
     DEV=KFD+AMD uv run python tools/flash_verify_rows_check.py <model.gguf> --programs DIR --verify-programs DIR2
 
-The runner is built and warmed up as `tinyllm serve` builds it, the sessions as `--sessions N` makes them, and the
+The runner is built and warmed up as `ugollm serve` builds it, the sessions as `--sessions N` makes them, and the
 batched programs as `--batch-verify` builds them (loaded from --verify-programs, or captured and saved there: the
 server given `--program-cache DIR` keeps them in DIR/verify).
 
@@ -66,8 +66,8 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    from tinyllm import qwen4
-    from tinyllm.server.serve import (
+    from ugollm import qwen4
+    from ugollm.server.serve import (
         ARCH_BEAM,
         ARCH_CHUNK,
         ARCH_COPY,
@@ -86,20 +86,20 @@ def main() -> int:
         raise SystemExit(f"no MTP block next to {args.model.name}")
     if ARCH_BEAM[arch]:
         os.environ.setdefault("JITBEAM", str(ARCH_BEAM[arch]))
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
-    from tinyllm.engine.sampling import Sampler, SamplingParams
-    from tinyllm.runner.checkpoints import CHECKPOINTS
-    from tinyllm.runner.upstream import UpstreamRunner
-    from tinyllm.sessions import flash as s_flash
-    from tinyllm.sessions import flash_verify as qv
-    from tinyllm.sessions.flash_verify_step import VerifyBatch
-    from tinyllm.tg.sampler import CANDIDATES
-    from tinyllm.tg.tokenizer import GGUFTokenizer
+    from ugollm.engine.sampling import Sampler, SamplingParams
+    from ugollm.runner.checkpoints import CHECKPOINTS
+    from ugollm.runner.upstream import UpstreamRunner
+    from ugollm.sessions import flash as s_flash
+    from ugollm.sessions import flash_verify as qv
+    from ugollm.sessions.flash_verify_step import VerifyBatch
+    from ugollm.tg.sampler import CANDIDATES
+    from ugollm.tg.tokenizer import GGUFTokenizer
 
     start = time.perf_counter()
-    runner = UpstreamRunner(  # as `tinyllm.sessions.flash_verify_serve` builds it, with the server's defaults
+    runner = UpstreamRunner(  # as `ugollm.sessions.flash_verify_serve` builds it, with the server's defaults
         args.model,
         default_context(args.model),
         chunk=ARCH_CHUNK[arch],
@@ -150,7 +150,7 @@ def main() -> int:
     )
 
     tok = GGUFTokenizer(runner.kv)
-    text = (Path(__file__).resolve().parent.parent / "src" / "tinyllm" / "tg" / "upstream.py").read_text()
+    text = (Path(__file__).resolve().parent.parent / "src" / "ugollm" / "tg" / "upstream.py").read_text()
     prompt = tok.encode(text[: args.chars])
     call, kpool = runner.chunk, None
     for b in session.model.blk:

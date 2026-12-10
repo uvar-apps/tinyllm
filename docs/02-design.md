@@ -1,4 +1,4 @@
-# tinyllm — Design
+# ugollm — Design
 
 Status: draft 1, 2026-11-22. Based on tinygrad commit `cdabdcb` (0.14.0, 2026-11-22).
 Companion documents: [01-research-findings.md](01-research-findings.md) (evidence and measurements),
@@ -6,7 +6,7 @@ Companion documents: [01-research-findings.md](01-research-findings.md) (evidenc
 
 ## 1. What we are building
 
-tinyllm is an OpenAI-compatible LLM server for quantized GGUF models, built on tinygrad.
+ugollm is an OpenAI-compatible LLM server for quantized GGUF models, built on tinygrad.
 It aims to do on one workstation what vLLM does on datacenter GPUs: serve several concurrent
 requests from one copy of the weights, reuse cached state between requests, and run the
 hardware close to its physical limits.
@@ -125,7 +125,7 @@ KV entries are addressed by position and never change once written, so any prefi
 
 **Checkpoints.** The engine copies the recurrent and convolution state (150 MiB, about 1.5 ms) at chosen positions: the end of the prompt, the end of each generated turn, and every few thousand tokens of a long prefill. A request whose tokens match a cached sequence up to position `p` resumes from the latest checkpoint at or before `p` and prefills only what follows. Without checkpoints, any edit to earlier conversation history would force a full re-prefill, which is what upstream does today.
 
-*Built for one sequence (phase 1 runner, `tinyllm.runner.checkpoints`).* The case that matters most is a coding agent's loop. Each request repeats the conversation with the previous reply re-rendered by the chat template, and a client that does not send `reasoning_content` back gets that reply rendered without its reasoning. The new prompt then departs from the held tokens where the reply starts, and all-or-nothing reuse re-prefilled the whole conversation on every step. `UpstreamRunner` keeps up to eight checkpoints (`tinyllm serve --state-checkpoints N`). They are taken in two places:
+*Built for one sequence (phase 1 runner, `ugollm.runner.checkpoints`).* The case that matters most is a coding agent's loop. Each request repeats the conversation with the previous reply re-rendered by the chat template, and a client that does not send `reasoning_content` back gets that reply rendered without its reasoning. The new prompt then departs from the held tokens where the reply starts, and all-or-nothing reuse re-prefilled the whole conversation on every step. `UpstreamRunner` keeps up to eight checkpoints (`ugollm serve --state-checkpoints N`). They are taken in two places:
 
 - before each prompt's last prefill call, which puts one at most one chunk before the point where the reply starts, without splitting a call;
 - every 256 tokens while decoding, for replies that are re-rendered with their reasoning but differ later, in a tool call's formatting say.
@@ -156,7 +156,7 @@ Initial buckets, chosen to match the kernel regimes measured on this machine:
 | verify | (1,8), later (2,4) | same, logits at every position |
 | prefill | (1,128) for one prompt, (4,32) for concurrent prompts; a smaller chunk when decode rows are waiting, since a pass blocks them for its whole duration | FP16 matrix-multiply cores with in-kernel dequantization |
 
-Programs are compiled on first use and kept. Compiled programs are pickled to disk, keyed by model file hash, tinygrad commit, device and bucket, so later starts skip JIT capture (F7). The phase 1 server does this for its whole set of programs at once (`tinyllm.tg.programs`: one file per model and settings, keyed by the model files' names, sizes and times and by the sources of tinygrad and `tinyllm/tg`).
+Programs are compiled on first use and kept. Compiled programs are pickled to disk, keyed by model file hash, tinygrad commit, device and bucket, so later starts skip JIT capture (F7). The phase 1 server does this for its whole set of programs at once (`ugollm.tg.programs`: one file per model and settings, keyed by the model files' names, sizes and times and by the sources of tinygrad and `ugollm/tg`).
 
 `Runner` is an interface. Phase 1 ships `UpstreamRunner`, an adapter over `tinygrad.llm`'s model class with one stream, to get a working server immediately. Phase 2 adds `SlotRunner` with our own model graphs. The engine does not change between them.
 
@@ -200,7 +200,7 @@ What the `amd_rdna` pack does today, by regime:
 | small dense fp16/bf16 matrices | fp16 matrix-vector kernel | either |
 | anything else | generic graph on lazily decoded weights | slow path |
 
-Packed formats with native kernels: Q8_0, Q2_K to Q6_K, IQ1_S to IQ4_XS, IQ4_NL, MXFP4. Not covered: **Q4_0 and Q4_1**, and **float matrices with more than 2,048 outputs**, which take generic code generation. Those gaps hit two of the four priority formats. A plain Q4_0 file runs 89% of its weights on generic code. All of a BF16 file does, and so do the BF16 parts of mixed files: the output head of `UD-Q8_K_XL` reads at 9 GB/s and takes 62% of its decode step. Closing both gaps is phase 0B (research findings, section 5.5). Both gaps are closed by tinyllm's own kernels in `tinyllm.tg.kernels`, routed through a hook on tinygrad's `Linear` so they already serve the upstream engine of phases 0 and 1. `dense` reads BF16/F16 weights at the bandwidth limit for 1 to 8 rows, and `dense_mm` runs their prefill on the matrix cores. `q4` gives Q4_0/Q4_1 the integer-dot decode and matrix-core prefill paths that tinygrad has for its other formats. `q6k` and `q8` replace tinygrad's matrix-core prefill for Q6_K and Q8_0 with a loop that overlaps more loads (`wmma.py`) and a packed fp16 conversion; `q45k` and `iq4xs` do the same for Q4_K, Q5_K and IQ4_XS up to 32 rows. `TINYLLM_KERNELS` selects them.
+Packed formats with native kernels: Q8_0, Q2_K to Q6_K, IQ1_S to IQ4_XS, IQ4_NL, MXFP4. Not covered: **Q4_0 and Q4_1**, and **float matrices with more than 2,048 outputs**, which take generic code generation. Those gaps hit two of the four priority formats. A plain Q4_0 file runs 89% of its weights on generic code. All of a BF16 file does, and so do the BF16 parts of mixed files: the output head of `UD-Q8_K_XL` reads at 9 GB/s and takes 62% of its decode step. Closing both gaps is phase 0B (research findings, section 5.5). Both gaps are closed by ugollm's own kernels in `ugollm.tg.kernels`, routed through a hook on tinygrad's `Linear` so they already serve the upstream engine of phases 0 and 1. `dense` reads BF16/F16 weights at the bandwidth limit for 1 to 8 rows, and `dense_mm` runs their prefill on the matrix cores. `q4` gives Q4_0/Q4_1 the integer-dot decode and matrix-core prefill paths that tinygrad has for its other formats. `q6k` and `q8` replace tinygrad's matrix-core prefill for Q6_K and Q8_0 with a loop that overlaps more loads (`wmma.py`) and a packed fp16 conversion; `q45k` and `iq4xs` do the same for Q4_K, Q5_K and IQ4_XS up to 32 rows. `UGOLLM_KERNELS` selects them.
 
 The roadmap for "the most advanced algorithms for 8, 6 and 4-bit execution" follows directly from F2 and F6:
 
@@ -265,16 +265,16 @@ Correctness rule: under greedy decoding, output with speculation on must be toke
 
 - Prometheus metrics modelled on vLLM's: running and waiting requests, time to first token, inter-token latency, end-to-end latency, prompt and generated tokens, prefix-cache hit tokens, speculative acceptance rate, step time by kind and bucket, memory in use.
 - A per-step trace (kind, rows, tokens, milliseconds, bytes read) that the benchmark harness consumes directly.
-- Kernel-level profiling through tinygrad's profiler and AMD performance counters, wrapped in a `tinyllm profile` command.
+- Kernel-level profiling through tinygrad's profiler and AMD performance counters, wrapped in a `ugollm profile` command.
 
 ### 4.14 Configuration
 
 ```
-tinyllm serve  <model>  [--ctx 32768] [--slots 4] [--spec auto|mtp|dflash:<file>|ngram|off]
+ugollm serve  <model>  [--ctx 32768] [--slots 4] [--spec auto|mtp|dflash:<file>|ngram|off]
                         [--device auto|amd|nv|cpu] [--host] [--port] [--api-key]
-tinyllm bench  <model>  [--prefill N] [--decode N] [--streams N] [--json out.json]
-tinyllm inspect <model>           # architecture, tensor types, memory plan
-tinyllm pull   <hf-repo>[:quant]  # download into the local model directory
+ugollm bench  <model>  [--prefill N] [--decode N] [--streams N] [--json out.json]
+ugollm inspect <model>           # architecture, tensor types, memory plan
+ugollm pull   <hf-repo>[:quant]  # download into the local model directory
 ```
 
 `<model>` is a local path, a Hugging Face reference, or an alias from a small registry file.
@@ -347,7 +347,7 @@ The planner computes this table from the model's state layout at startup, refuse
 
 ### Questions answered in phase 0
 
-**1. Which independent reference is available?** llama.cpp, built CPU-only from tag `b12629` by `tools/build_ref_llamacpp.sh` (the system install could not be repaired without adding Intel MKL). `tinyllm oracle reference` walks a stored greedy path and asks llama.cpp for its next-token distribution at each position.
+**1. Which independent reference is available?** llama.cpp, built CPU-only from tag `b12629` by `tools/build_ref_llamacpp.sh` (the system install could not be repaired without adding Intel MKL). `ugollm oracle reference` walks a stored greedy path and asks llama.cpp for its next-token distribution at each position.
 
 | Record (tinygrad engine) | Same top token as llama.cpp | Mean / max log-probability difference | Tokenizer |
 |---|---|---|---|
@@ -366,7 +366,7 @@ runner and frontend import no web code. Jinja2 renders chat templates in its imm
 ## 11. Repository layout
 
 ```
-src/tinyllm/
+src/ugollm/
   tg/          shim over the pinned tinygrad (devices, tensors, JIT, gguf, upstream kernels)
   weights/     GGUF store, model resolver, repack cache
   ops/         op interface, packs/{generic,amd_rdna}

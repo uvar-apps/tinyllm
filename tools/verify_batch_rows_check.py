@@ -1,12 +1,12 @@
-"""The batched draft-and-verify cycles that `tinyllm serve --sessions N --batch-verify` runs
-(`tinyllm.sessions.qwen4_verify_step.VerifyBatch`), on Qwen4-35B-A3B: whether a session gives what any other session
+"""The batched draft-and-verify cycles that `ugollm serve --sessions N --batch-verify` runs
+(`ugollm.sessions.qwen4_verify_step.VerifyBatch`), on Qwen4-35B-A3B: whether a session gives what any other session
 gives in any place of a cycle, over many cycles of every count's programs, and whether a session goes from batched
 cycles to C1's draft-and-verify cycles and back with its host state in order. As `tools/batch_rows_check.py` checks
 C3's set: a program's kernels come from a search, and what a search chose belongs to the set built (docs/07 16.2).
 
     DEV=KFD+AMD uv run python tools/verify_batch_rows_check.py <first shard> --programs DIR --verify-programs DIR2
 
-The runner is built and warmed up as `tinyllm serve` builds it, the sessions as `--sessions N` makes them, and the
+The runner is built and warmed up as `ugollm serve` builds it, the sessions as `--sessions N` makes them, and the
 batched programs as `--batch-verify` builds them (loaded from --verify-programs, or captured and saved there: the
 server given `--program-cache DIR` keeps them in DIR/verify).
 
@@ -59,25 +59,25 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    from tinyllm import qwen4
+    from ugollm import qwen4
 
     if not qwen4.handles(args.model):
         raise SystemExit(f"{args.model} is not Qwen4-35B-A3B")
-    from tinyllm.qwen4 import serve as q4_serve
+    from ugollm.qwen4 import serve as q4_serve
 
     if q4_serve.BEAM:
         os.environ.setdefault("JITBEAM", str(q4_serve.BEAM))
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
-    from tinyllm.engine.sampling import Sampler, SamplingParams
-    from tinyllm.qwen4.runner import Qwen4Runner
-    from tinyllm.qwen4.tg.tokenizer import Qwen4Tokenizer
-    from tinyllm.runner.checkpoints import CHECKPOINTS
-    from tinyllm.sessions import qwen4 as s_qwen4
-    from tinyllm.sessions import qwen4_verify as qv
-    from tinyllm.sessions.qwen4_verify_step import VerifyBatch
-    from tinyllm.weights import gguf
+    from ugollm.engine.sampling import Sampler, SamplingParams
+    from ugollm.qwen4.runner import Qwen4Runner
+    from ugollm.qwen4.tg.tokenizer import Qwen4Tokenizer
+    from ugollm.runner.checkpoints import CHECKPOINTS
+    from ugollm.sessions import qwen4 as s_qwen4
+    from ugollm.sessions import qwen4_verify as qv
+    from ugollm.sessions.qwen4_verify_step import VerifyBatch
+    from ugollm.weights import gguf
 
     kv = gguf.read(args.model, header_only=True).kv
     start = time.perf_counter()
@@ -117,7 +117,7 @@ def main() -> int:
     )
 
     tok = Qwen4Tokenizer(runner.kv)
-    text = (Path(__file__).resolve().parent.parent / "src" / "tinyllm" / "tg" / "upstream.py").read_text()
+    text = (Path(__file__).resolve().parent.parent / "src" / "ugollm" / "tg" / "upstream.py").read_text()
     prompt = tok.encode(text[: args.chars])
     call, kpool = runner.chunk, None
     for b in session.model.blk:

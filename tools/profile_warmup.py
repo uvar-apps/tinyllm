@@ -9,7 +9,7 @@ Python time spent in each part of tinygrad, plus time spent inside the kernel co
     uv run python tools/profile_warmup.py <model.gguf> [--device amd] [--ctx 4096]
 
 cProfile slows Python-heavy code, so read the shares, and take absolute start-up times from
-`tinyllm bench`.
+`ugollm bench`.
 """
 
 from __future__ import annotations
@@ -47,11 +47,11 @@ def main() -> None:
     ap.add_argument("--chunk", type=int, default=32)
     args = ap.parse_args()
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure(args.device)
-    from tinyllm import tg
-    from tinyllm.tg.upstream import UpstreamSession
+    from ugollm import tg
+    from ugollm.tg.upstream import UpstreamSession
 
     # `compile` runs only when tinygrad's on-disk cache of compiled kernels misses
     compile_stats = {"calls": 0, "seconds": 0.0}

@@ -6,7 +6,7 @@ import struct
 from pathlib import Path
 from typing import Any
 
-from tinyllm.weights import quant
+from ugollm.weights import quant
 
 _STRING, _ARRAY = 8, 9
 

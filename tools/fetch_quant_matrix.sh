@@ -11,11 +11,11 @@
 #
 #   tools/fetch_quant_matrix.sh q4 q6 q8 bf16 q4_0   # any subset, in the order given
 #
-# Files land under $TINYLLM_MODEL_DIR (default ~/.cache/models)/<publisher>/Qwen3.8-27B-GGUF.
+# Files land under $UGOLLM_MODEL_DIR (default ~/.cache/models)/<publisher>/Qwen3.8-27B-GGUF.
 # Interrupted downloads resume.
 set -euo pipefail
 
-ROOT="${TINYLLM_MODEL_DIR:-$HOME/.cache/models}"
+ROOT="${UGOLLM_MODEL_DIR:-$HOME/.cache/models}"
 HF="${HF_CLI:-hf}"
 
 for which in "$@"; do

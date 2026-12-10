@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Qwen4-35B-A3B's copy of tools/moe_mm_check.py: its grouped kernel (`tinyllm.qwen4.tg.kernels.moe_mm`, Q6_K
-too) through its expert layers (`tinyllm.qwen4.tg.kernels.hook.Experts`); `--set` sets Qwen4's module.
+"""Qwen4-35B-A3B's copy of tools/moe_mm_check.py: its grouped kernel (`ugollm.qwen4.tg.kernels.moe_mm`, Q6_K
+too) through its expert layers (`ugollm.qwen4.tg.kernels.hook.Experts`); `--set` sets Qwen4's module.
 tools/moe_mm_check.py checks every other model's.
 
-Grouped expert prefill (tinyllm.tg.kernels.moe_mm) against float64, and its speed against the one-row kernels.
+Grouped expert prefill (ugollm.tg.kernels.moe_mm) against float64, and its speed against the one-row kernels.
 
     DEV=KFD+AMD uv run python tools/moe_mm_check.py [--types q4_k,q5_1] [--tokens 33,128,2048] [--quick]
     DEV=KFD+AMD uv run python tools/moe_mm_check.py --no-grouped     # the one-row kernels, for comparison
@@ -106,17 +106,17 @@ def main() -> int:
     if args.qwen4:
         args.experts, args.slots = 256, 8
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     from tinygrad.llm import gguf as tg_gguf
     from tinygrad.llm.kernels.amd import ExpertWeights
 
-    from tinyllm import tg
-    from tinyllm.qwen4.tg.kernels import hook as q4_hook
-    from tinyllm.qwen4.tg.kernels import moe_mm
-    from tinyllm.tg import kernels
-    from tinyllm.tg.kernels import moe_small
+    from ugollm import tg
+    from ugollm.qwen4.tg.kernels import hook as q4_hook
+    from ugollm.qwen4.tg.kernels import moe_mm
+    from ugollm.tg import kernels
+    from ugollm.tg.kernels import moe_small
 
     for setting in args.set:
         name, value = setting.split("=", 1)
@@ -144,7 +144,7 @@ def main() -> int:
     if args.fused:
         for kind in args.types.split(","):
             failed |= fused_check(args, kind, rng, experts, token_counts)
-        print(f"tinyllm moe_mm check: {'FAIL' if failed else 'all ok'}")
+        print(f"ugollm moe_mm check: {'FAIL' if failed else 'all ok'}")
         return 1 if failed else 0
     for kind in args.types.split(","):
         ggml_type, elems, _, _ = TYPES[kind]
@@ -192,7 +192,7 @@ def main() -> int:
                     f"{err:9.2e}{'  FAIL' if bad else ''}"
                 )
             del raw, decoded
-    print(f"tinyllm moe_mm check: {'FAIL' if failed else 'all ok'}")
+    print(f"ugollm moe_mm check: {'FAIL' if failed else 'all ok'}")
     return 1 if failed else 0
 
 
@@ -201,8 +201,8 @@ def fused_check(args: argparse.Namespace, kind: str, rng: np.random.Generator, e
     from tinygrad.llm import gguf as tg_gguf
     from tinygrad.llm.kernels.amd import ExpertWeights
 
-    from tinyllm import tg
-    from tinyllm.qwen4.tg.kernels import moe_mm
+    from ugollm import tg
+    from ugollm.qwen4.tg.kernels import moe_mm
 
     ggml_type = TYPES[kind][0]
     out_f, in_f = (128, 512) if args.quick else (512, 2048) if args.qwen4 else (640, 2560)

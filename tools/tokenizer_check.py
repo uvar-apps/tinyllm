@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ruff: noqa: RUF001  (the corpus holds look-alike characters on purpose)
-"""Tokenizer validation: tinyllm's tokenizer against llama.cpp's, token for token, on a mixed corpus.
+"""Tokenizer validation: ugollm's tokenizer against llama.cpp's, token for token, on a mixed corpus.
 
     uv run python tools/tokenizer_check.py Qwen3.8-27B-UD-Q4_K_XL.gguf
 
@@ -64,14 +64,14 @@ def main() -> int:
     ap.add_argument("--threads", type=int, default=16)
     args = ap.parse_args()
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("cpu")
-    from tinyllm.frontend.template import ChatTemplate
-    from tinyllm.oracle.llamacpp import ReferenceServer
-    from tinyllm.tg.tokenizer import GGUFTokenizer
-    from tinyllm.weights import gguf
-    from tinyllm.weights.resolve import find_model
+    from ugollm.frontend.template import ChatTemplate
+    from ugollm.oracle.llamacpp import ReferenceServer
+    from ugollm.tg.tokenizer import GGUFTokenizer
+    from ugollm.weights import gguf
+    from ugollm.weights.resolve import find_model
 
     path = find_model(args.model)
     ours = GGUFTokenizer(gguf.read(path, max_array_items=1 << 24, header_only=True).kv)

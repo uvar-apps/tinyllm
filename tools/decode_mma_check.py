@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Decode attention on the matrix cores (tinyllm.tg.kernels.decode_mma): exact across row counts, accurate, fast.
+"""Decode attention on the matrix cores (ugollm.tg.kernels.decode_mma): exact across row counts, accurate, fast.
 
     DEV=KFD+AMD uv run python tools/decode_mma_check.py [--rows 8] [--heads 24,4] [--context 8192] [--time 32768]
 
@@ -46,8 +46,8 @@ def main() -> int:
     ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE", help="a decode_mma setting")
     args = ap.parse_args()
 
-    from tinyllm.tg import Tensor, TinyJit, UOp, synchronize  # chooses the device before tinygrad is imported
-    from tinyllm.tg.kernels import attention, decode_mma
+    from ugollm.tg import Tensor, TinyJit, UOp, synchronize  # chooses the device before tinygrad is imported
+    from ugollm.tg.kernels import attention, decode_mma
 
     decode = importlib.import_module("tinygrad.llm.kernels.amd").amd_flash_attention_decode
     if args.grid:
@@ -84,7 +84,7 @@ def main() -> int:
         worst_mma, worst_upstream = np.maximum(worst_mma, err_mma), np.maximum(worst_upstream, err_up)  # NaN propagates
         across = "same" if same else f"FAIL across row counts (max diff {np.abs(many - ones).max():.3g})"
         print(
-            f"tinyllm decode mma, {M} rows at {p + 1}..{p + M}: {across}; "
+            f"ugollm decode mma, {M} rows at {p + 1}..{p + M}: {across}; "
             f"error {err_mma:.2e} (upstream's kernel {err_up:.2e})"
         )
     if worst_mma > 4 * worst_upstream + 1e-3:
@@ -115,7 +115,7 @@ def main() -> int:
             synchronize()
             ms = (time.perf_counter() - t0) / 20 * 1e3
             print(f"  {name}: {ms:.3f} ms at {n} positions ({2 * H_KV * n * D * 2 / ms / 1e6:.0f} GB/s of the cache)")
-    print("tinyllm decode mma: " + ("all identical" if not failures else f"{failures} FAIL"))
+    print("ugollm decode mma: " + ("all identical" if not failures else f"{failures} FAIL"))
     return 1 if failures else 0
 
 

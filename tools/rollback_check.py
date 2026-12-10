@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""The speculative verify's DeltaNet rollback against plain runs (tinyllm.tg.speculative), on any Qwen3.5/3.8 GGUF.
+"""The speculative verify's DeltaNet rollback against plain runs (ugollm.tg.speculative), on any Qwen3.5/3.8 GGUF.
 
     DEV=KFD+AMD uv run python tools/rollback_check.py [model.gguf] [--rows 4]
 
 After a short prompt it saves the recurrent and convolution state of every DeltaNet layer, then decodes the next
 `rows` tokens one per call, keeping the logits and the state after each. A recorded verify call of all rows from
 the saved state must give the same logits at every row and the same final state; its snapshot j must equal the
-state after token j, and `restore_from(j)` must put that state back, all bit for bit (tinyllm.tg.speculative).
+state after token j, and `restore_from(j)` must put that state back, all bit for bit (ugollm.tg.speculative).
 Exits non-zero on any difference.
 """
 
@@ -24,11 +24,11 @@ def main() -> int:
     ap.add_argument("--rows", type=int, default=4)
     args = ap.parse_args()
 
-    from tinyllm import tg
-    from tinyllm.tg import Tensor, UOp, dtypes
-    from tinyllm.tg import speculative as spec
-    from tinyllm.tg.upstream import UpstreamSession
-    from tinyllm.weights.resolve import find_model
+    from ugollm import tg
+    from ugollm.tg import Tensor, UOp, dtypes
+    from ugollm.tg import speculative as spec
+    from ugollm.tg.upstream import UpstreamSession
+    from ugollm.weights.resolve import find_model
 
     path = find_model(args.model or "Qwen3.5-0.8B-Q8_0.gguf")
     session = UpstreamSession(path, max_context=1024, chunk=32, logits=True)
@@ -104,7 +104,7 @@ def main() -> int:
             if i in (0, len(blocks) - 1):
                 check(f"restore {j}: layer {i} recurrent state", r, pr)
                 check(f"restore {j}: layer {i} convolution state", c, pc)
-    print(f"tinyllm rollback check: {failures} failure(s) over {len(blocks)} DeltaNet layers, {rows} rows")
+    print(f"ugollm rollback check: {failures} failure(s) over {len(blocks)} DeltaNet layers, {rows} rows")
     return 1 if failures else 0
 
 

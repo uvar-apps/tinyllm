@@ -2,14 +2,14 @@
 
     DEV=KFD+AMD uv run python tools/sessions_inventory.py <first shard of Qwen4-35B-A3B> --programs DIR
 
-The runner is built as `tinyllm serve` builds it, so a saved program set loads: pass --programs a copy of one
-(`tinyllm.tg.programs` keeps only a few sets in a directory). After the warm-up, the buffers each captured program
+The runner is built as `ugollm serve` builds it, so a saved program set loads: pass --programs a copy of one
+(`ugollm.tg.programs` keeps only a few sets in a directory). After the warm-up, the buffers each captured program
 holds (`CapturedJit._jit_bufs`: a compiled program holds them, only its inputs are slots) are named by their place
 among the session's objects. A buffer no object holds is the program's own.
 
 Printed: the buffers no object holds and the programs that hold them; counts and sizes by the name of the attribute
 that holds them; and the places not named like weights, with block numbers folded and the programs that hold them,
-for review (`tinyllm.sessions.qwen4` classifies them).
+for review (`ugollm.sessions.qwen4` classifies them).
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-WEIGHTS = re.compile(r"(weight|bias|_tinyllm_(f16|q8r|dense|q4)|scale|\.packed|freqs|_rope|norm|table|output|embd)")
+WEIGHTS = re.compile(r"(weight|bias|_ugollm_(f16|q8r|dense|q4)|scale|\.packed|freqs|_rope|norm|table|output|embd)")
 
 
 def main() -> int:
@@ -31,22 +31,22 @@ def main() -> int:
     ap.add_argument("--programs", type=Path, default=None, help="a directory of saved programs (a copy)")
     args = ap.parse_args()
 
-    from tinyllm import qwen4
+    from ugollm import qwen4
 
     if not qwen4.handles(args.model):
         raise SystemExit(f"{args.model} is not Qwen4-35B-A3B")
-    from tinyllm.qwen4 import serve as q4_serve
+    from ugollm.qwen4 import serve as q4_serve
 
     if q4_serve.BEAM:
         os.environ.setdefault("JITBEAM", str(q4_serve.BEAM))  # as the server sets it, for the programs' key
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
 
-    from tinyllm.qwen4.runner import Qwen4Runner
-    from tinyllm.runner.checkpoints import CHECKPOINTS
-    from tinyllm.tg import programs as tl_programs
-    from tinyllm.weights import gguf
+    from ugollm.qwen4.runner import Qwen4Runner
+    from ugollm.runner.checkpoints import CHECKPOINTS
+    from ugollm.tg import programs as tl_programs
+    from ugollm.weights import gguf
 
     kv = gguf.read(args.model, header_only=True).kv
     start = time.perf_counter()

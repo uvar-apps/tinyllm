@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from ggufgen import qwen35_kv, write_gguf
 
-from tinyllm.weights import gguf, quant
+from ugollm.weights import gguf, quant
 
 
 def test_reads_metadata_and_tensors(tmp_path: Path) -> None:
@@ -103,11 +103,11 @@ def test_block_geometry_matches_ggml() -> None:
         ("Q4_K", 16, 288, quant.GENERIC),  # 256-weight blocks need rows that are a multiple of 256
         ("Q8_0", 16, 288, quant.PACKED),  # 32-weight blocks only need a multiple of 32
         ("Q5_1", 64, 256, quant.GENERIC),  # legacy type without a packed kernel
-        ("Q4_0", 17408, 5120, quant.TINYLLM_Q4),
-        ("Q4_1", 64, 288, quant.TINYLLM_Q4),
-        ("BF16", 1024, 5120, quant.TINYLLM_DENSE),
-        ("BF16", 248320, 5120, quant.TINYLLM_DENSE),  # the output head of the Q8_K_XL file
-        ("F16", 100, 64, quant.TINYLLM_DENSE),
+        ("Q4_0", 17408, 5120, quant.UGOLLM_Q4),
+        ("Q4_1", 64, 288, quant.UGOLLM_Q4),
+        ("BF16", 1024, 5120, quant.UGOLLM_DENSE),
+        ("BF16", 248320, 5120, quant.UGOLLM_DENSE),  # the output head of the Q8_K_XL file
+        ("F16", 100, 64, quant.UGOLLM_DENSE),
         ("F16", 100, 48, quant.GENERIC),  # rows must be a multiple of 32 wide
         ("F32", 48, 5120, quant.DENSE_SMALL),
     ],
@@ -116,10 +116,10 @@ def test_kernel_path(type_name: str, out: int, inp: int, expected: str) -> None:
     assert quant.kernel_path(quant.BY_NAME[type_name], out, inp) == expected
 
 
-def test_kernel_path_without_tinyllm_kernels() -> None:
-    assert quant.kernel_path(quant.BY_NAME["Q4_0"], 17408, 5120, tinyllm=False) == quant.GENERIC
-    assert quant.kernel_path(quant.BY_NAME["BF16"], 248320, 5120, tinyllm=False) == quant.GENERIC
-    assert quant.kernel_path(quant.BY_NAME["BF16"], 1024, 5120, tinyllm=False) == quant.DENSE_SMALL
+def test_kernel_path_without_ugollm_kernels() -> None:
+    assert quant.kernel_path(quant.BY_NAME["Q4_0"], 17408, 5120, ugollm=False) == quant.GENERIC
+    assert quant.kernel_path(quant.BY_NAME["BF16"], 248320, 5120, ugollm=False) == quant.GENERIC
+    assert quant.kernel_path(quant.BY_NAME["BF16"], 1024, 5120, ugollm=False) == quant.DENSE_SMALL
 
 
 def test_header_only_accepts_a_truncated_file(tmp_path: Path) -> None:

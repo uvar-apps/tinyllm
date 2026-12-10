@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A factor per session: `dynamic` YaRN through a running `tinyllm serve --sessions N --yarn dynamic` (C2).
+"""A factor per session: `dynamic` YaRN through a running `ugollm serve --sessions N --yarn dynamic` (C2).
 
     tools/flash_yarn_sessions.py long [--url http://127.0.0.1:8011] [--total 330000] [--out FILE]
     tools/flash_yarn_sessions.py side [--url ...] [--out FILE]
@@ -28,7 +28,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import yarn_needle
 
-SIDE_SOURCE = yarn_needle.REPO / "src" / "tinyllm" / "tg" / "yarn.py"
+SIDE_SOURCE = yarn_needle.REPO / "src" / "ugollm" / "tg" / "yarn.py"
 
 
 def side(url: str, model: str) -> dict[str, Any]:

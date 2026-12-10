@@ -1,12 +1,12 @@
-"""Two sessions taking turns on Qwen3.8-Flash-Next give each the tokens it gets alone (`tinyllm.sessions.flash`).
+"""Two sessions taking turns on Qwen3.8-Flash-Next give each the tokens it gets alone (`ugollm.sessions.flash`).
 
     DEV=KFD+AMD uv run python tools/flash_sessions_probe.py <first shard of Flash-Next> --programs DIR
         [--draft-model GGUF] [--ctx N --yarn MODE]
 
 The Flash-Next copy of `tools/sessions_probe.py` (Qwen4-35B-A3B's). The runner is built and warmed up as
-`tinyllm serve` builds it for Flash-Next (pass --programs a copy of a saved set), and runs request A as today's
+`ugollm serve` builds it for Flash-Next (pass --programs a copy of a saved set), and runs request A as today's
 engine feeds it (prompt slices of four prefill calls). Then a second session is made
-(`tinyllm.sessions.flash.build`): the time its copies of the programs take to link and the memory it takes are
+(`ugollm.sessions.flash.build`): the time its copies of the programs take to link and the memory it takes are
 printed. Two conversations of three turns (A greedy, B sampled with a seed; a follow-up after the whole reply, then
 a turn that departs 40 tokens into the first reply and resumes from a checkpoint) run as the sessions' engine runs
 them (one prefill call a step, then draft-and-verify cycles): first each alone on the first session, then taking
@@ -48,26 +48,26 @@ def main() -> int:
     ap.add_argument("--yarn", default=None, help="fixed or dynamic, for a context past the native one")
     args = ap.parse_args()
 
-    from tinyllm import qwen4
-    from tinyllm.server import serve
+    from ugollm import qwen4
+    from ugollm.server import serve
 
     arch = serve.architecture(args.model)
     if arch != "qwen4exp" or qwen4.handles(args.model):
         raise SystemExit(f"{args.model} is not Qwen3.8-Flash-Next")
     if serve.ARCH_BEAM[arch]:
         os.environ.setdefault("JITBEAM", str(serve.ARCH_BEAM[arch]))  # as the server sets it, for the programs' key
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
-    from tinyllm import sessions
-    from tinyllm.engine.sampling import Sampler, SamplingParams
-    from tinyllm.runner.checkpoints import CHECKPOINTS
-    from tinyllm.runner.upstream import UpstreamRunner
-    from tinyllm.sessions import flash as s_flash
-    from tinyllm.tg import programs as tl_programs
-    from tinyllm.tg import yarn as tl_yarn
-    from tinyllm.tg.tokenizer import GGUFTokenizer
-    from tinyllm.weights import gguf
+    from ugollm import sessions
+    from ugollm.engine.sampling import Sampler, SamplingParams
+    from ugollm.runner.checkpoints import CHECKPOINTS
+    from ugollm.runner.upstream import UpstreamRunner
+    from ugollm.sessions import flash as s_flash
+    from ugollm.tg import programs as tl_programs
+    from ugollm.tg import yarn as tl_yarn
+    from ugollm.tg.tokenizer import GGUFTokenizer
+    from ugollm.weights import gguf
 
     drafter = args.draft_model.expanduser() if args.draft_model else None
     mtp = None if drafter else serve.find_mtp(args.model)
@@ -97,7 +97,7 @@ def main() -> int:
     print(f"warm-up {runner.warmup_seconds:.1f}s; available {mem_available():.1f} GiB")
 
     tok = GGUFTokenizer(runner.kv)
-    root = Path(__file__).resolve().parent.parent / "src" / "tinyllm"
+    root = Path(__file__).resolve().parent.parent / "src" / "ugollm"
     text_a = (root / "tg" / "upstream.py").read_text()[:18000]
     text_b = (root / "runner" / "upstream.py").read_text()[:11000]
     prompt_a, prompt_b = tok.encode(text_a), tok.encode(text_b)
@@ -177,7 +177,7 @@ def main() -> int:
     print(f"the second session's checkpoint slots in {time.perf_counter() - made:.2f}s")
     from tinygrad import Device
 
-    from tinyllm.tg import default_device
+    from ugollm.tg import default_device
 
     Device[default_device()].allocator.free_cache()
     stages = ", ".join(f"{k} {v:.2f}s" for k, v in contexts.seconds.items())

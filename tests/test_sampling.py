@@ -7,7 +7,7 @@ import time
 import numpy as np
 import pytest
 
-from tinyllm.engine.sampling import Sampler, SamplingParams
+from ugollm.engine.sampling import Sampler, SamplingParams
 
 
 def _logits(values: dict[int, float], vocab: int = 32, floor: float = -10.0) -> np.ndarray:

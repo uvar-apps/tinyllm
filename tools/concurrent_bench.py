@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Several users of one server at once: each request's decode rate and first token, and the totals (docs/07, C0).
 
-    python3 tools/concurrent_bench.py http://127.0.0.1:8011/v1 --clients 4 --label tinyllm-c4 [--turns 6]
+    python3 tools/concurrent_bench.py http://127.0.0.1:8011/v1 --clients 4 --label ugollm-c4 [--turns 6]
     python3 tools/concurrent_bench.py http://127.0.0.1:8011/v1 --clients 1 --clients 2 --clients 4 --clients 8
 
 Each client is one user of a coding agent, or (one client in four, --prose) of a writing assistant, holding a

@@ -12,8 +12,8 @@ import pytest
 from fakes import DeviceCountingRunner
 from ggufgen import qwen35_kv, write_gguf
 
-from tinyllm.engine.sampling import Sampler, SamplingParams
-from tinyllm.tg.sampler import CANDIDATES, candidates, residual, speculative_accept
+from ugollm.engine.sampling import Sampler, SamplingParams
+from ugollm.tg.sampler import CANDIDATES, candidates, residual, speculative_accept
 
 
 def _q4_0_reference(w: np.ndarray) -> bytes:
@@ -29,8 +29,8 @@ def _q4_0_reference(w: np.ndarray) -> bytes:
 
 
 def test_draft_head_quantizer_matches_ggml() -> None:
-    from tinyllm.tg import Tensor
-    from tinyllm.tg.mtp import quantize_q4_0
+    from ugollm.tg import Tensor
+    from ugollm.tg.mtp import quantize_q4_0
 
     rng = np.random.default_rng(0)
     w = (rng.standard_normal((40, 96)) * rng.uniform(0.01, 3, (40, 1))).astype(np.float16)
@@ -45,8 +45,8 @@ def test_draft_head_quantizer_matches_ggml() -> None:
     [([5, 6, 7, 9], [5, 6, 7], 3), ([5, 6, 8, 9], [5, 6, 7], 2), ([4, 6, 7, 9], [5, 6, 7], 0), ([5, 0], [5], 1)],
 )
 def test_leading_matches(sampled: list[int], drafts: list[int], expected: int) -> None:
-    from tinyllm.tg import Tensor
-    from tinyllm.tg.speculative import leading_matches
+    from ugollm.tg import Tensor
+    from ugollm.tg.speculative import leading_matches
 
     n = leading_matches(Tensor(np.asarray(sampled, np.float32)), Tensor(np.asarray(drafts, np.float32)))
     assert int(n.item()) == expected
@@ -171,7 +171,7 @@ def test_host_candidates_draw_what_the_device_sampler_draws() -> None:
 
 
 def test_serve_drafts_only_with_an_mtp_block(tmp_path: Path) -> None:
-    from tinyllm.server.serve import has_mtp
+    from ugollm.server.serve import has_mtp
 
     kv = qwen35_kv()
     assert has_mtp(write_gguf(tmp_path / "mtp.gguf", kv, []))
@@ -181,7 +181,7 @@ def test_serve_drafts_only_with_an_mtp_block(tmp_path: Path) -> None:
 
 def test_serve_defaults_flash_next_to_its_own_context(tmp_path: Path) -> None:
     """Without --ctx, Qwen3.8-Flash-Next (qwen4exp) serves at the context its file states; other models at 32,768."""
-    from tinyllm.server.serve import DEFAULT_CTX, default_context
+    from ugollm.server.serve import DEFAULT_CTX, default_context
 
     flash = {"general.architecture": "qwen4exp", "qwen4exp.context_length": 262144}
     assert default_context(write_gguf(tmp_path / "flash.gguf", flash, [])) == 262144
@@ -192,7 +192,7 @@ def test_serve_defaults_flash_next_to_its_own_context(tmp_path: Path) -> None:
 
 
 def test_serve_finds_an_mtp_block_shipped_apart_from_the_model(tmp_path: Path) -> None:
-    from tinyllm.server.serve import find_mtp
+    from ugollm.server.serve import find_mtp
 
     kv = qwen35_kv()
     kv["qwen35.nextn_predict_layers"] = 0
@@ -218,7 +218,7 @@ def test_copied_block_source_is_the_longest_then_latest_earlier_occurrence(monke
     occurrence that matches furthest back wins, then the latest; one with too few tokens after it does not count."""
     from types import SimpleNamespace
 
-    from tinyllm.tg import upstream
+    from ugollm.tg import upstream
 
     monkeypatch.setattr(upstream, "COPY_MATCH", 3)
     copy = 4

@@ -4,9 +4,9 @@ from pathlib import Path
 
 from ggufgen import qwen35_kv, write_gguf
 
-from tinyllm import inspection
-from tinyllm.models import memory, spec
-from tinyllm.weights import gguf
+from ugollm import inspection
+from ugollm.models import memory, spec
+from ugollm.weights import gguf
 
 GIB = 1 << 30
 

@@ -1,4 +1,4 @@
-"""tinyllm.tg.programs: a session's compiled programs, kept on disk between starts."""
+"""ugollm.tg.programs: a session's compiled programs, kept on disk between starts."""
 
 from __future__ import annotations
 
@@ -15,17 +15,17 @@ REPO = Path(__file__).parent.parent
 
 
 def test_program_directory_comes_from_the_environment_or_the_cache_directory() -> None:
-    from tinyllm.tg import programs
+    from ugollm.tg import programs
 
-    assert programs.directory({"TINYLLM_PROGRAM_CACHE": "0"}) is None
-    assert programs.directory({"TINYLLM_PROGRAM_CACHE": "off"}) is None
-    assert programs.directory({"TINYLLM_PROGRAM_CACHE": "/somewhere/else"}) == Path("/somewhere/else")
-    assert programs.directory({"XDG_CACHE_HOME": "/cache"}) == Path("/cache/tinyllm/programs")
-    assert programs.directory({}) == Path("~/.cache").expanduser() / "tinyllm" / "programs"
+    assert programs.directory({"UGOLLM_PROGRAM_CACHE": "0"}) is None
+    assert programs.directory({"UGOLLM_PROGRAM_CACHE": "off"}) is None
+    assert programs.directory({"UGOLLM_PROGRAM_CACHE": "/somewhere/else"}) == Path("/somewhere/else")
+    assert programs.directory({"XDG_CACHE_HOME": "/cache"}) == Path("/cache/ugollm/programs")
+    assert programs.directory({}) == Path("~/.cache").expanduser() / "ugollm" / "programs"
 
 
 def test_model_files_lists_every_part_of_a_split_model(tmp_path: Path) -> None:
-    from tinyllm.tg import programs
+    from ugollm.tg import programs
 
     parts = [tmp_path / f"m[x]-0000{i}-of-00003.gguf" for i in (1, 2, 3)]
     for p in [*parts, tmp_path / "m[x]-00001-of-00002.gguf", tmp_path / "other.gguf"]:
@@ -35,20 +35,20 @@ def test_model_files_lists_every_part_of_a_split_model(tmp_path: Path) -> None:
 
 
 def test_session_key_follows_the_files_the_settings_and_the_environment(tmp_path: Path, monkeypatch: Any) -> None:
-    from tinyllm.tg import programs
+    from ugollm.tg import programs
 
     model = tmp_path / "model.gguf"
     model.write_bytes(b"0123")
-    monkeypatch.delenv("TINYLLM_KERNELS", raising=False)
+    monkeypatch.delenv("UGOLLM_KERNELS", raising=False)
     key, parts = programs.session_key([model], {"chunk": 32, "max_context": 512})
     assert programs.session_key([model], {"max_context": 512, "chunk": 32})[0] == key
     assert parts["files"][0][:2] == ["model.gguf", 4]
     assert programs.session_key([model], {"chunk": 64, "max_context": 512})[0] != key
-    monkeypatch.setenv("TINYLLM_PROGRAM_CACHE", str(tmp_path))  # where they are kept does not change what they are
+    monkeypatch.setenv("UGOLLM_PROGRAM_CACHE", str(tmp_path))  # where they are kept does not change what they are
     assert programs.session_key([model], {"chunk": 32, "max_context": 512})[0] == key
-    monkeypatch.setenv("TINYLLM_KERNELS", "none")
+    monkeypatch.setenv("UGOLLM_KERNELS", "none")
     assert programs.session_key([model], {"chunk": 32, "max_context": 512})[0] != key
-    monkeypatch.delenv("TINYLLM_KERNELS")
+    monkeypatch.delenv("UGOLLM_KERNELS")
     model.write_bytes(b"01234")
     assert programs.session_key([model], {"chunk": 32, "max_context": 512})[0] != key
 
@@ -59,7 +59,7 @@ class _Layer:
     hook: Any
 
     def __init__(self) -> None:
-        from tinyllm.tg import Tensor
+        from ugollm.tg import Tensor
 
         self.weight = Tensor(np.arange(16, dtype=np.float32).reshape(4, 4) / 16).contiguous().realize()
 
@@ -68,7 +68,7 @@ class _Session:
     """What `UpstreamSession` does with its programs, on a model of one layer whose first call makes its state."""
 
     def __init__(self, directory: Path, scale: int = 1) -> None:
-        from tinyllm.tg import programs
+        from ugollm.tg import programs
 
         self.programs = programs.Programs(self, directory)
         self.layer, self.scale = _Layer(), scale
@@ -77,7 +77,7 @@ class _Session:
         self.programs.restore()
 
     def _step(self, x: Any) -> Any:
-        from tinyllm.tg import Tensor
+        from ugollm.tg import Tensor
 
         layer = self.layer
         if not hasattr(layer, "state"):  # as the model's blocks make their caches
@@ -88,7 +88,7 @@ class _Session:
         return out
 
     def run(self, calls: int = 4) -> list[np.ndarray]:
-        from tinyllm.tg import Tensor
+        from ugollm.tg import Tensor
 
         outs = []
         for i in range(calls):
@@ -138,7 +138,7 @@ def test_programs_are_not_loaded_from_a_file_others_can_write_and_not_saved_with
 
 
 def test_a_program_is_captured_by_its_first_call_once_another_of_its_function_is(tmp_path: Path) -> None:
-    from tinyllm.tg import Tensor
+    from ugollm.tg import Tensor
 
     def x(value: float) -> Any:
         return Tensor(np.full((1, 4), value, dtype=np.float32)).contiguous().realize()
@@ -159,7 +159,7 @@ def test_a_program_is_captured_by_its_first_call_once_another_of_its_function_is
 
 
 def test_a_first_call_that_made_something_is_not_kept_as_the_capture(tmp_path: Path) -> None:
-    from tinyllm.tg import Tensor, programs
+    from ugollm.tg import Tensor, programs
 
     tables: dict[int, Any] = {}
 
@@ -193,7 +193,7 @@ def test_a_process_loads_the_programs_another_built_and_computes_the_same(dev_mo
     programs, builds none, and its logits after two prompts and while decoding are the first one's bit for bit."""
     cmd = [sys.executable, "tools/program_cache_check.py", str(dev_model), "--device", "cpu", "--ctx", "512"]
     cmd += ["--chunk", "16", "--prompt", "40", "--new", "20", "--steps", "3"]
-    env = {k: v for k, v in os.environ.items() if k not in ("TINYLLM_PROGRAM_CACHE", "JITBEAM")}
+    env = {k: v for k, v in os.environ.items() if k not in ("UGOLLM_PROGRAM_CACHE", "JITBEAM")}
     proc = subprocess.run(cmd, capture_output=True, text=True, cwd=REPO, timeout=900, env=env)
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-2000:]
     assert "0 failure(s)" in proc.stdout and "FAIL" not in proc.stdout
@@ -204,8 +204,8 @@ def test_flash_next_program_captured_by_its_first_call_is_the_one_two_calls_buil
     """Qwen3.8-Flash-Next `UD-IQ4_XS` with its MTP block (`tools/program_build_check.py`): the 768-token prefill
     program captured by its first call, its tuned kernels lowered in worker processes, gives the logits and state
     of the same program built in two calls, bit for bit."""
-    from tinyllm.server.serve import find_mtp
-    from tinyllm.weights.resolve import find_model
+    from ugollm.server.serve import find_mtp
+    from ugollm.weights.resolve import find_model
 
     try:
         path = find_model("Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf")
@@ -213,8 +213,8 @@ def test_flash_next_program_captured_by_its_first_call_is_the_one_two_calls_buil
         pytest.skip(str(e))
     if find_mtp(path) is None:
         pytest.skip(f"no MTP block next to {path.name}")
-    env = {k: v for k, v in os.environ.items() if k not in ("TINYLLM_DEVICE", "DEV", "TINYLLM_PROGRAM_CACHE")}
-    env |= {"JITBEAM": "2", "TINYLLM_STATIC_SIZES": "768"}
+    env = {k: v for k, v in os.environ.items() if k not in ("UGOLLM_DEVICE", "DEV", "UGOLLM_PROGRAM_CACHE")}
+    env |= {"JITBEAM": "2", "UGOLLM_STATIC_SIZES": "768"}
     cmd = [sys.executable, "tools/program_build_check.py", str(path)]
     proc = subprocess.run(cmd, capture_output=True, text=True, cwd=REPO, timeout=2400, env=env)
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-2000:]
@@ -227,8 +227,8 @@ def test_flash_next_loads_its_programs_and_computes_the_same() -> None:
     the programs builds none and reproduces prompts, plain and sampled decoding, draft-and-verify cycles of both
     verify sizes (4 drafts, and a chain continued to 7), a copied block and a resumed prompt bit for bit
     (`tools/program_cache_check.py`)."""
-    from tinyllm.server.serve import find_mtp
-    from tinyllm.weights.resolve import find_model
+    from ugollm.server.serve import find_mtp
+    from ugollm.weights.resolve import find_model
 
     try:
         path = find_model("Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf")
@@ -236,7 +236,7 @@ def test_flash_next_loads_its_programs_and_computes_the_same() -> None:
         pytest.skip(str(e))
     if find_mtp(path) is None:
         pytest.skip(f"no MTP block next to {path.name}")
-    env = {k: v for k, v in os.environ.items() if k not in ("TINYLLM_DEVICE", "DEV", "TINYLLM_PROGRAM_CACHE")}
+    env = {k: v for k, v in os.environ.items() if k not in ("UGOLLM_DEVICE", "DEV", "UGOLLM_PROGRAM_CACHE")}
     env["JITBEAM"] = "2"
     cmd = [sys.executable, "tools/program_cache_check.py", str(path), "--chunk", "256"]
     proc = subprocess.run(cmd, capture_output=True, text=True, cwd=REPO, timeout=3000, env=env)

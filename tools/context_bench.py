@@ -37,8 +37,8 @@ def main() -> int:
     sys.path.insert(0, str(Path(__file__).parent))
     import agent_bench
 
-    from tinyllm.tg.upstream import UpstreamSession
-    from tinyllm.weights.resolve import find_model
+    from ugollm.tg.upstream import UpstreamSession
+    from ugollm.weights.resolve import find_model
 
     lengths = [int(x) for x in args.lengths.split(",")]
     drafter = Path(args.drafter).expanduser() if args.drafter else None

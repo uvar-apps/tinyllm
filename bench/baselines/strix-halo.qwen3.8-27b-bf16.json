@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "created": "2026-11-23T03:05:05+00:00",
-  "tinyllm": "0.0.1",
+  "ugollm": "0.0.1",
   "tinygrad_rev": "cdabdcba0747eae78b136cb79db1e12492441eda",
   "host": {
     "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",

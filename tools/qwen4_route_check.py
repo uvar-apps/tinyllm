@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Qwen4-35B-A3B runs its own copies of the kernel paths it changed (tinyllm.qwen4), never the originals.
+"""Qwen4-35B-A3B runs its own copies of the kernel paths it changed (ugollm.qwen4), never the originals.
 
-A Qwen4 runner is built as `tinyllm serve` builds it (tinyllm.qwen4.serve) and warmed up with no saved programs, so
+A Qwen4 runner is built as `ugollm serve` builds it (ugollm.qwen4.serve) and warmed up with no saved programs, so
 every program is traced here: prefill chunks, the partial and fixed-length calls, decoding, draft-and-verify cycles,
 longer chains, the copied block, the restores and the padded calls. Then a prompt of a few chunks, decoding,
 draft-and-verify cycles and a copied block at its end. Throughout:
 
-- the functions of `tinyllm.tg.kernels` that Qwen4 has copies of raise if they are called: the sparse attention's
+- the functions of `ugollm.tg.kernels` that Qwen4 has copies of raise if they are called: the sparse attention's
   (`qsa._attention`, `qsa.select`), the gated residual's prefill mix (`hc.mix`), the DeltaNet prefill
   (`deltafuse.prefill`), the grouped experts (`moe_mm.moe_forward`, `moe_mm.grouped_linear`), and the tiled gemm's
   choice and call (`gemm.tiled_type`, `gemm.takes_blocked`, `gemm.blocked_linear`) for a BF16 or F16 layer;
 - Qwen4's copies are counted, and each must have been called;
-- afterwards no module of the model keeps one of the classes Qwen4 replaces (`tinyllm.qwen4.tg.kernels.hook.CLASSES`)
+- afterwards no module of the model keeps one of the classes Qwen4 replaces (`ugollm.qwen4.tg.kernels.hook.CLASSES`)
   and no BF16 or F16 layer the hook's own "dense" kernel.
 
 Exits non-zero on a failure.
@@ -38,24 +38,24 @@ def main() -> int:
     ap.add_argument("--chunks", type=float, default=3.4, help="the prompt's length in prefill chunks")
     args = ap.parse_args()
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     import numpy as np
 
-    from tinyllm import qwen4
-    from tinyllm.qwen4 import serve as q4_serve
-    from tinyllm.qwen4.runner import Qwen4Runner
-    from tinyllm.qwen4.tg.kernels import deltafuse as q4_deltafuse
-    from tinyllm.qwen4.tg.kernels import gemm as q4_gemm
-    from tinyllm.qwen4.tg.kernels import hc as q4_hc
-    from tinyllm.qwen4.tg.kernels import hook as q4_hook
-    from tinyllm.qwen4.tg.kernels import moe_mm as q4_moe_mm
-    from tinyllm.qwen4.tg.kernels import qsa as q4_qsa
-    from tinyllm.tg import synchronize
-    from tinyllm.tg.kernels import deltafuse, gemm, hc, moe_mm, qsa
-    from tinyllm.weights import gguf
-    from tinyllm.weights.resolve import find_model
+    from ugollm import qwen4
+    from ugollm.qwen4 import serve as q4_serve
+    from ugollm.qwen4.runner import Qwen4Runner
+    from ugollm.qwen4.tg.kernels import deltafuse as q4_deltafuse
+    from ugollm.qwen4.tg.kernels import gemm as q4_gemm
+    from ugollm.qwen4.tg.kernels import hc as q4_hc
+    from ugollm.qwen4.tg.kernels import hook as q4_hook
+    from ugollm.qwen4.tg.kernels import moe_mm as q4_moe_mm
+    from ugollm.qwen4.tg.kernels import qsa as q4_qsa
+    from ugollm.tg import synchronize
+    from ugollm.tg.kernels import deltafuse, gemm, hc, moe_mm, qsa
+    from ugollm.weights import gguf
+    from ugollm.weights.resolve import find_model
 
     path = find_model(args.model)
     if not qwen4.handles(path):
@@ -68,7 +68,7 @@ def main() -> int:
     calls: collections.Counter[str] = collections.Counter()
 
     def dense_layer(layer: Any, *_: Any, **__: Any) -> bool:  # a BF16 or F16 layer (`dense.find_dense` found it)
-        return layer.__dict__.get("_tinyllm_dense") is not None
+        return layer.__dict__.get("_ugollm_dense") is not None
 
     def forbid(module: Any, name: str, when: Any = None) -> None:
         original = getattr(module, name)
@@ -167,11 +167,11 @@ def main() -> int:
         elif isinstance(obj, dict):
             for item in obj.values():
                 visit(item)
-        elif hasattr(obj, "__dict__") and type(obj).__module__.startswith(("tinygrad.llm", "tinyllm")):
+        elif hasattr(obj, "__dict__") and type(obj).__module__.startswith(("tinygrad.llm", "ugollm")):
             blocks[type(obj).__name__] += 1
             if type(obj) in q4_hook.CLASSES:
                 kept[f"class {type(obj).__name__}"] += 1
-            if obj.__dict__.get("_tinyllm_dense") is not None and obj.__dict__.get("_tinyllm_kernel") == "dense":
+            if obj.__dict__.get("_ugollm_dense") is not None and obj.__dict__.get("_ugollm_kernel") == "dense":
                 kept["dense kernel"] += 1
             for item in list(vars(obj).values()):
                 visit(item)
@@ -185,7 +185,7 @@ def main() -> int:
     recurrent = sum(1 for b in session.model.blk if isinstance(b, q4_hook.Delta))
     print(f"blocks: {attention} attention, {recurrent} DeltaNet of {len(session.model.blk)}")
     failed |= attention + recurrent != len(session.model.blk) or not attention or not recurrent
-    print(f"tinyllm qwen4 route check: {'FAIL' if failed else 'all ok'}")
+    print(f"ugollm qwen4 route check: {'FAIL' if failed else 'all ok'}")
     return 1 if failed else 0
 
 

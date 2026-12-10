@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fixed-length prefill chunks (TINYLLM_STATIC_CHUNKS) against variable-length ones, on the GPU.
+"""Fixed-length prefill chunks (UGOLLM_STATIC_CHUNKS) against variable-length ones, on the GPU.
 
     uv run python tools/static_chunk_check.py <model.gguf> [--chunk 16] [--prompt 40] [--decode 4]
 
@@ -28,13 +28,13 @@ def main() -> int:
     ap.add_argument("--tolerance", type=float, default=1.0, help="largest allowed logit difference")
     args = ap.parse_args()
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     import numpy as np
 
-    from tinyllm.tg.upstream import UpstreamSession
-    from tinyllm.weights.resolve import find_model
+    from ugollm.tg.upstream import UpstreamSession
+    from ugollm.weights.resolve import find_model
 
     model = str(find_model(args.model))
     prompt = [1000 + (7 * i) % 3000 for i in range(args.prompt)]

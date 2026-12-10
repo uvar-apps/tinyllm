@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dynamic YaRN (tinyllm.tg.yarn) in a real session, with the native context lowered so that small contexts cross it.
+"""Dynamic YaRN (ugollm.tg.yarn) in a real session, with the native context lowered so that small contexts cross it.
 
     DEV=KFD+AMD uv run python tools/yarn_check.py [model.gguf] [--native 1024] [--chunk 128]
     DEV=KFD+AMD uv run python tools/yarn_check.py <Flash-Next shard 1>
@@ -90,10 +90,10 @@ def first_attention(session: Any) -> Any:
 
 
 def prompts(session: Any, native: int) -> tuple[list[int], list[int]]:
-    """P (2.9 native contexts of tinyllm's own source) and Q (200 tokens of another file)."""
+    """P (2.9 native contexts of ugollm's own source) and Q (200 tokens of another file)."""
     tok = session.tokenizer()
-    p = [int(t) for t in tok.encode((REPO / "src/tinyllm/tg/upstream.py").read_text())][: int(2.9 * native)]
-    q = [int(t) for t in tok.encode((REPO / "src/tinyllm/tg/yarn.py").read_text())][:200]
+    p = [int(t) for t in tok.encode((REPO / "src/ugollm/tg/upstream.py").read_text())][: int(2.9 * native)]
+    q = [int(t) for t in tok.encode((REPO / "src/ugollm/tg/yarn.py").read_text())][:200]
     assert len(p) == int(2.9 * native) and len(q) == 200, "the source files are too short for the prompts"
     return p, q
 
@@ -101,8 +101,8 @@ def prompts(session: Any, native: int) -> tuple[list[int], list[int]]:
 def fixed_part(path: Path, native: int, chunk: int, out: Path) -> None:
     """Session A in a process of its own (two sessions of a large model would not fit together): P and A's greedy
     continuation, with the logits, into `out`."""
-    from tinyllm.tg import yarn as tl_yarn
-    from tinyllm.tg.upstream import UpstreamSession
+    from ugollm.tg import yarn as tl_yarn
+    from ugollm.tg.upstream import UpstreamSession
 
     fixed = UpstreamSession(path, 3 * native, chunk=chunk, logits=True, yarn=tl_yarn.Scaling(native, "fixed"))
     p, q = prompts(fixed, native)
@@ -124,7 +124,7 @@ def main() -> int:
     args = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
 
-    from tinyllm.weights.resolve import find_model
+    from ugollm.weights.resolve import find_model
 
     path = find_model(args.model or "Qwen3.5-0.8B-Q8_0.gguf")
     native = args.native
@@ -141,8 +141,8 @@ def main() -> int:
         fed, p_fixed, factor = [int(t) for t in saved["fed"]], [int(t) for t in saved["p"]], float(saved["factor"])
     print(f"session A ran in {time.perf_counter() - start:.0f} s")
 
-    from tinyllm.tg import yarn as tl_yarn
-    from tinyllm.tg.upstream import UpstreamSession
+    from ugollm.tg import yarn as tl_yarn
+    from ugollm.tg.upstream import UpstreamSession
 
     dynamic = UpstreamSession(path, 3 * native, chunk=args.chunk, logits=True, yarn=tl_yarn.Scaling(native, "dynamic"))
     p, q = prompts(dynamic, native)

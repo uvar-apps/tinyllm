@@ -1,4 +1,4 @@
-"""Pieces of Qwen4-35B-A3B's speculative decoding that run on the CPU: its draft head (tinyllm.qwen4.tg.mtp), which
+"""Pieces of Qwen4-35B-A3B's speculative decoding that run on the CPU: its draft head (ugollm.qwen4.tg.mtp), which
 takes the rows of the most frequent tokens and a few more, quantized to Q4_0 as ggml does."""
 
 from __future__ import annotations
@@ -8,8 +8,8 @@ from test_speculative import _q4_0_reference  # ggml's quantize_row_q4_0_ref
 
 
 def test_draft_head_takes_the_extra_rows_after_the_first() -> None:
-    from tinyllm.qwen4.tg.mtp import _take, draft_head  # first: tinyllm.tg picks tinygrad's device
-    from tinyllm.tg import Tensor
+    from ugollm.qwen4.tg.mtp import _take, draft_head  # first: ugollm.tg picks tinygrad's device
+    from ugollm.tg import Tensor
 
     rng = np.random.default_rng(1)
     w = rng.standard_normal((50, 64)).astype(np.float16)

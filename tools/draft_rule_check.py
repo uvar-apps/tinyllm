@@ -56,12 +56,12 @@ def main() -> int:
     args = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
 
-    from tinyllm.engine.sampling import Sampler, SamplingParams
-    from tinyllm.runner.upstream import UpstreamRunner
-    from tinyllm.server.serve import find_mtp
-    from tinyllm.tg import programs as tl_programs
-    from tinyllm.tg.sampler import CANDIDATES, OUTPUT, candidates
-    from tinyllm.tg.tokenizer import GGUFTokenizer
+    from ugollm.engine.sampling import Sampler, SamplingParams
+    from ugollm.runner.upstream import UpstreamRunner
+    from ugollm.server.serve import find_mtp
+    from ugollm.tg import programs as tl_programs
+    from ugollm.tg.sampler import CANDIDATES, OUTPUT, candidates
+    from ugollm.tg.tokenizer import GGUFTokenizer
 
     start = time.perf_counter()
     model = Path(args.model).expanduser()

@@ -1,10 +1,10 @@
-"""Two sessions taking turns on Qwen4-35B-A3B give each the tokens it gets alone (`tinyllm.sessions`).
+"""Two sessions taking turns on Qwen4-35B-A3B give each the tokens it gets alone (`ugollm.sessions`).
 
     DEV=KFD+AMD uv run python tools/sessions_probe.py <first shard of Qwen4-35B-A3B> --programs DIR
 
-The runner is built and warmed up as `tinyllm serve` builds it (pass --programs a copy of a saved set), and runs
+The runner is built and warmed up as `ugollm serve` builds it (pass --programs a copy of a saved set), and runs
 request A as today's engine feeds it (prompt slices of four prefill calls). Then a second session is made
-(`tinyllm.sessions.qwen4.build`): the time its copies of the programs take to link and the memory it takes are
+(`ugollm.sessions.qwen4.build`): the time its copies of the programs take to link and the memory it takes are
 printed. Two conversations of three turns (A greedy, B sampled with a seed; a follow-up after the whole reply, then
 a turn that departs 40 tokens into the first reply and resumes from a checkpoint) run as the sessions' engine runs
 them (one prefill call a step, then draft-and-verify cycles): first each alone on the first session, then taking
@@ -43,25 +43,25 @@ def main() -> int:
     ap.add_argument("--tokens", type=int, default=160, help="tokens each request generates")
     args = ap.parse_args()
 
-    from tinyllm import qwen4
+    from ugollm import qwen4
 
     if not qwen4.handles(args.model):
         raise SystemExit(f"{args.model} is not Qwen4-35B-A3B")
-    from tinyllm.qwen4 import serve as q4_serve
+    from ugollm.qwen4 import serve as q4_serve
 
     if q4_serve.BEAM:
         os.environ.setdefault("JITBEAM", str(q4_serve.BEAM))  # as the server sets it, for the programs' key
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
-    from tinyllm import sessions
-    from tinyllm.engine.sampling import Sampler, SamplingParams
-    from tinyllm.qwen4.runner import Qwen4Runner
-    from tinyllm.qwen4.tg.tokenizer import Qwen4Tokenizer
-    from tinyllm.runner.checkpoints import CHECKPOINTS
-    from tinyllm.sessions import qwen4 as s_qwen4
-    from tinyllm.tg import programs as tl_programs
-    from tinyllm.weights import gguf
+    from ugollm import sessions
+    from ugollm.engine.sampling import Sampler, SamplingParams
+    from ugollm.qwen4.runner import Qwen4Runner
+    from ugollm.qwen4.tg.tokenizer import Qwen4Tokenizer
+    from ugollm.runner.checkpoints import CHECKPOINTS
+    from ugollm.sessions import qwen4 as s_qwen4
+    from ugollm.tg import programs as tl_programs
+    from ugollm.weights import gguf
 
     kv = gguf.read(args.model, header_only=True).kv
     start = time.perf_counter()
@@ -82,7 +82,7 @@ def main() -> int:
     print(f"warm-up {runner.warmup_seconds:.1f}s; available {mem_available():.1f} GiB")
 
     tok = Qwen4Tokenizer(runner.kv)
-    root = Path(__file__).resolve().parent.parent / "src" / "tinyllm"
+    root = Path(__file__).resolve().parent.parent / "src" / "ugollm"
     text_a = (root / "tg" / "upstream.py").read_text()[:18000]
     text_b = (root / "runner" / "upstream.py").read_text()[:11000]
     prompt_a, prompt_b = tok.encode(text_a), tok.encode(text_b)
@@ -157,7 +157,7 @@ def main() -> int:
     runners.append(s_qwen4.SessionRunner(runner, contexts, 1))
     from tinygrad import Device
 
-    from tinyllm.tg import default_device
+    from ugollm.tg import default_device
 
     Device[default_device()].allocator.free_cache()
     stages = ", ".join(f"{k} {v:.2f}s" for k, v in contexts.seconds.items())

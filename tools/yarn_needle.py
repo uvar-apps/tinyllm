@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Needles in source code past a model's native context, through a running `tinyllm serve --yarn dynamic`.
+"""Needles in source code past a model's native context, through a running `ugollm serve --yarn dynamic`.
 
     tools/yarn_needle.py [--url http://127.0.0.1:8011] [--source .ref/llama.cpp/src] [--total 330000]
 

@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from ggufgen import qwen35_kv, write_gguf
 
-from tinyllm import cli
+from ugollm import cli
 
 
 def test_inspect_text_and_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

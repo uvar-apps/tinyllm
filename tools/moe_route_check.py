@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The expert selection kernel (tinyllm.tg.kernels.moe_select) and the routing tables built in chunks
-(tinyllm.tg.kernels.moe_mm.route), against NumPy and against the paths they replace.
+"""The expert selection kernel (ugollm.tg.kernels.moe_select) and the routing tables built in chunks
+(ugollm.tg.kernels.moe_mm.route), against NumPy and against the paths they replace.
 
     DEV=KFD+AMD uv run python tools/moe_route_check.py [--rows 2048] [--time]
 
@@ -53,14 +53,14 @@ def main() -> int:
     args = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")  # before anything imports tinygrad
     from tinygrad.llm.model import pairwise_topk
 
-    from tinyllm import tg
-    from tinyllm.tg import Tensor
-    from tinyllm.tg.kernels import moe_mm, moe_select
+    from ugollm import tg
+    from ugollm.tg import Tensor
+    from ugollm.tg.kernels import moe_mm, moe_select
 
     rng, failures = np.random.default_rng(0), 0
 
@@ -192,7 +192,7 @@ def main() -> int:
                     times.append(time.perf_counter() - start)
             print(f"{label}: {1e3 * float(np.median(times)):.3f} ms a call at {rows} rows (with one generic kernel)")
 
-    print(f"tinyllm moe route check: {failures} failure(s)")
+    print(f"ugollm moe route check: {failures} failure(s)")
     return 1 if failures else 0
 
 

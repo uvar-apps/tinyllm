@@ -3,16 +3,16 @@
     DEV=KFD+AMD uv run python tools/flash_sessions_inventory.py <first shard of Flash-Next> --programs DIR
         [--draft-model GGUF] [--ctx N --yarn MODE]
 
-The Flash-Next copy of `tools/sessions_inventory.py` (Qwen4-35B-A3B's), for `tinyllm.sessions.flash`. The runner is
-built as `tinyllm serve` builds it for Flash-Next (`tinyllm.server.serve.main`: its MTP file, or a DFlash2 drafter
+The Flash-Next copy of `tools/sessions_inventory.py` (Qwen4-35B-A3B's), for `ugollm.sessions.flash`. The runner is
+built as `ugollm serve` builds it for Flash-Next (`ugollm.server.serve.main`: its MTP file, or a DFlash2 drafter
 with --draft-model, the architecture's defaults), so a saved program set loads: pass --programs a copy of one
-(`tinyllm.tg.programs` keeps only a few sets in a directory). After the warm-up, the buffers each captured program
+(`ugollm.tg.programs` keeps only a few sets in a directory). After the warm-up, the buffers each captured program
 holds (`CapturedJit._jit_bufs`: a compiled program holds them, only its inputs are slots) are named by their place
 among the session's objects. A buffer no object holds is the program's own.
 
 Printed: the buffers no object holds and the programs that hold them; counts and sizes by the name of the attribute
 that holds them; the places not named like weights, with block numbers folded and the programs that hold them; the
-kernels that take the caches (`tinyllm.sessions.kernels`); and the session's and the runner's attributes, for review.
+kernels that take the caches (`ugollm.sessions.kernels`); and the session's and the runner's attributes, for review.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-WEIGHTS = re.compile(r"(weight|bias|_tinyllm_(f16|q8r|dense|q4)|scale|\.packed|freqs|_rope|norm|table|output|embd)")
+WEIGHTS = re.compile(r"(weight|bias|_ugollm_(f16|q8r|dense|q4)|scale|\.packed|freqs|_rope|norm|table|output|embd)")
 CACHES = re.compile(r"\.(cache_\w+)$")  # the places whose kernels are listed
 
 
@@ -38,8 +38,8 @@ def main() -> int:
     ap.add_argument("--yarn", default=None, help="fixed or dynamic, for a context past the native one")
     args = ap.parse_args()
 
-    from tinyllm import qwen4
-    from tinyllm.server import serve
+    from ugollm import qwen4
+    from ugollm.server import serve
 
     if qwen4.handles(args.model):
         raise SystemExit(f"{args.model} is Qwen4-35B-A3B: tools/sessions_inventory.py")
@@ -49,15 +49,15 @@ def main() -> int:
     beam = serve.ARCH_BEAM.get(arch, 0)
     if beam:
         os.environ.setdefault("JITBEAM", str(beam))  # as the server sets it, for the programs' key
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
 
-    from tinyllm.runner.checkpoints import CHECKPOINTS
-    from tinyllm.runner.upstream import UpstreamRunner
-    from tinyllm.tg import programs as tl_programs
-    from tinyllm.tg import yarn as tl_yarn
-    from tinyllm.weights import gguf
+    from ugollm.runner.checkpoints import CHECKPOINTS
+    from ugollm.runner.upstream import UpstreamRunner
+    from ugollm.tg import programs as tl_programs
+    from ugollm.tg import yarn as tl_yarn
+    from ugollm.weights import gguf
 
     drafter = args.draft_model.expanduser() if args.draft_model else None
     mtp = None if drafter else serve.find_mtp(args.model)
@@ -134,7 +134,7 @@ def main() -> int:
     print("\nby the name of the attribute that holds them (count, MiB):")
     for key in sorted(names, key=lambda k: -size(names[k])):
         print(f"  {len(names[key]):5d} {size(names[key]):12.1f}  {key}")
-    from tinyllm import sessions
+    from ugollm import sessions
 
     shape_of: dict[Any, tuple[int, ...]] = {}
     for _, tensor, _, _ in snapshot.tensors.values():

@@ -2,7 +2,7 @@
 """Replay a recorded pi coding-agent session against a server: the user's workload as a benchmark.
 
     python3 tools/pi_replay.py extract ~/.pi/agent/sessions/<cwd>/<id>.jsonl <dir>    # pi's requests, rebuilt
-    python3 tools/pi_replay.py run <dir> http://127.0.0.1:8011/v1 [--label tinyllm] [--first 0 --last 29]
+    python3 tools/pi_replay.py run <dir> http://127.0.0.1:8011/v1 [--label ugollm] [--first 0 --last 29]
     python3 tools/pi_replay.py run <dir> http://127.0.0.1:8080/v1 --model gufo-qwen3.8-flash-next --label gufo
     python3 tools/pi_replay.py run <dir> http://127.0.0.1:8011/v1 --label greedy --temperature 0 --texts
 

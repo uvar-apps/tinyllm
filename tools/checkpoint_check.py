@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prompt reuse from a recurrent-state checkpoint (tinyllm.runner.checkpoints) against the calls it replaces.
+"""Prompt reuse from a recurrent-state checkpoint (ugollm.runner.checkpoints) against the calls it replaces.
 
     DEV=KFD+AMD uv run python tools/checkpoint_check.py [model.gguf] [--drafter DFlash2.gguf] [--chunk 128]
     DEV=KFD+AMD uv run python tools/checkpoint_check.py <Flash-Next shard 1> --mtp find --speculative 4 --chunk 1024
@@ -63,9 +63,9 @@ def main() -> int:
 
     from pathlib import Path
 
-    from tinyllm.runner.upstream import UpstreamRunner
-    from tinyllm.server.serve import DEFAULT_DRAFTS, DFLASH_DRAFTS, find_mtp, has_mtp
-    from tinyllm.weights.resolve import find_model
+    from ugollm.runner.upstream import UpstreamRunner
+    from ugollm.server.serve import DEFAULT_DRAFTS, DFLASH_DRAFTS, find_mtp, has_mtp
+    from ugollm.weights.resolve import find_model
 
     path = find_model(args.model or "Qwen3.5-0.8B-Q8_0.gguf")
     drafter = Path(args.drafter).expanduser() if args.drafter else None
@@ -93,7 +93,7 @@ def main() -> int:
     runner.warmup()
     mode = f"{runner.speculative} drafts per cycle" if runner.speculative else "GPU sampling"
     mode = mode if runner.speculative or runner.device_sampling else "host sampling"
-    print(f"tinyllm checkpoint check: {path.name}, {mode}, ready in {time.perf_counter() - start:.0f} s")
+    print(f"ugollm checkpoint check: {path.name}, {mode}, ready in {time.perf_counter() - start:.0f} s")
     tok = runner.session.tokenizer()
     chunk = args.chunk
     a = (tok.encode(CODE) * (3 * chunk))[: 2 * chunk + chunk // 2]
@@ -135,7 +135,7 @@ def main() -> int:
     b = a + other
     cached, logits_b, out_b = request(b, 16)
     # the checkpoint before request 1's last prefill call: the last chunk's start, or with a short-call program the
-    # last multiple of its length (tinyllm.tg.upstream.UpstreamSession.prefill)
+    # last multiple of its length (ugollm.tg.upstream.UpstreamSession.prefill)
     small = runner.session.small_chunk
     expected = (len(a) - 1) // small * small if small else (len(a) - 1) // chunk * chunk
     ok = cached == expected
@@ -213,7 +213,7 @@ def main() -> int:
     logits = runner.feed(b[start:]).copy()
     check("logits after the prompt", np.array_equal(logits, ref), f"(max diff {np.abs(logits - ref).max():.3g})")
     passed = "all identical" + (", request 2's checkpoint inside a call up to rounding" if padded else "")
-    print("tinyllm checkpoint check: " + (passed if not failures else f"{failures} FAIL"))
+    print("ugollm checkpoint check: " + (passed if not failures else f"{failures} FAIL"))
     return 1 if failures else 0
 
 

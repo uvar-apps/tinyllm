@@ -8,7 +8,7 @@ DeltaNet blocks' recurrent and convolution states and the n-gram convolution sta
 it in and out of the session at each switch, as prompt reuse already does with its checkpoints
 (`save_state`, `load_state`). This times those copies on the real session.
 
-The runner is built as `tinyllm serve` builds Qwen4's (`tinyllm.qwen4.serve`: its chunk, BEAM, drafts, copied
+The runner is built as `ugollm serve` builds Qwen4's (`ugollm.qwen4.serve`: its chunk, BEAM, drafts, copied
 blocks, chain extension, checkpoints and context), so a saved program set for those settings loads: pass
 --programs a directory holding a copy of one, never the directory the server uses. A short prompt runs first so
 the state exists; then each copy runs --repeat times, timed to its end with polling waits.
@@ -32,17 +32,17 @@ def main() -> int:
     ap.add_argument("--repeat", type=int, default=20)
     args = ap.parse_args()
 
-    from tinyllm.qwen4 import serve as q4_serve
+    from ugollm.qwen4 import serve as q4_serve
 
     os.environ.setdefault("JITBEAM", str(q4_serve.BEAM))  # as the server sets it, for the programs' key
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
-    from tinyllm.qwen4.runner import Qwen4Runner
-    from tinyllm.qwen4.tg.tokenizer import Qwen4Tokenizer
-    from tinyllm.runner.checkpoints import CHECKPOINTS
-    from tinyllm.tg import set_wait, synchronize
-    from tinyllm.weights import gguf
+    from ugollm.qwen4.runner import Qwen4Runner
+    from ugollm.qwen4.tg.tokenizer import Qwen4Tokenizer
+    from ugollm.runner.checkpoints import CHECKPOINTS
+    from ugollm.tg import set_wait, synchronize
+    from ugollm.weights import gguf
 
     kv = gguf.read(args.model, header_only=True).kv
     context = args.ctx or int(kv[f"{kv['general.architecture']}.context_length"])

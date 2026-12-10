@@ -6,7 +6,7 @@
 #   tools/fetch_gguf_header.sh /tmp/h bartowski/Qwen3.8-27B-GGUF Qwen3.8-27B-Q6_K.gguf
 #
 # Writes OUT_DIR/<repo>_<file>/head.gguf. Read it with bench/probes/gguf_info.py, which does not
-# require the tensor data to be present (tinyllm inspect does, and rejects a truncated file).
+# require the tensor data to be present (ugollm inspect does, and rejects a truncated file).
 set -euo pipefail
 
 OUT="$1" REPO="$2" FILE="$3" BYTES="${4:-25165824}"

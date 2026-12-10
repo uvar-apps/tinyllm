@@ -12,10 +12,10 @@ import pytest
 from fakes import ByteTokenizer, ScriptRunner
 from fastapi.testclient import TestClient
 
-from tinyllm.engine.core import Engine
-from tinyllm.frontend.template import ChatTemplate
-from tinyllm.server.app import ServerConfig, create_app
-from tinyllm.server.client import EngineClient
+from ugollm.engine.core import Engine
+from ugollm.frontend.template import ChatTemplate
+from ugollm.server.app import ServerConfig, create_app
+from ugollm.server.client import EngineClient
 
 TOK = ByteTokenizer()
 END = 257
@@ -65,7 +65,7 @@ def test_health_models_and_metrics(make_server) -> None:  # type: ignore[no-unty
     s = make_server(_script("hi"))
     assert s.http.get("/health").json()["status"] == "ok"
     assert [m.id for m in s.sdk.models.list()] == ["test-model"]
-    assert "tinyllm_requests_running" in s.http.get("/metrics").text
+    assert "ugollm_requests_running" in s.http.get("/metrics").text
 
 
 def test_chat_with_reasoning(make_server) -> None:  # type: ignore[no-untyped-def]

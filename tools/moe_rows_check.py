@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tinyllm's expert kernel for calls of a few rows (`tinyllm.tg.kernels.moe_rows`) against the per-pair kernels.
+"""ugollm's expert kernel for calls of a few rows (`ugollm.tg.kernels.moe_rows`) against the per-pair kernels.
 
     DEV=KFD+AMD uv run python tools/moe_rows_check.py                  # every type, 2 to 15 rows, then timings
     DEV=KFD+AMD uv run python tools/moe_rows_check.py --types q4_k,q5_1 --rows 5 --iters 50
@@ -79,15 +79,15 @@ def main() -> int:
     if args.quick:
         args.rows, args.iters = "2,5,15", 0
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     import tinygrad as tg
     from tinygrad.llm import gguf as tg_gguf
     from tinygrad.llm.kernels.amd import ExpertWeights
 
-    from tinyllm.tg import synchronize
-    from tinyllm.tg.kernels import hook, moe_rows, moe_small
+    from ugollm.tg import synchronize
+    from ugollm.tg.kernels import hook, moe_rows, moe_small
 
     moe_small.install_decoders()
     hook.install()
@@ -121,7 +121,7 @@ def main() -> int:
                 sel = tg.Tensor(sel_np.astype(np.int32).reshape(1, rows, SLOTS)).realize()
                 x = tg.Tensor(x_np).realize()
                 got, want = run(layer, sel, x, True), run(layer, sel, x, False)
-                served = moe_rows.serves(layer, sel, layer.__dict__.get("_tinyllm_moe"))  # after the hook chose
+                served = moe_rows.serves(layer, sel, layer.__dict__.get("_ugollm_moe"))  # after the hook chose
                 same = bool(np.array_equal(got.view(np.uint32), want.view(np.uint32)))
                 largest = np.abs(want).max(axis=-1, keepdims=True)
                 rel = float((np.abs(got - want) / largest).max())
@@ -172,7 +172,7 @@ def main() -> int:
                     flush=True,
                 )
                 del layers
-    print(f"tinyllm moe_rows check: {'FAIL' if failed else 'all ok'}")
+    print(f"ugollm moe_rows check: {'FAIL' if failed else 'all ok'}")
     return 1 if failed else 0
 
 

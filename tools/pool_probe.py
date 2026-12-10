@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""The sessions' pool of positions when memory runs short, on the GPU (`tinyllm.sessions`, docs/07 14.5).
+"""The sessions' pool of positions when memory runs short, on the GPU (`ugollm.sessions`, docs/07 14.5).
 
     DEV=KFD+AMD uv run python tools/pool_probe.py <first shard of Qwen4-35B-A3B> --programs DIR
 
-Two sessions over Qwen4, their caches backed on demand (`tinyllm.sessions.qwen4.build`), run greedy requests of code
+Two sessions over Qwen4, their caches backed on demand (`ugollm.sessions.qwen4.build`), run greedy requests of code
 through the sessions' engine, which backs 64 generated tokens when a request starts. Then the pool's budget is
 lowered to three steps of 16,384 positions:
 
@@ -50,25 +50,25 @@ def main() -> int:
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="    %(name)s: %(message)s", stream=sys.stdout)
 
-    from tinyllm import qwen4
+    from ugollm import qwen4
 
     if not qwen4.handles(args.model):
         raise SystemExit(f"{args.model} is not Qwen4-35B-A3B")
-    from tinyllm.qwen4 import serve as q4_serve
+    from ugollm.qwen4 import serve as q4_serve
 
     if q4_serve.BEAM:
         os.environ.setdefault("JITBEAM", str(q4_serve.BEAM))  # as the server sets it, for the programs' key
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
-    from tinyllm.engine.core import EngineRequest, FinishEvent, TokenEvent
-    from tinyllm.engine.sampling import SamplingParams
-    from tinyllm.qwen4.runner import Qwen4Runner
-    from tinyllm.qwen4.tg.tokenizer import Qwen4Tokenizer
-    from tinyllm.runner.checkpoints import CHECKPOINTS
-    from tinyllm.sessions import qwen4 as s_qwen4
-    from tinyllm.sessions.engine import Engine
-    from tinyllm.weights import gguf
+    from ugollm.engine.core import EngineRequest, FinishEvent, TokenEvent
+    from ugollm.engine.sampling import SamplingParams
+    from ugollm.qwen4.runner import Qwen4Runner
+    from ugollm.qwen4.tg.tokenizer import Qwen4Tokenizer
+    from ugollm.runner.checkpoints import CHECKPOINTS
+    from ugollm.sessions import qwen4 as s_qwen4
+    from ugollm.sessions.engine import Engine
+    from ugollm.weights import gguf
 
     kv = gguf.read(args.model, header_only=True).kv
     runner = Qwen4Runner(

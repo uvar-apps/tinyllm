@@ -44,11 +44,11 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=16)
     args = ap.parse_args()
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
-    from tinyllm.tg.upstream import UpstreamSession
-    from tinyllm.weights.resolve import find_model
+    from ugollm.tg.upstream import UpstreamSession
+    from ugollm.weights.resolve import find_model
 
     if args.limit:
         raise_limit(args.limit)

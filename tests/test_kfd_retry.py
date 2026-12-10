@@ -1,4 +1,4 @@
-"""`tinyllm.kfd_retry`: KFD calls that fail with EAGAIN or EINTR are made again; nothing else changes."""
+"""`ugollm.kfd_retry`: KFD calls that fail with EAGAIN or EINTR are made again; nothing else changes."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from conftest import REPO
 
-from tinyllm import kfd_retry
+from ugollm import kfd_retry
 
 
 def _file_class() -> type:
@@ -37,7 +37,7 @@ def test_a_kfd_call_is_made_again(code: int, caplog: pytest.LogCaptureFixture) -
     kfd_retry.wrap(cls)
     f = cls(kfd_retry.KFD, failures=2, code=code)
     before = kfd_retry.retried
-    with caplog.at_level(logging.INFO, logger="tinyllm.kfd"):
+    with caplog.at_level(logging.INFO, logger="ugollm.kfd"):
         assert f.ioctl(0xC0284B16, "arg") == "arg"
     assert f.calls == 3 and kfd_retry.retried == before + 1
     assert f"{errno.errorcode[code]}, made again 2 times" in caplog.text
@@ -74,18 +74,18 @@ def test_wrapping_twice_wraps_once() -> None:
     assert cls.ioctl is once
 
 
-_CHECK = "import tinygrad.runtime.support.system as s; print(getattr(s.FileIOInterface.ioctl, '_tinyllm_retries', 0))"
+_CHECK = "import tinygrad.runtime.support.system as s; print(getattr(s.FileIOInterface.ioctl, '_ugollm_retries', 0))"
 
 
 @pytest.mark.parametrize(
     "code",
     [
-        "import tinyllm.tg\n" + _CHECK,  # tinyllm's own way in: the device is configured, then tinygrad imported
-        _CHECK.replace("; print", "\nfrom tinyllm import kfd_retry; kfd_retry.install(); print"),  # already loaded
+        "import ugollm.tg\n" + _CHECK,  # ugollm's own way in: the device is configured, then tinygrad imported
+        _CHECK.replace("; print", "\nfrom ugollm import kfd_retry; kfd_retry.install(); print"),  # already loaded
     ],
 )
 def test_tinygrad_is_wrapped_when_imported(code: str) -> None:
-    env = {**os.environ, "PYTHONPATH": str(REPO / "src"), "TINYLLM_DEVICE": "cpu", "DEV": "CPU"}
+    env = {**os.environ, "PYTHONPATH": str(REPO / "src"), "UGOLLM_DEVICE": "cpu", "DEV": "CPU"}
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip().splitlines()[-1] == "True"

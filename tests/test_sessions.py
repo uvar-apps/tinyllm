@@ -1,4 +1,4 @@
-"""Sessions taking turns (`tinyllm.sessions`): the engine's scheduling and session choice with predictable runners,
+"""Sessions taking turns (`ugollm.sessions`): the engine's scheduling and session choice with predictable runners,
 and the session attributes the host code changes between calls, all classified."""
 
 from __future__ import annotations
@@ -15,13 +15,13 @@ import numpy as np
 import pytest
 from fakes import CountingRunner, SpecCountingRunner
 
-from tinyllm.engine.core import EngineRequest, Event, FinishEvent, TokenEvent
-from tinyllm.engine.sampling import SamplingParams
-from tinyllm.sessions import Pool
-from tinyllm.sessions.engine import Engine
+from ugollm.engine.core import EngineRequest, Event, FinishEvent, TokenEvent
+from ugollm.engine.sampling import SamplingParams
+from ugollm.sessions import Pool
+from ugollm.sessions.engine import Engine
 
 GREEDY = SamplingParams(temperature=0)
-SRC = Path(__file__).resolve().parent.parent / "src" / "tinyllm"
+SRC = Path(__file__).resolve().parent.parent / "src" / "ugollm"
 
 
 class LoggedRunner(CountingRunner):
@@ -322,8 +322,8 @@ def _changed(path: Path, classes: set[str]) -> set[str]:
 
 
 def test_every_session_attribute_changed_between_calls_is_classified() -> None:
-    import tinyllm.tg  # noqa: F401  (chooses tinygrad's device before Qwen4's modules import tinygrad)
-    from tinyllm.sessions import qwen4 as s_qwen4
+    import ugollm.tg  # noqa: F401  (chooses tinygrad's device before Qwen4's modules import tinygrad)
+    from ugollm.sessions import qwen4 as s_qwen4
 
     changed = _changed(SRC / "tg" / "upstream.py", {"UpstreamSession"})
     changed |= _changed(SRC / "qwen4" / "tg" / "session.py", {"Qwen4Session"})
@@ -336,8 +336,8 @@ def test_every_session_attribute_changed_between_calls_is_classified() -> None:
 def test_qwen4_zeroing_writes_its_positions_only_from_rows_of_one_position() -> None:
     from types import SimpleNamespace
 
-    import tinyllm.tg  # noqa: F401
-    from tinyllm.sessions import qwen4 as s_qwen4
+    import ugollm.tg  # noqa: F401
+    from ugollm.sessions import qwen4 as s_qwen4
 
     rng = np.random.default_rng(5)
     from tinygrad import Tensor

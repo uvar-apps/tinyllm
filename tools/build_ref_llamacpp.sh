@@ -6,11 +6,11 @@
 #   LLAMACPP_TAG=b12700 tools/build_ref_llamacpp.sh
 #
 # The resulting binary is .ref/llama.cpp/build/bin/llama-server; point
-# TINYLLM_REF_LLAMA_SERVER at another binary to use a different build.
+# UGOLLM_REF_LLAMA_SERVER at another binary to use a different build.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DEST="${TINYLLM_REF_DIR:-$ROOT/.ref}/llama.cpp"
+DEST="${UGOLLM_REF_DIR:-$ROOT/.ref}/llama.cpp"
 TAG="${LLAMACPP_TAG:-b12675}"  # b12675: Q2_0 tensors (unsloth UD-IQ4_XS of Qwen3.8-Flash-Next)
 
 if [ ! -d "$DEST/.git" ]; then

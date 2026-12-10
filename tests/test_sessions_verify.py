@@ -1,4 +1,4 @@
-"""The engine with batched draft-and-verify cycles (tinyllm.sessions.qwen4_verify_engine, docs/07 step C4), on fakes:
+"""The engine with batched draft-and-verify cycles (ugollm.sessions.qwen4_verify_engine, docs/07 step C4), on fakes:
 which cycles run batched, and what a request gets from them."""
 
 from __future__ import annotations
@@ -12,16 +12,16 @@ from typing import Any
 import numpy as np
 from fakes import SpecCountingRunner
 
-from tinyllm.engine.core import EngineRequest, Event, FinishEvent, TokenEvent
-from tinyllm.engine.sampling import SamplingParams
-from tinyllm.sessions.qwen4_verify_engine import VerifyEngine
+from ugollm.engine.core import EngineRequest, Event, FinishEvent, TokenEvent
+from ugollm.engine.sampling import SamplingParams
+from ugollm.sessions.qwen4_verify_engine import VerifyEngine
 
 GREEDY = SamplingParams(temperature=0)
 K = 2
 
 
 class FakeVerifyBatch:
-    """`tinyllm.sessions.qwen4_verify_step.VerifyBatch` over speculative fakes: a cycle of B sessions runs each
+    """`ugollm.sessions.qwen4_verify_step.VerifyBatch` over speculative fakes: a cycle of B sessions runs each
     session's own cycle of `K[B]` drafts as `feed_speculative` would, noting the sessions and the drafts."""
 
     def __init__(

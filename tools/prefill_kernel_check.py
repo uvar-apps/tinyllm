@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Correctness and speed of tinyllm's prefill kernels (Q4_K, Q5_K, IQ4_XS, Q6_K, Q8_0, BF16, F16) on Qwen3.8-27B
+"""Correctness and speed of ugollm's prefill kernels (Q4_K, Q5_K, IQ4_XS, Q6_K, Q8_0, BF16, F16) on Qwen3.8-27B
 shapes.
 
-    uv run python tools/prefill_kernel_check.py --type q8_0                     # tinyllm's kernel, all shapes
+    uv run python tools/prefill_kernel_check.py --type q8_0                     # ugollm's kernel, all shapes
     uv run python tools/prefill_kernel_check.py --type q8_0 --variant tinygrad  # tinygrad's own path
     uv run python tools/prefill_kernel_check.py --type q6_k --quick             # small shapes
     uv run python tools/prefill_kernel_check.py --groups 8 --packed             # force a configuration
@@ -16,7 +16,7 @@ Blocks are random and wrapped exactly as tinygrad's GGUF loader wraps a tensor r
 reference reproduces each path's arithmetic: matrix-core rows (multiples of 16) use fp16 activations and the
 path's fp16 rounding of the weights; other row counts go to tinygrad's decode kernel, which quantizes
 activations to int8 per 32. BF16 and F16 weights are random 16-bit values as in tools/dense_kernel_check.py;
-their decode rows go to tinyllm's dense kernel (fp32 activations, exact weights), their matrix-core rows
+their decode rows go to ugollm's dense kernel (fp32 activations, exact weights), their matrix-core rows
 round the activations to bf16 or fp16 by mode, and tinygrad's own path for them is checked only loosely.
 Errors are relative to the size of each dot product. Exits non-zero on a mismatch.
 """
@@ -54,7 +54,7 @@ KVALUES_IQ4NL = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 3
 # How a path rounds a weight to fp16:
 #   exact    no rounding (tinygrad's decode kernel multiplies the codes as integers)
 #   tinygrad the exact value rounded once (fp32 arithmetic, then fp16)
-#   tinyllm  the path's own fp16 arithmetic (per format, below)
+#   ugollm  the path's own fp16 arithmetic (per format, below)
 Mode = str
 
 
@@ -72,7 +72,7 @@ def q6k_blocks(rng: np.random.Generator, n: int) -> np.ndarray:
 
 
 def q6k_weights(blocks: np.ndarray, rows: np.ndarray, inp: int, mode: Mode) -> np.ndarray:
-    """(q - 32) * d * sc per weight, following ggml's dequantize_row_q6_K; tinyllm rounds d * sc to fp16 first."""
+    """(q - 32) * d * sc per weight, following ggml's dequantize_row_q6_K; ugollm rounds d * sc to fp16 first."""
     b = blocks.reshape(-1, inp // 256)[rows]
     q = np.zeros((*b.shape, 256), dtype=np.int32)
     s = np.zeros((*b.shape, 256), dtype=np.float32)
@@ -121,7 +121,7 @@ def qk_blocks(dtype: np.dtype) -> Callable[[np.random.Generator, int], np.ndarra
 
 
 def qk_weights(blocks: np.ndarray, rows: np.ndarray, inp: int, mode: Mode) -> np.ndarray:
-    """d * sc * q - dmin * m per weight (ggml's dequantize_row_q4_K / q5_K); tinyllm rounds d * sc and dmin * m to
+    """d * sc * q - dmin * m per weight (ggml's dequantize_row_q4_K / q5_K); ugollm rounds d * sc and dmin * m to
     fp16 once per group and the result once (fma)."""
     b = blocks.reshape(-1, inp // 256)[rows]
     s = b["scales"].astype(np.int64)
@@ -134,7 +134,7 @@ def qk_weights(blocks: np.ndarray, rows: np.ndarray, inp: int, mode: Mode) -> np
         q = q + ((qh >> np.arange(8)[:, None]) & 1) * 16
     d, dmin = b["d"].astype(np.float64)[..., None, None], b["dmin"].astype(np.float64)[..., None, None]
     ds, dm = d * sc[..., None], dmin * mn[..., None]
-    if mode == "tinyllm":
+    if mode == "ugollm":
         w = f16(q * f16(ds) - f16(dm))
     else:
         w = q * ds - dm
@@ -152,7 +152,7 @@ def iq4xs_blocks(rng: np.random.Generator, n: int) -> np.ndarray:
 
 
 def iq4xs_weights(blocks: np.ndarray, rows: np.ndarray, inp: int, mode: Mode) -> np.ndarray:
-    """d * (sc - 32) * kvalues_iq4nl[n] (ggml's dequantize_row_iq4_xs); tinyllm rounds d * (sc - 32) to fp16."""
+    """d * (sc - 32) * kvalues_iq4nl[n] (ggml's dequantize_row_iq4_xs); ugollm rounds d * (sc - 32) to fp16."""
     b = blocks.reshape(-1, inp // 256)[rows]
     g = np.arange(8)
     low = (b["scales_l"].astype(np.int64)[..., g // 2] >> (4 * (g % 2))) & 15
@@ -160,7 +160,7 @@ def iq4xs_weights(blocks: np.ndarray, rows: np.ndarray, inp: int, mode: Mode) ->
     ds = b["d"].astype(np.float64)[..., None] * ((low | (high << 4)) - 32)  # (..., 8)
     qs = b["qs"].astype(np.int64).reshape(*b.shape, 8, 16)
     v = KVALUES_IQ4NL[np.concatenate([qs & 15, qs >> 4], axis=-1)]  # (..., 8, 32)
-    w = v * (f16(ds) if mode == "tinyllm" else ds)[..., None]
+    w = v * (f16(ds) if mode == "ugollm" else ds)[..., None]
     return (w if mode == "exact" else f16(w)).reshape(len(rows), inp)
 
 
@@ -211,8 +211,8 @@ def bf16(a: np.ndarray) -> np.ndarray:
     return bits.astype(np.uint32).view(np.float32).astype(np.float64)
 
 
-def _packed_tinyllm(packed: bool) -> Mode:
-    return "tinyllm" if packed else "tinygrad"  # the unpacked variant keeps tinygrad's arithmetic
+def _packed_ugollm(packed: bool) -> Mode:
+    return "ugollm" if packed else "tinygrad"  # the unpacked variant keeps tinygrad's arithmetic
 
 
 @dataclass(frozen=True)
@@ -223,8 +223,8 @@ class Format:
     bytes_per_weight: float
     blocks: Callable[[np.random.Generator, int], np.ndarray]
     weights: Callable[[np.ndarray, np.ndarray, int, Mode], np.ndarray]
-    tinyllm_mode: Callable[[bool], Mode]  # how tinyllm's kernel rounds, given whether its conversion is packed
-    dense: bool = False  # BF16/F16: decode rows on tinyllm's dense kernel, matrix-core activations by mode
+    ugollm_mode: Callable[[bool], Mode]  # how ugollm's kernel rounds, given whether its conversion is packed
+    dense: bool = False  # BF16/F16: decode rows on ugollm's dense kernel, matrix-core activations by mode
 
 
 def dense_mode(ggml_type: int) -> Callable[[Any], Mode]:
@@ -234,10 +234,10 @@ def dense_mode(ggml_type: int) -> Callable[[Any], Mode]:
 
 
 FORMATS = {
-    "q4_k": Format(12, "q45k", "q45k", 144 / 256, qk_blocks(Q4_K_BLOCK), qk_weights, _packed_tinyllm),
-    "q5_k": Format(13, "q45k", "q45k", 176 / 256, qk_blocks(Q5_K_BLOCK), qk_weights, _packed_tinyllm),
-    "iq4_xs": Format(23, "iq4xs", "iq4xs", 136 / 256, iq4xs_blocks, iq4xs_weights, _packed_tinyllm),
-    "q6_k": Format(14, "q6k", "q6k", 210 / 256, q6k_blocks, q6k_weights, lambda packed: "tinyllm"),
+    "q4_k": Format(12, "q45k", "q45k", 144 / 256, qk_blocks(Q4_K_BLOCK), qk_weights, _packed_ugollm),
+    "q5_k": Format(13, "q45k", "q45k", 176 / 256, qk_blocks(Q5_K_BLOCK), qk_weights, _packed_ugollm),
+    "iq4_xs": Format(23, "iq4xs", "iq4xs", 136 / 256, iq4xs_blocks, iq4xs_weights, _packed_ugollm),
+    "q6_k": Format(14, "q6k", "q6k", 210 / 256, q6k_blocks, q6k_weights, lambda packed: "ugollm"),
     "q8_0": Format(8, "q8", "q8", 34 / 32, q8_blocks, q8_weights, lambda packed: "tinygrad"),
     "bf16": Format(30, "densemm", "dense", 2, dense_blocks(False), dense_weights(False), dense_mode(30), True),
     "f16": Format(1, "densemm", "dense", 2, dense_blocks(True), dense_weights(True), dense_mode(1), True),
@@ -290,10 +290,10 @@ def set_conversion(module: Any, value: Any) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--type", choices=sorted(FORMATS), default="q8_0")
-    ap.add_argument("--variant", choices=("tinyllm", "tinygrad"), default="tinyllm")
+    ap.add_argument("--variant", choices=("ugollm", "tinygrad"), default="ugollm")
     ap.add_argument("--configs", default=None, help="compare in one process, interleaved: e.g. tinygrad,default,8p,2u")
     ap.add_argument("--no-weights", action="store_true", help="diagnostic: constant weights; errors expected")
-    ap.add_argument("--no-inputs", action="store_true", help="diagnostic: constant activations too (tinyllm's loop)")
+    ap.add_argument("--no-inputs", action="store_true", help="diagnostic: constant activations too (ugollm's loop)")
     ap.add_argument("--groups", type=int, default=None, help="32-weight groups per loop step (default: by row count)")
     ap.add_argument("--packed", action=argparse.BooleanOptionalAction, default=None, help="packed fp16 conversion")
     ap.add_argument("--mode", choices=("bf16", "f16"), default=None, help="BF16: matrix instruction to use")
@@ -317,9 +317,9 @@ def main() -> int:
     elif args.variant == "tinygrad":
         configs = [("tinygrad", None, None, None)]
     else:
-        configs = [("tinyllm", args.groups, args.mode if fmt.dense else args.packed, None)]
+        configs = [("ugollm", args.groups, args.mode if fmt.dense else args.packed, None)]
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     import importlib
@@ -327,8 +327,8 @@ def main() -> int:
     from tinygrad.llm.gguf import ggml_data_to_tensor
     from tinygrad.llm.kernels.amd import Linear
 
-    from tinyllm import tg
-    from tinyllm.tg import kernels
+    from ugollm import tg
+    from ugollm.tg import kernels
 
     tg.set_polling_wait()
     import ast
@@ -336,10 +336,10 @@ def main() -> int:
     for setting in args.set:  # applied before any kernel is built, as tools/profile_step.py --set does
         target, value = setting.split("=", 1)
         owner, attribute = target.rsplit(".", 1)
-        setattr(importlib.import_module(f"tinyllm.tg.kernels.{owner}"), attribute, ast.literal_eval(value))
-    module = importlib.import_module(f"tinyllm.tg.kernels.{fmt.module}")
+        setattr(importlib.import_module(f"ugollm.tg.kernels.{owner}"), attribute, ast.literal_eval(value))
+    module = importlib.import_module(f"ugollm.tg.kernels.{fmt.module}")
     module.NO_WEIGHTS = args.no_weights
-    from tinyllm.tg.kernels import wmma
+    from ugollm.tg.kernels import wmma
 
     wmma.NO_INPUTS = args.no_inputs
     hooked = any(label != "tinygrad" for label, *_ in configs)
@@ -386,24 +386,24 @@ def main() -> int:
                     jit = tg.TinyJit(lambda t, layer=layer: layer(t).realize())
                 for _ in range(3):  # capture with this configuration
                     got = jit(x)
-                ours = label != "tinygrad" and getattr(layer, "_tinyllm_kernel", None) == fmt.kernel
+                ours = label != "tinygrad" and getattr(layer, "_ugollm_kernel", None) == fmt.kernel
                 serves = getattr(module, "SERVES_ROWS", None)  # above it the module hands default runs to tinygrad
                 ours = ours and not (serves is not None and rows > serves and groups is None and packed is None)
-                path = "tinyllm" if (matrix_cores or fmt.dense) and ours else "tinygrad"
+                path = "ugollm" if (matrix_cores or fmt.dense) and ours else "tinygrad"
                 tolerance = 2e-5
                 if fmt.dense and path == "tinygrad":  # generic code: fp16 weights, activations not modelled
                     xr, mode, tolerance = x_np.astype(np.float64), "tinygrad", 2e-3
-                elif fmt.dense and not matrix_cores:  # tinyllm's dense decode kernel: fp32 activations, exact weights
+                elif fmt.dense and not matrix_cores:  # ugollm's dense decode kernel: fp32 activations, exact weights
                     xr, mode = x_np.astype(np.float64), "exact"
                 elif fmt.dense:
                     conversion = module_mode(module, rows, in_f, fmt)
                     xr = bf16(x_np) if conversion == "bf16" else x_np.astype(np.float16).astype(np.float64)
-                    mode = fmt.tinyllm_mode(conversion)
+                    mode = fmt.ugollm_mode(conversion)
                 elif not matrix_cores:  # tinygrad's decode kernel: int8 activations, exact weights
                     xr, mode = quantize_activations(x_np), "exact"
                 else:
                     xr = x_np.astype(np.float16).astype(np.float64)
-                    mode = fmt.tinyllm_mode(module_mode(module, rows, in_f, fmt)) if path == "tinyllm" else "tinygrad"
+                    mode = fmt.ugollm_mode(module_mode(module, rows, in_f, fmt)) if path == "ugollm" else "tinygrad"
                 if mode not in references:
                     references[mode] = fmt.weights(blocks, sample, in_f, mode)
                 wr = references[mode]

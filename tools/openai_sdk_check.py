@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Phase 1 exit checks against a running server, through the OpenAI Python SDK.
 
-    uv run tinyllm serve Qwen3.8-27B-UD-Q4_K_XL.gguf &          # then:
+    uv run ugollm serve Qwen3.8-27B-UD-Q4_K_XL.gguf &          # then:
     uv run python tools/openai_sdk_check.py --base-url http://127.0.0.1:8000/v1
     uv run python tools/openai_sdk_check.py --skip tools,speed  # e.g. for a small model
 

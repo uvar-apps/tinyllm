@@ -1,11 +1,11 @@
-"""Batched plain decoding of Qwen4-35B-A3B's sessions (`tinyllm.sessions.qwen4_batch`, docs/07 step C3): what one
+"""Batched plain decoding of Qwen4-35B-A3B's sessions (`ugollm.sessions.qwen4_batch`, docs/07 step C3): what one
 call of B rows gives each session against its own one-row decode, whether a row depends on anything but its own
 session, and what a step costs.
 
     DEV=KFD+AMD uv run python tools/batch_probe.py <first shard of Qwen4-35B-A3B> --programs DIR
 
-The runner is built and warmed up as `tinyllm serve` builds it, and N sessions are made as `--sessions N` makes them
-(`tinyllm.sessions.qwen4.build`). Each session takes a prompt of its own (tinyllm's sources, a few thousand tokens),
+The runner is built and warmed up as `ugollm serve` builds it, and N sessions are made as `--sessions N` makes them
+(`ugollm.sessions.qwen4.build`). Each session takes a prompt of its own (ugollm's sources, a few thousand tokens),
 and the steps are fed the text that follows the prompt in its file.
 
 1. Reference: each session alone, its prompt then K one-row decode steps (`feed`, the plain decode program loaded
@@ -82,29 +82,29 @@ def main() -> int:
     if max(counts) > args.sessions:
         raise SystemExit("more rows than sessions")
 
-    from tinyllm import qwen4
+    from ugollm import qwen4
 
     if not qwen4.handles(args.model):
         raise SystemExit(f"{args.model} is not Qwen4-35B-A3B")
-    from tinyllm.qwen4 import serve as q4_serve
+    from ugollm.qwen4 import serve as q4_serve
 
     if q4_serve.BEAM:
         os.environ.setdefault("JITBEAM", str(q4_serve.BEAM))
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     from tinygrad import Tensor, TinyJit
     from tinygrad.device import Buffer
     from tinygrad.engine.jit import CapturedJit
 
-    from tinyllm.qwen4.runner import Qwen4Runner
-    from tinyllm.qwen4.tg.tokenizer import Qwen4Tokenizer
-    from tinyllm.runner.checkpoints import CHECKPOINTS
-    from tinyllm.sessions import qwen4 as s_qwen4
-    from tinyllm.sessions import qwen4_batch as qb
-    from tinyllm.tg import ngram as tl_ngram
-    from tinyllm.tg import synchronize
-    from tinyllm.weights import gguf
+    from ugollm.qwen4.runner import Qwen4Runner
+    from ugollm.qwen4.tg.tokenizer import Qwen4Tokenizer
+    from ugollm.runner.checkpoints import CHECKPOINTS
+    from ugollm.sessions import qwen4 as s_qwen4
+    from ugollm.sessions import qwen4_batch as qb
+    from ugollm.tg import ngram as tl_ngram
+    from ugollm.tg import synchronize
+    from ugollm.weights import gguf
 
     # an input that is also one of a program's own buffers is copied to a staging buffer of its full size
     # (`CapturedJit.__call__`): for a region that copy would read unbacked pages. Refused before any call.
@@ -143,7 +143,7 @@ def main() -> int:
     )
 
     tok = Qwen4Tokenizer(runner.kv)
-    root = Path(__file__).resolve().parent.parent / "src" / "tinyllm"
+    root = Path(__file__).resolve().parent.parent / "src" / "ugollm"
     prompts, following = [], []  # each session's prompt, and the tokens that follow it in its file
     for i in range(args.sessions):
         text = (root / SOURCES[i % len(SOURCES)]).read_text()

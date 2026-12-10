@@ -1125,7 +1125,7 @@ version = "0.14.0"
 source = { git = "https://github.com/tinygrad/tinygrad.git?rev=cdabdcba0747eae78b136cb79db1e12492441eda#cdabdcba0747eae78b136cb79db1e12492441eda" }
 
 [[package]]
-name = "tinyllm"
+name = "ugollm"
 version = "0.0.1"
 source = { editable = "." }
 dependencies = [

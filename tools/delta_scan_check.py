@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The DeltaNet prefill scan kernels (tinyllm.tg.kernels.deltanet.gated_delta_rows) against the recurrence itself.
+"""The DeltaNet prefill scan kernels (ugollm.tg.kernels.deltanet.gated_delta_rows) against the recurrence itself.
 
     DEV=KFD+AMD uv run python tools/delta_scan_check.py [--tokens 24] [--spans 0,4,2,8,16]
 
@@ -11,7 +11,7 @@ one, the outputs and the state after the call must match the recurrence computed
     S <- alpha S;  d = beta (v - S k);  S <- S + d k^T;  out = S q
 
 Then the same with the state after a row inside the call kept in another buffer, as a padded prefill call keeps it
-(`tinyllm.tg.speculative.padded`): the kernels run stretch by stretch, the first one from the state's buffer into
+(`ugollm.tg.speculative.padded`): the kernels run stretch by stretch, the first one from the state's buffer into
 the kept one.
 
 Exits non-zero when a difference exceeds 1e-4 of the largest value (float32 sums in another order give 2e-7).
@@ -54,11 +54,11 @@ def main() -> int:
     args = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")  # before anything imports tinygrad
-    from tinyllm.tg import Tensor, UOp
-    from tinyllm.tg.kernels import deltanet
+    from ugollm.tg import Tensor, UOp
+    from ugollm.tg.kernels import deltanet
 
     T, rng, failures = args.tokens, np.random.default_rng(0), 0
     spans = [int(s) for s in args.spans.split(",")]
@@ -102,7 +102,7 @@ def main() -> int:
                 names = ("output", "state", "kept state")
                 found = ", ".join(f"{n} {e:.2g}" for n, e in zip(names, errors, strict=False))
                 print(f"{'ok  ' if ok else 'FAIL'} {layout}, {heads}, {where}: {found}")
-    print(f"tinyllm delta scan check: {failures} failure(s)")
+    print(f"ugollm delta scan check: {failures} failure(s)")
     return 1 if failures else 0
 
 

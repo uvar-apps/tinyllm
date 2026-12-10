@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-row flash decode attention (tinyllm.tg.kernels.attention) against decoding's kernel run once per row.
+"""Multi-row flash decode attention (ugollm.tg.kernels.attention) against decoding's kernel run once per row.
 
     DEV=KFD+AMD uv run python tools/attention_rows_check.py [--rows 8] [--context 8192] [--time 32768]
 
@@ -29,8 +29,8 @@ def main() -> int:
 
     import importlib
 
-    from tinyllm.tg import Tensor, TinyJit, UOp, synchronize  # chooses the device before tinygrad is imported
-    from tinyllm.tg.kernels import attention
+    from ugollm.tg import Tensor, TinyJit, UOp, synchronize  # chooses the device before tinygrad is imported
+    from ugollm.tg.kernels import attention
 
     amd_flash_attention_decode = importlib.import_module("tinygrad.llm.kernels.amd").amd_flash_attention_decode
 
@@ -64,7 +64,7 @@ def main() -> int:
         same = np.array_equal(got, ref)
         failures += not same
         detail = "" if same else f" FAIL (max diff {np.abs(got - ref).max():.3g})"
-        print(f"tinyllm rows attention, {M} rows at positions {p + 1}..{p + M}: {'same' if same else ''}{detail}")
+        print(f"ugollm rows attention, {M} rows at positions {p + 1}..{p + M}: {'same' if same else ''}{detail}")
     if args.time:
         n = args.time
         cache, q, v, (rows_jit, ref_jit) = build(n)
@@ -81,7 +81,7 @@ def main() -> int:
             moved = 2 * H_KV * n * D * 2 / 1e9
             rate = moved / ms * 1e3
             print(f"  {name}: {ms:.2f} ms for {M} rows at {n} positions ({rate:.0f} GB/s of the cache read once)")
-    print("tinyllm rows attention: " + ("all identical" if not failures else f"{failures} FAIL"))
+    print("ugollm rows attention: " + ("all identical" if not failures else f"{failures} FAIL"))
     return 1 if failures else 0
 
 

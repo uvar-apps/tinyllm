@@ -48,7 +48,7 @@ def main() -> int:
     ap.add_argument("--source", type=Path, default=None, help="write the kernels' source here, and stop there")
     args = ap.parse_args()
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     import numpy as np
@@ -61,8 +61,8 @@ def main() -> int:
     from tinygrad.runtime.support.system import MAP_FIXED, MAP_NORESERVE, FileIOInterface
     from tinygrad.uop.ops import AxisType, KernelInfo, Ops, UOp
 
-    from tinyllm.tg import synchronize
-    from tinyllm.tg.programs import Programs
+    from ugollm.tg import synchronize
+    from ugollm.tg.programs import Programs
 
     dev = Device[Device.DEFAULT]
     iface = dev.iface

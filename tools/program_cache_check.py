@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A session whose programs were loaded from disk against one that built them (tinyllm.tg.programs).
+"""A session whose programs were loaded from disk against one that built them (ugollm.tg.programs).
 
     DEV=KFD+AMD JITBEAM=2 uv run python tools/program_cache_check.py <model.gguf> [--mtp mtp.gguf] [--chunk 256]
     DEV=KFD+AMD uv run python tools/program_cache_check.py Qwen3.8-27B-UD-Q4_K_XL.gguf --chunk 128 \
@@ -35,12 +35,12 @@ GREEDY, SAMPLED = [0.0, 1.0, 1.0, 0.0, 0.0], [1.0, 20, 0.95, 0.0, 0.5]
 def child(args: argparse.Namespace) -> int:
     import numpy as np
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure(args.device)
-    from tinyllm.runner.upstream import UpstreamRunner
-    from tinyllm.server.serve import find_mtp, has_mtp
-    from tinyllm.tg import synchronize
+    from ugollm.runner.upstream import UpstreamRunner
+    from ugollm.server.serve import find_mtp, has_mtp
+    from ugollm.tg import synchronize
 
     path = Path(args.model).expanduser()
     drafter = Path(args.draft_model).expanduser() if args.draft_model else None
@@ -144,7 +144,7 @@ def child(args: argparse.Namespace) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("model")
-    ap.add_argument("--mtp", default=None, help="the MTP block's GGUF (default: found as `tinyllm serve` does)")
+    ap.add_argument("--mtp", default=None, help="the MTP block's GGUF (default: found as `ugollm serve` does)")
     ap.add_argument("--draft-model", default=None, help="a DFlash2 drafter's GGUF: draft with it instead")
     ap.add_argument("--device", default=None, help="auto, amd, cpu (default: auto)")
     ap.add_argument("--ctx", type=int, default=32768)
@@ -168,7 +168,7 @@ def main() -> int:
     import numpy as np
 
     failures = 0
-    with tempfile.TemporaryDirectory(prefix="tinyllm-programs-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="ugollm-programs-") as scratch:
         directory = Path(args.dir).expanduser() if args.dir else Path(scratch) / "programs"
         if directory.exists() and any(directory.iterdir()):
             raise SystemExit(f"{directory} is not empty: the first run must build the programs")
@@ -204,7 +204,7 @@ def main() -> int:
                 d = np.abs(built[name].astype(np.float64) - loaded[name].astype(np.float64))
                 print(f"FAIL {name}: differs by up to {np.nanmax(d):.4g} in {int((d > 0).sum())} of {d.size} numbers")
                 failures += 1
-    print(f"tinyllm program cache check: {failures} failure(s)")
+    print(f"ugollm program cache check: {failures} failure(s)")
     return 1 if failures else 0
 
 

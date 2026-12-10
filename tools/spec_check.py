@@ -10,11 +10,11 @@ device sampler, then with draft-and-verify cycles of K drafts. It prints tokens 
 drafts they accepted (0 to K), both speeds, and where the two outputs first differ, with the plain run's top-2
 logit margin there. --seeded repeats the comparison with
 sampling (temperature 1, top-k 20, top-p 0.95, seed 7); both runs use the same uniform number at each position.
-The verify computes what one-token decoding computes bit for bit (tinyllm.tg.speculative), so the outputs must be
+The verify computes what one-token decoding computes bit for bit (ugollm.tg.speculative), so the outputs must be
 identical, greedy or seeded; --spec-only skips the plain runs and measures speed only. Exits non-zero on any
 difference.
 
-Qwen3.8-Flash-Next drafts with the MTP block of a GGUF of its own (--mtp, by default the one `tinyllm serve` finds).
+Qwen3.8-Flash-Next drafts with the MTP block of a GGUF of its own (--mtp, by default the one `ugollm serve` finds).
 Its verify computes the rows together, which rounds differently from one-token decoding, so a greedy output may
 leave the plain one where the two best tokens are nearly tied: --tolerance accepts a first difference whose plain
 top-2 logit margin is below it. --extend N continues a chain whose K drafts all have at least --extend-gate
@@ -40,7 +40,7 @@ PROMPTS = [
 ]
 THINKING = {5}  # prompts answered with thinking on
 # a reply that repeats text of its prompt, as an agent's edit of a file does: what copied blocks (--copy) are for
-_SOURCE = Path(__file__).parent.parent / "src" / "tinyllm" / "runner" / "checkpoints.py"
+_SOURCE = Path(__file__).parent.parent / "src" / "ugollm" / "runner" / "checkpoints.py"
 REPEAT = (
     "```python\n{source}\n```\nRename the class `Checkpoints` to `StateCheckpoints` everywhere and print the complete "
     "file again, with no other change."
@@ -62,7 +62,7 @@ def main() -> int:
     ap.add_argument("--seeded", action="store_true")
     ap.add_argument("--spec-only", action="store_true", help="skip the plain runs (speed only, no comparison)")
     ap.add_argument("--drafter", default=None, help="a DFlash2 GGUF instead of the model's MTP block")
-    ap.add_argument("--mtp", default=None, help="the MTP block's own GGUF (default: found as `tinyllm serve` does)")
+    ap.add_argument("--mtp", default=None, help="the MTP block's own GGUF (default: found as `ugollm serve` does)")
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--chunk", type=int, default=None, help="prompt tokens per prefill call (default: the runner's)")
     ap.add_argument("--tolerance", type=float, default=0.0, help="accept a first difference at a margin below this")
@@ -74,10 +74,10 @@ def main() -> int:
     args = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]  # progress shows up in a log file
 
-    from tinyllm.engine.sampling import Sampler, SamplingParams
-    from tinyllm.runner.upstream import DEFAULT_CHUNK, UpstreamRunner
-    from tinyllm.server.serve import find_mtp, has_mtp
-    from tinyllm.tg.tokenizer import GGUFTokenizer
+    from ugollm.engine.sampling import Sampler, SamplingParams
+    from ugollm.runner.upstream import DEFAULT_CHUNK, UpstreamRunner
+    from ugollm.server.serve import find_mtp, has_mtp
+    from ugollm.tg.tokenizer import GGUFTokenizer
 
     start = time.perf_counter()
     drafter = None if args.drafter is None else Path(args.drafter).expanduser()

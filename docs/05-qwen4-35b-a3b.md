@@ -1,9 +1,9 @@
 # Qwen4-35B-A3B: research and plan
 
-Status: research 2026-12-04 (sections 1–10; the GPU was not used: the user was testing their own server). Steps Q0–Q7 built 2026-12-04 and 2026-12-05 on branch `qwen4`, results in sections 11–16. That branch changed code other models run; on main Qwen4's support is rebuilt on code of its own, `tinyllm.qwen4` (docs/06), and section 11 says how these results map to it.
+Status: research 2026-12-04 (sections 1–10; the GPU was not used: the user was testing their own server). Steps Q0–Q7 built 2026-12-04 and 2026-12-05 on branch `qwen4`, results in sections 11–16. That branch changed code other models run; on main Qwen4's support is rebuilt on code of its own, `ugollm.qwen4` (docs/06), and section 11 says how these results map to it.
 
 Sources:
-- the local GGUF files (unsloth `UD-Q4_K_XL` and `UD-Q8_K_XL`, revision `85a51187d937`), read with `tinyllm.weights.gguf`;
+- the local GGUF files (unsloth `UD-Q4_K_XL` and `UD-Q8_K_XL`, revision `85a51187d937`), read with `ugollm.weights.gguf`;
 - the model card and `config.json` (`Qwen/Qwen4-35B-A3B`, `unsloth/Qwen4-35B-A3B-GGUF`);
 - llama.cpp:
   - b12675, the reference build in `.ref/`;
@@ -26,17 +26,17 @@ Sources:
 - the hashed n-gram embedding at block 1;
 - one MTP block.
 
-It is about half of Flash-Next in every dimension: 40 blocks of width 2,048, 256 experts with 8 routed. Its native context is 1,048,576. tinyllm's Flash-Next work (sections 11 to 17 of doc 04) carries over: kernels, the sparse attention, prompt reuse, MTP drafting, copied blocks, the program cache.
+It is about half of Flash-Next in every dimension: 40 blocks of width 2,048, 256 experts with 8 routed. Its native context is 1,048,576. ugollm's Flash-Next work (sections 11 to 17 of doc 04) carries over: kernels, the sparse attention, prompt reuse, MTP drafting, copied blocks, the program cache.
 
 **What does not carry over as is:**
 - **Fused weights.** The final converter writes three pairs of weights as one tensor each: `attn_qkv_gate` = [qkv | gate], `ssm_beta_alpha` = [beta | alpha], `hc_*_down_inject` = [down | inject]. The pinned tinygrad has no names for them.
-- **MTP block location.** The block is in the model's own file (`blk.40`), not a separate GGUF. tinyllm loads a residual-stream MTP block only from a separate file.
+- **MTP block location.** The block is in the model's own file (`blk.40`), not a separate GGUF. ugollm loads a residual-stream MTP block only from a separate file.
 - **Tokenizer.** The pre-tokenizer is named `qwen4`: Qwen3.5's split with `ignore_merges`. The pinned tinygrad and llama.cpp b12675 both refuse it.
 - **Chat format.** A new template:
   - a reasoning-effort system turn (`xhigh`, `high`, `low`, `off`);
   - tight `<think>…</think>` with no newlines;
   - a `tool` role;
-  - a `{% generation %}` tag that tinyllm's Jinja environment cannot compile.
+  - a `{% generation %}` tag that ugollm's Jinja environment cannot compile.
 - **New type combinations:**
   - Q6_K expert down projections (the Q4 file);
   - BF16 nearly everywhere outside the experts (the Q8 file), including the MTP block's experts.
@@ -118,7 +118,7 @@ The DeltaNet state is 30 layers × 32 heads × 128 × 128 × F32 = 63 MiB a sequ
 | N-gram table in the page cache | 10.7 GiB | 20.3 GiB |
 | Estimated total of the 123 GB | about 70–75 GiB | about 95–100 GiB |
 
-These are estimates; Q2's first start measures them. `tinyllm inspect` says "State layout for 'qwen4exp' is not modelled yet": it has no memory plan for this architecture, Flash-Next included.
+These are estimates; Q2's first start measures them. `ugollm inspect` says "State layout for 'qwen4exp' is not modelled yet": it has no memory plan for this architecture, Flash-Next included.
 
 Two things are new at 1M:
 - the per-layer K and V buffers reach 1 GiB each;
@@ -151,7 +151,7 @@ All on Strix Halo, as of 2026-12-04:
 |---|---|---|---|
 | Gufo 0.40.0, `UD-Q4_K_XL` | 3,306–3,336 tok/s at depth 0; 3,010–3,123 at 32k | 58.2 → 56.2 at 32k | MTP 82.1 tok/s, 56% of drafts kept (built-in block, re-encoded to Q8_0 at load); 75.9 with the separate `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` |
 | llama.cpp `59b71652` (Gufo's table) | 1,282 → 752 at 32k | 42.5 → 35.4 at 32k | — |
-| tinyllm | — | — | — |
+| ugollm | — | — | — |
 
 Gufo's notes that matter here:
 - **Loading:** it slices the fused weights' rows at load, so its kernels see separate tensors.
@@ -174,7 +174,7 @@ Gufo's notes that matter here:
 - it reads `attention.recurrent_layers`;
 - it maps the `qwen4` tokenizer preset to Qwen3.5's.
 
-The pin `cdabdcba` is 184 commits behind it. tinyllm hooks into many of tinygrad's internals, so the plan ports this change rather than moving the pin.
+The pin `cdabdcba` is 184 commits behind it. ugollm hooks into many of tinygrad's internals, so the plan ports this change rather than moving the pin.
 
 **llama.cpp.** b12675 loads the fused weights and the in-file MTP block, but stops at `unknown pre-tokenizer type: 'qwen4'`. Upstream `74e7f4465` (#33626) adds:
 - `qwen4` = the `qwen35` split with `ignore_merges`;
@@ -182,9 +182,9 @@ The pin `cdabdcba` is 184 commits behind it. tinyllm hooks into many of tinygrad
 - the tight think form and the `<|im_start|>tool` role in the tool-call parser;
 - `reasoning_effort: "off"`.
 
-The oracle needs a build at or after that commit (upstream now tags releases `v1.x`; the latest is v1.1.1, 2026-12-04). It goes in a separate directory (`TINYLLM_REF_DIR`), so Flash-Next keeps b12675.
+The oracle needs a build at or after that commit (upstream now tags releases `v1.x`; the latest is v1.1.1, 2026-12-04). It goes in a separate directory (`UGOLLM_REF_DIR`), so Flash-Next keeps b12675.
 
-## 8. What tinyllm needs
+## 8. What ugollm needs
 
 Checked on the CPU on 2026-12-04:
 - `ChatTemplate` on the Qwen4 template fails: `TemplateSyntaxError: Encountered unknown tag 'generation'`.
@@ -197,8 +197,8 @@ Checked on the CPU on 2026-12-04:
    - `reasoning_effort` mapped to the template's levels, as Gufo does: `none` → `off`, `minimal` and `low` → `low`, `medium` and `high` → `high`, higher → `xhigh`. Today the server passes the field through, and the template raises on anything but its four values;
    - the reply router: tight `</think>` (it already strips newlines after it, so this is a check), the `<function=…>` tool calls (unchanged), and the tool role in history;
    - checks against Gufo's official-encoder goldens (rendered bytes and token ids). Where the Jinja path differs from the official encoder, a Qwen4 encoder of our own that tokenizes segment by segment, like Gufo's `kQwen4` dialect.
-2. **Loader:** a `gguf_parse` hook, like `tinyllm.tg.yarn`'s:
-   - split each fused tensor's rows into the names the pinned graph and tinyllm's kernels (`deltafuse`, `hc`) already use, as byte ranges of the mapped file with no copy;
+2. **Loader:** a `gguf_parse` hook, like `ugollm.tg.yarn`'s:
+   - split each fused tensor's rows into the names the pinned graph and ugollm's kernels (`deltafuse`, `hc`) already use, as byte ranges of the mapped file with no copy;
    - give the 4 inject rows to the mixer kernel as a float32 matrix (`hc.norm_inject` reads `inject.weight` as one).
 3. **MTP block from the model's own file:**
    - `tl_mtp.load` builds the 27B's kind of block, and only `load_streams` (separate files) builds the residual-stream kind with its renames. A stream block read from `blk.40` needs the same renames plus the fused splits.
@@ -220,7 +220,7 @@ Checked on the CPU on 2026-12-04:
    - the native context as the default.
 
    They need a key that tells the two models apart, and values measured on this one.
-6. **Memory plan.** The `qwen4exp` state layout in `tinyllm.models.spec`, for both models. Then the first starts at 1,048,576 can be checked against an estimate.
+6. **Memory plan.** The `qwen4exp` state layout in `ugollm.models.spec`, for both models. Then the first starts at 1,048,576 can be checked against an estimate.
 7. **Oracle and tests:**
    - llama.cpp at or after `74e7f4465`;
    - goldens for both files;
@@ -254,12 +254,12 @@ Checked on the CPU on 2026-12-04:
   - **Answered in Q1 (2026-12-04):** the template renders the same text as the official encoder (`encoding_qwen4.py`, revision 849378c8) on all 12 of Gufo's cases, but its token ids differ in two ways:
     - message text that spells a control token (`<think>`, `<|im_end|>`) becomes that token, where the encoder keeps it as text;
     - a newline at the end of a tool result merges with the turn's own (`"Done.\n\n"` gives one `\n\n\n` token where the encoder gives `\n\n` and `\n`).
-  - So Qwen4's server builds its prompts with `tinyllm.qwen4.chat.Qwen4Chat`, a port of the encoder, through its template (`tinyllm.qwen4.tg.tokenizer.Qwen4Template`). It tokenizes scaffolding and message data separately, and matches all 12 cases' rendered bytes and token ids (`tests/test_qwen4_chat.py`). It never uses the GGUF template. llama.cpp, the oracle, uses the template, so on such text its prompts differ from ours: comparisons with it should avoid it.
-- **Program cache.** Two more models make six sets against `KEPT = 4`. At about 160 MB a set (641 MB for four today), raising `KEPT` to 6 costs about 0.3 GB of disk. Any edit under `src/tinyllm/tg` rebuilds every set, Flash-Next's included.
-  - **On main (docs/06):** `KEPT` stays 4. Qwen4's sets are kept in a directory of their own, `<programs dir>-qwen4`, and their key also hashes `src/tinyllm/qwen4`, so an edit there rebuilds Qwen4's sets only.
+  - So Qwen4's server builds its prompts with `ugollm.qwen4.chat.Qwen4Chat`, a port of the encoder, through its template (`ugollm.qwen4.tg.tokenizer.Qwen4Template`). It tokenizes scaffolding and message data separately, and matches all 12 cases' rendered bytes and token ids (`tests/test_qwen4_chat.py`). It never uses the GGUF template. llama.cpp, the oracle, uses the template, so on such text its prompts differ from ours: comparisons with it should avoid it.
+- **Program cache.** Two more models make six sets against `KEPT = 4`. At about 160 MB a set (641 MB for four today), raising `KEPT` to 6 costs about 0.3 GB of disk. Any edit under `src/ugollm/tg` rebuilds every set, Flash-Next's included.
+  - **On main (docs/06):** `KEPT` stays 4. Qwen4's sets are kept in a directory of their own, `<programs dir>-qwen4`, and their key also hashes `src/ugollm/qwen4`, so an edit there rebuilds Qwen4's sets only.
 - **Shared code with Flash-Next.** Most of this work runs through code Flash-Next uses: the loader hook, the MTP loader, the `qwen4exp` settings. Every step re-runs Flash-Next's goldens.
   - **What happened:** on branch `qwen4` this sharing moved Flash-Next's output, and its goldens, which do not reach those paths, did not show it (section 16). On main Qwen4 runs code of its own and nothing other models run was changed for it (docs/06).
-- **1M context.** Never run in tinyllm. Possible problems: int32 offsets in buffers of 2 GiB and more, launch sizes over the live block count, and memory with the Q8 file (about 95–100 GiB estimated).
+- **1M context.** Never run in ugollm. Possible problems: int32 offsets in buffers of 2 GiB and more, launch sizes over the live block count, and memory with the Q8 file (about 95–100 GiB estimated).
 - **Not in scope:**
   - vision (`mmproj-BF16.gguf` is not downloaded);
   - the separate MTP file (Gufo: the built-in block drafts better);
@@ -267,10 +267,10 @@ Checked on the CPU on 2026-12-04:
 
 ## 11. Q0 and Q2 results (2026-12-04)
 
-**Where sections 11–16 come from.** They were measured on branch `qwen4`, where Qwen4's support changed code every model runs; "now" and "this branch" in them mean that branch. On main the same work is Qwen4's own code in `tinyllm.qwen4`, reached only for a Qwen4 file (docs/06), and these sections name main's places for it.
+**Where sections 11–16 come from.** They were measured on branch `qwen4`, where Qwen4's support changed code every model runs; "now" and "this branch" in them mean that branch. On main the same work is Qwen4's own code in `ugollm.qwen4`, reached only for a Qwen4 file (docs/06), and these sections name main's places for it.
 - **Re-run on main's layout** (docs/06 §4): both files through the server, whose agent-bench requests match the branch's in every logged count, with `tools/openai_sdk_check.py`'s speed request on both and all its checks on `UD-Q4_K_XL`; Qwen4's golden records, its kernel checks (pass or fail, not their timings) and the check that it runs its own code.
 - **Everything else is the branch's measurement, not re-run:** among it the 1M recall (section 15), the depth tables (sections 15 and 16), the profiles and kernel timings, the start-up stage timings, and the `spec_check` and `verify_rows_check` runs. On main `tools/profile_step.py`, `context_bench.py`, `spec_check.py` and `verify_rows_check.py` run main's session: on a Qwen4 file they do not run Qwen4's code, so they do not reproduce these numbers (measure Qwen4 through its server). The options added to them on the branch are not on main: `profile_step --logits`, `context_bench --chunk` and its per-span prefill rates, `verify_rows_check --per-block` and `--noise` and its rotary-table check, and `spec_check`'s list of programs the warm-up left.
-- **Golden records** were captured and checked with `tinyllm oracle` on the branch. On main Qwen4's are in `tests/golden/qwen4/`, checked on its own session (`python -m tinyllm.qwen4.oracle check`, `tests/test_qwen4_gpu.py`).
+- **Golden records** were captured and checked with `ugollm oracle` on the branch. On main Qwen4's are in `tests/golden/qwen4/`, checked on its own session (`python -m ugollm.qwen4.oracle check`, `tests/test_qwen4_gpu.py`).
 - **Flash-Next's goldens "unchanged"** (sections 11 and 12) is true but covers less than it seems: they are prefill calls of 32 tokens at a 4,096 context without drafts, so they never reach the tiled kernel's BF16 layers or the two-level selection, which Flash-Next did reach on the branch (section 16).
 - **Branch `qwen4` was deleted on 2026-12-05** (last commit `411fff8`, never pushed). The commits these sections cite from it (`0ad395d`, `78da2f6`, `637a21e`, `674e7f7`, `cd28704` and others) are on no branch any more and go when git prunes unreachable commits, and what is marked as on the branch only is gone with it.
 
@@ -280,17 +280,17 @@ Checked on the CPU on 2026-12-04:
 - **Reference.** llama.cpp v1.1.1 (`1579b0254`, 8 commits after `74e7f4465`), CPU only, in `.ref/v1.1.1`:
 
   ```bash
-  TINYLLM_REF_DIR=.ref/v1.1.1 LLAMACPP_TAG=v1.1.1 tools/build_ref_llamacpp.sh
+  UGOLLM_REF_DIR=.ref/v1.1.1 LLAMACPP_TAG=v1.1.1 tools/build_ref_llamacpp.sh
   ```
 
-  It loads both files, and `tools/tokenizer_check.py` finds 38 of 38 texts tokenized as tinyllm does on each. Flash-Next's stored `UD-Q4_K_XL` record scores the same against it as against b12675 (108/112 same top token, mean log-probability difference 0.0418), so the newer reference changes nothing for Flash-Next. Point `TINYLLM_REF_LLAMA_SERVER` (or `oracle reference --server`) at `.ref/v1.1.1/llama.cpp/build/bin/llama-server` for this model.
+  It loads both files, and `tools/tokenizer_check.py` finds 38 of 38 texts tokenized as ugollm does on each. Flash-Next's stored `UD-Q4_K_XL` record scores the same against it as against b12675 (108/112 same top token, mean log-probability difference 0.0418), so the newer reference changes nothing for Flash-Next. Point `UGOLLM_REF_LLAMA_SERVER` (or `oracle reference --server`) at `.ref/v1.1.1/llama.cpp/build/bin/llama-server` for this model.
 - **`KEPT`** became 6 on the branch. On main it stays 4, and Qwen4's sets are kept in `<programs dir>-qwen4` (docs/06 §2).
 
 ### Q2: what was built
 
-- **The fused weights** (`tinyllm.qwen4.tg.fused`). `loading()` wraps tinygrad's `gguf_parse` as `tinyllm.tg.yarn` does, and replaces each fused tensor by the two Flash-Next has, as byte ranges of the mapped file in the file's type. The row counts come from the metadata (`ssm.inner_size`, `ssm.time_step_rank`, `hyper_connection.low_rank` and `count`). `inject` is decoded to float32, as Flash-Next's file stores it, because the mixer kernel reads it as a matrix; tinygrad then keeps it in fp16, as it keeps Flash-Next's. Nothing else changes for a file without fused tensors.
-- **Settings.** On the branch, `tinyllm.models.spec.model_key` told the two models apart by architecture and width, and tables keyed by it held each model's MTP settings; Qwen4 drafted nothing by default until Q4. On main `tinyllm.qwen4.handles` tells them apart the same way (architecture `qwen4exp`, width 2,048), and Qwen4's server holds its own settings (`tinyllm.qwen4.serve`: chunk 2,048, BEAM 2, the native context, and from Q4 the MTP settings). Its MTP block is built by its own loader (section 13).
-- **Memory plan** (branch only: on main `tinyllm.models.spec` has no `qwen4exp` layout, docs/06 §3). `qwen4exp` has a state layout in `tinyllm.models.spec`, for both models. Per position and sparse attention layer: K and V (2,048 bytes), the indexer's fp16 keys (256) and its float32 keys pooled over 4 positions (128). That is 24,320 bytes a position for Qwen4's 10 layers. The DeltaNet state is 63 MiB a sequence.
+- **The fused weights** (`ugollm.qwen4.tg.fused`). `loading()` wraps tinygrad's `gguf_parse` as `ugollm.tg.yarn` does, and replaces each fused tensor by the two Flash-Next has, as byte ranges of the mapped file in the file's type. The row counts come from the metadata (`ssm.inner_size`, `ssm.time_step_rank`, `hyper_connection.low_rank` and `count`). `inject` is decoded to float32, as Flash-Next's file stores it, because the mixer kernel reads it as a matrix; tinygrad then keeps it in fp16, as it keeps Flash-Next's. Nothing else changes for a file without fused tensors.
+- **Settings.** On the branch, `ugollm.models.spec.model_key` told the two models apart by architecture and width, and tables keyed by it held each model's MTP settings; Qwen4 drafted nothing by default until Q4. On main `ugollm.qwen4.handles` tells them apart the same way (architecture `qwen4exp`, width 2,048), and Qwen4's server holds its own settings (`ugollm.qwen4.serve`: chunk 2,048, BEAM 2, the native context, and from Q4 the MTP settings). Its MTP block is built by its own loader (section 13).
+- **Memory plan** (branch only: on main `ugollm.models.spec` has no `qwen4exp` layout, docs/06 §3). `qwen4exp` has a state layout in `ugollm.models.spec`, for both models. Per position and sparse attention layer: K and V (2,048 bytes), the indexer's fp16 keys (256) and its float32 keys pooled over 4 positions (128). That is 24,320 bytes a position for Qwen4's 10 layers. The DeltaNet state is 63 MiB a sequence.
 
 ### Q2: correctness
 
@@ -298,14 +298,14 @@ Greedy records of the seven prompts of Flash-Next's golden records (the six stan
 
 | Run | Same top token as llama.cpp | In llama.cpp's top 8 | Mean / max log-probability difference |
 |---|---|---|---|
-| `UD-Q4_K_XL`, tinyllm (`tests/golden/qwen4/qwen4-35b-a3b-ud-q4_k_xl.amd.json`) | 105 / 112 (93.8%) | 111 / 112 | 0.100 / 2.52 |
-| `UD-Q4_K_XL`, tinygrad's own code (`TINYLLM_KERNELS=none`) | 105 / 112 (93.8%) | 112 / 112 | 0.118 / 2.64 |
+| `UD-Q4_K_XL`, ugollm (`tests/golden/qwen4/qwen4-35b-a3b-ud-q4_k_xl.amd.json`) | 105 / 112 (93.8%) | 111 / 112 | 0.100 / 2.52 |
+| `UD-Q4_K_XL`, tinygrad's own code (`UGOLLM_KERNELS=none`) | 105 / 112 (93.8%) | 112 / 112 | 0.118 / 2.64 |
 | For comparison, Flash-Next `UD-Q4_K_XL`'s stored record | 108 / 112 (96.4%) | 112 / 112 | 0.042 / 0.76 |
 
 - **The 3,128-token prompt:** 16 of 16 steps agree.
 - **Most disagreements are near ties:** on `capital`, `json` and `long`, our top tokens and llama.cpp's are within 0.1–0.3 of each other in log probability.
 - **The larger differences are on one prompt.** Mean difference per prompt: `count` 0.003, `code` 0.017, `long` 0.066, `capital` and `json` 0.072, `long-code` 0.104, `multilingual` 0.380; 0.056 without `multilingual`.
-  - On `multilingual`, tinyllm's kernels and tinygrad's own code differ by 0.84 at step 6, the same order as either differs from llama.cpp: the log probability of `\n` there is −0.30, −1.14 and −0.71 in the three.
+  - On `multilingual`, ugollm's kernels and tinygrad's own code differ by 0.84 at step 6, the same order as either differs from llama.cpp: the log probability of `\n` there is −0.30, −1.14 and −0.71 in the three.
   - Two implementations of the same graph that disagree that much point to a sensitive prompt (probably an expert choice that flips), not to a fault in one of them.
   - The one token outside llama.cpp's top 8 is on that prompt.
 - **The text is sound:** "The capital of France is" continues " Paris. The capital of Spain is Madrid. The capital of Italy is Rome."; the 3,128-token file continues " the order of the filters: top-k before top-p and min-p,".
@@ -315,7 +315,7 @@ At a 4,096 context the capture never brought available memory below 91 GiB.
 
 ### Q2: the server at its native context
 
-`tinyllm serve` on the `UD-Q4_K_XL` file at its default, the native 1,048,576 positions (prefill chunks of 2,048, BEAM 2), under the memory watchdog:
+`ugollm serve` on the `UD-Q4_K_XL` file at its default, the native 1,048,576 positions (prefill chunks of 2,048, BEAM 2), under the memory watchdog:
 
 - **Loading the weights** takes 27–28 s.
 - **The first build** (no saved programs, nothing in tinygrad's search cache for these shapes) was ready after 1,564 s: 572 BEAM searches took 915 s, and compiling and capturing the 11 programs took the rest. Once the searches are cached, a build takes 606 s.
@@ -326,7 +326,7 @@ At a 4,096 context the capture never brought available memory below 91 GiB.
 
 **Saved programs.** The first build saved nothing: "programs not saved: a buffer of 268959488 bytes on AMD is held by no object of the session", so every start would have built them again.
 - That buffer is the rotary table: (1,048,576 + 2,047) positions × 64 values × 4 bytes. tinygrad makes it at an attention block's first call (`TransformerBlock._init_state`), through a cached function (`precompute_freqs_cis`).
-- No object of the session holds it when the programs are saved. Such a buffer goes into the file by value only up to 256 MB (`tinyllm.tg.programs.MAX_VALUE_BYTES`). Flash-Next's table, at 262,144 positions, is 67 MB and went in by value.
+- No object of the session holds it when the programs are saved. Such a buffer goes into the file by value only up to 256 MB (`ugollm.tg.programs.MAX_VALUE_BYTES`). Flash-Next's table, at 262,144 positions, is 67 MB and went in by value.
 - **Fix:** the session makes the table in its constructor, with the arguments of that first call (`Qwen4Session._rope_table`; on the branch `UpstreamSession`'s, for every model). tinygrad's cache then hands the blocks this tensor (on the branch, `tests/test_model.py::test_attention_blocks_use_the_sessions_rotary_table`; not carried over).
 - The saved programs now find the table among the session's objects, and a start that loads them computes it again instead of reading it from the file. The 1M build saved 30 MB in 1.5 s. The next start loaded them and was ready after 49 s, 30 s of it loading the weights. All of `tools/openai_sdk_check.py` passes on the loaded programs, at the same speed.
 
@@ -334,9 +334,9 @@ At a 4,096 context the capture never brought available memory below 91 GiB.
 
 ### Q6_K experts in prefill
 
-**The profile.** One 2,048-token prefill call of real code at positions 2,048–4,095 (`tools/profile_step.py --kind prefill --chunk 2048 --context 2048 --max-context 10240 --text`, DEBUG=2, kernel times summed): 1,835 ms. Of that, 1,037 ms (56.5%) was `moe_q6`: the down layers of blocks 16–39, stored as Q6_K, which `tinyllm.tg.kernels.moe_mm` did not take. They ran on tinygrad's one-row kernel, which reads a pair's expert weights once per (token, expert) pair. The next largest were the Q8_0 dense layers (`gemm_q8_0_256x128`, 180 ms).
+**The profile.** One 2,048-token prefill call of real code at positions 2,048–4,095 (`tools/profile_step.py --kind prefill --chunk 2048 --context 2048 --max-context 10240 --text`, DEBUG=2, kernel times summed): 1,835 ms. Of that, 1,037 ms (56.5%) was `moe_q6`: the down layers of blocks 16–39, stored as Q6_K, which `ugollm.tg.kernels.moe_mm` did not take. They ran on tinygrad's one-row kernel, which reads a pair's expert weights once per (token, expert) pair. The next largest were the Q8_0 dense layers (`gemm_q8_0_256x128`, 180 ms).
 
-**The kernel.** Qwen4's copy of `moe_mm` (`tinyllm.qwen4.tg.kernels.moe_mm`) decodes Q6_K, in both its block kernel and the per-wave one. The arithmetic is `tinyllm.tg.kernels.q6k`'s: the 6-bit code OR'd under 1024's exponent, minus 1,056, times d × scale rounded to fp16 once per 16 weights. A block is 210 bytes, so the kernels index it in halfwords. Groups that share low or high code words load them once per 256-weight block.
+**The kernel.** Qwen4's copy of `moe_mm` (`ugollm.qwen4.tg.kernels.moe_mm`) decodes Q6_K, in both its block kernel and the per-wave one. The arithmetic is `ugollm.tg.kernels.q6k`'s: the 6-bit code OR'd under 1024's exponent, minus 1,056, times d × scale rounded to fp16 once per 16 weights. A block is 210 bytes, so the kernels index it in halfwords. Groups that share low or high code words load them once per 256-weight block.
 - `tools/qwen4_moe_mm_check.py` against float64 (`q6_k`, and `--qwen4` for this model's shapes, 256 experts and 8 slots): the largest relative error is 1.9e-4, as Q4_K's and Q5_K's. A down layer of 2,048 tokens takes 2.3 ms; Q5_K's takes 2.2.
 - In the same profile, the Q6_K layers take 46 ms instead of 1,037, and the call 843 ms instead of 1,835.
 - **The server** (1,048,576 positions, `tools/openai_sdk_check.py`'s speed request of 6,423 tokens): prefill 2,420 tok/s, was 1,070; first token after 2.65 s, was 6.0. Decode unchanged at 53.2 tok/s. Gufo 0.40.0: 3,336.
@@ -345,7 +345,7 @@ At a 4,096 context the capture never brought available memory below 91 GiB.
 ### The profiles as the server runs them
 
 The profiles above ran without BEAM, in sample mode, while the server runs tinygrad's generic kernels BEAM-searched (`JITBEAM=2`) and its sessions in logits mode. That inflated two things:
-- **The token embedding:** sample mode takes tinygrad's own lookup, which writes the whole IQ4_NL table out decoded (2 GB, 12 ms a call). The server's lookup (`tinyllm.tg.embedding`) decodes only the rows it reads.
+- **The token embedding:** sample mode takes tinygrad's own lookup, which writes the whole IQ4_NL table out decoded (2 GB, 12 ms a call). The server's lookup (`ugollm.tg.embedding`) decodes only the rows it reads.
 - **The n-gram score** (`PLELayer`: `(norm_key(key(emb)) * norm_query(x)).sum(-1)`): 17.7 ms as a generic reduction at 8 GB/s, a fraction of a millisecond after the search.
 
 On the branch, `tools/profile_step.py --logits` profiled a prefill call in logits mode (not on main). With `JITBEAM=2` and the server's 1,048,576 positions, the searches the server cached apply.
@@ -379,9 +379,9 @@ On the branch, `tools/profile_step.py --logits` profiled a prefill call in logit
 
 ### The MTP block from the file
 
-- **Loader.** `tinyllm.qwen4.tg.mtp.load` takes the entries of `blk.40` that `Transformer.from_gguf` leaves unused and builds the residual-stream MTP block from them (`_stream_block`), as main's `tinyllm.tg.mtp.load_streams` does from Flash-Next's separate file. The block's `nextn.hc_head_*` names become `nextn.hc_head.*`, and its inject weights are decoded to float32.
+- **Loader.** `ugollm.qwen4.tg.mtp.load` takes the entries of `blk.40` that `Transformer.from_gguf` leaves unused and builds the residual-stream MTP block from them (`_stream_block`), as main's `ugollm.tg.mtp.load_streams` does from Flash-Next's separate file. The block's `nextn.hc_head_*` names become `nextn.hc_head.*`, and its inject weights are decoded to float32.
 - **Rollback checks.** `tools/verify_rows_check.py` passes on `UD-Q4_K_XL`: rows are computed independently, every restore puts back the right row's state, and a continued chain is the long chain. On the branch it also checked that every attention block, the MTP block's included, uses the session's rotary table (section 11; not on main).
-- **Serve defaults.** The draft head (`DRAFT_HEAD` in `tinyllm.qwen4.tg.session`) takes the head's first 98,304 rows, as Gufo does; copied blocks of 15 and chains continued by 3 are on. Drafts: 2 a cycle ("The draft count" below).
+- **Serve defaults.** The draft head (`DRAFT_HEAD` in `ugollm.qwen4.tg.session`) takes the head's first 98,304 rows, as Gufo does; copied blocks of 15 and chains continued by 3 are on. Drafts: 2 a cycle ("The draft count" below).
 
 ### The verify against one-token decoding
 
@@ -432,9 +432,9 @@ Past its first draft, Qwen4's block is right far less often than Flash-Next's. O
 
 A chained step is the one call that runs this block over one row with its own streams, and its dense layers are Q5_K, where the main model's are Q8_0. Neither explains it:
 - **The code paths agree** (`verify_rows_check`, part 4). The block's linear layers give the same row for 1 row and for 5 or 8 (bit for bit); its experts and mixers within 2e-7. One chained step from the same token and streams, as the chain computes it, with the feed-forward cut to the row, and as row 0 of a 7-row call: the same streams within 1.6e-6, the same draft.
-- **llama.cpp drafts the same.** Its `graph_mtp` feeds the block's output residual to the next step at the next position, as tinyllm does. With 4 drafts a cycle and no confidence floor (v1.1.1, CPU build, `--spec-type draft-mtp --spec-draft-n-max 4 --spec-draft-p-min 0`), greedy, on the same prompts:
+- **llama.cpp drafts the same.** Its `graph_mtp` feeds the block's output residual to the next step at the next position, as ugollm does. With 4 drafts a cycle and no confidence floor (v1.1.1, CPU build, `--spec-type draft-mtp --spec-draft-n-max 4 --spec-draft-p-min 0`), greedy, on the same prompts:
 
-| Prompt | llama.cpp: tokens a cycle | share of cycles keeping draft 1, 2, 3, 4 | tinyllm: tokens a cycle | share keeping draft 1, 2, 3, 4 |
+| Prompt | llama.cpp: tokens a cycle | share of cycles keeping draft 1, 2, 3, 4 | ugollm: tokens a cycle | share keeping draft 1, 2, 3, 4 |
 |---|---|---|---|---|
 | Python | 2.71 | 0.96, 0.52, 0.16, 0.07 | 2.63 | 0.92, 0.52, 0.19, 0.02 |
 | Rust | 2.26 | 0.80, 0.35, 0.08, 0.03 | 2.32 | 0.92, 0.35, 0.06, 0.01 |
@@ -452,11 +452,11 @@ So the in-file block is a one-step predictor: its later drafts are mostly wrong 
 | 3 | 83.5 | 82.9 | 68.1 | 78.6 | 67.8 | 89.3 | 80.8 | about 29 ms | 235 |
 | 4 | 81.7 | 72.5 | 65.4 | 68.2 | 62.2 | 80.9 | 70.4 | about 32 ms | 175 |
 
-The K = 4 row comes from the run with the plain passes between the speculative ones, so its GPU was not loaded back to back. Plain decoding on the same prompts: 53.4 tok/s. Each draft past the second costs about 2 ms a cycle, the verify row it adds and its draft step, and is kept in under a fifth of cycles. K = 1 would save the second draft's 2 ms but lose its 0.37 tokens a cycle (about 4 ms of tokens), and it does not run: a 2-row verify is under the convolution's reach of the fused DeltaNet verify (3 rows), whose blocks keep no per-row states for the other path. Qwen4's session refuses it at construction. **Default: 2 drafts** (`tinyllm.qwen4.serve.DRAFTS`).
+The K = 4 row comes from the run with the plain passes between the speculative ones, so its GPU was not loaded back to back. Plain decoding on the same prompts: 53.4 tok/s. Each draft past the second costs about 2 ms a cycle, the verify row it adds and its draft step, and is kept in under a fifth of cycles. K = 1 would save the second draft's 2 ms but lose its 0.37 tokens a cycle (about 4 ms of tokens), and it does not run: a 2-row verify is under the convolution's reach of the fused DeltaNet verify (3 rows), whose blocks keep no per-row states for the other path. Qwen4's session refuses it at construction. **Default: 2 drafts** (`ugollm.qwen4.serve.DRAFTS`).
 
 ### Through the server
 
-`tinyllm serve` at the native 1,048,576 positions with the defaults (2 drafts, chains continued by 3, copied blocks of 15), `JITBEAM=2`:
+`ugollm serve` at the native 1,048,576 positions with the defaults (2 drafts, chains continued by 3, copied blocks of 15), `JITBEAM=2`:
 - **First start:** built every program, none left for the first request (no "not run while warming up" warning), and saved 44 MB of them. `tools/openai_sdk_check.py` passes all its checks. The speed request decoded 69.8 tok/s (plain: 53.2) after a prefill of 2,428 tok/s.
 - **Second start:** loaded the programs, ready 12.5 s after loading the weights, and all checks pass again.
 - **`tools/agent_bench.py`** (8 steps of a Python and Rust agent session, greedy, thinking on, 4,267 to 21,175 tokens of prompt) decoded:
@@ -479,7 +479,7 @@ The per-request median is 80.7 tok/s against Gufo's 82.1 (its bench text at dept
 With drafts on, the server loaded the model in 113 to 116 s, against 27 to 30 s with them off. Timed stage by stage (cProfile on Python 3.13 counts the compile pool's idle thread as its caller's time, so the stages were timed by hand), session construction took 112.1 s: 80.7 s of it making the draft head, 17.7 s loading the file, and 8.5 s repacking Q8_0 weights.
 
 - **Cause.** The draft head is a Q4_0 copy of the head's first 98,304 rows plus the 36 rows of the special tokens past them (33 tokens, the last one repeated to a multiple of 4). On AMD the packed weights stay lazy decode graphs (`realize=False`), and the head took each special row as its own one-row slice. That put 37 copies of the Q6_K decode into one kernel, and building it took the time. The kernels then ran in milliseconds. Flash-Next's head is Q8_0, a much simpler decode.
-- **Fix.** `tinyllm.qwen4.tg.mtp._take` takes the rows in runs: a slice for each run of consecutive ids, an expand for each repeated id. For Qwen4 that is one slice of 33 rows and one row three times. The first rows and the special rows are quantized apart and their blocks joined. The bytes match the old way's on the real head, and making the head now takes 4.1 s.
+- **Fix.** `ugollm.qwen4.tg.mtp._take` takes the rows in runs: a slice for each run of consecutive ids, an expand for each repeated id. For Qwen4 that is one slice of 33 rows and one row three times. The first rows and the special rows are quantized apart and their blocks joined. The bytes match the old way's on the real head, and making the head now takes 4.1 s.
 - **Result.** Session construction: 35.2 s, from 112.1. The server's two starts loaded the model in 34.4 and 37.9 s. The first built every program (793 s, needed only after a source change). The second loaded them and was ready 12.4 s later, 53 s after launch. `tools/openai_sdk_check.py` passes all its checks on both starts. Its speed request (a sampled story) decoded 69.2 and 61.8 tok/s, within the 61.8 to 69.8 of the last four starts; the head's bytes did not change.
 
 ## 14. Q5 results (2026-12-05)
@@ -490,7 +490,7 @@ Greedy record of the same seven prompts as Q2, at a 4,096 context in 32-token ca
 
 | Run | Same top token as llama.cpp | In llama.cpp's top 8 | Mean / max log-probability difference |
 |---|---|---|---|
-| `UD-Q8_K_XL`, tinyllm | 108 / 112 (96.4%) | 111 / 112 | 0.055 / 0.53 |
+| `UD-Q8_K_XL`, ugollm | 108 / 112 (96.4%) | 111 / 112 | 0.055 / 0.53 |
 | `UD-Q4_K_XL` (Q2) | 105 / 112 (93.8%) | 111 / 112 | 0.100 / 2.52 |
 | Flash-Next `UD-Q4_K_XL`'s stored record | 108 / 112 (96.4%) | 112 / 112 | 0.042 / 0.76 |
 
@@ -502,7 +502,7 @@ Greedy record of the same seven prompts as Q2, at a 4,096 context in 32-token ca
 
 The block is BF16 throughout. Two things kept it from loading or running:
 - **Its shared-expert gate is stored as (1, 2,048).** The main blocks', and the Q4 file's block 40, are (2,048,). `_stream_block` now gives a weight that differs from the block's shape only by axes of 1 the block's shape.
-- **No expert kernel reads BF16** (decoding, the verify, prefill). `tinyllm.qwen4.tg.fused.loading` re-encodes an MTP block's BF16 or F16 experts as Q8_0 on the device at load (`mtp_experts_as_q8_0`), with ggml's reference rounding. Gufo does the same for the types its kernels lack, at upload. The block only drafts, so this changes which drafts are kept, never the output. Only blocks past `block_count - nextn_predict_layers` are touched; Flash-Next's files have no in-file block.
+- **No expert kernel reads BF16** (decoding, the verify, prefill). `ugollm.qwen4.tg.fused.loading` re-encodes an MTP block's BF16 or F16 experts as Q8_0 on the device at load (`mtp_experts_as_q8_0`), with ggml's reference rounding. Gufo does the same for the types its kernels lack, at upload. The block only drafts, so this changes which drafts are kept, never the output. Only blocks past `block_count - nextn_predict_layers` are touched; Flash-Next's files have no in-file block.
 
 `tools/spec_check.py` on the Q8 file, 2 drafts, chains continued by 3, copied blocks of 15, at a 16,384 context:
 
@@ -522,7 +522,7 @@ The block is BF16 throughout. Two things kept it from loading or running:
 
 ### Through the server
 
-`tinyllm serve` on the `UD-Q8_K_XL` file at its native 1,048,576 positions, with the defaults (2 drafts, chains continued by 3, copied blocks of 15, `JITBEAM=2`), under the memory watchdog:
+`ugollm serve` on the `UD-Q8_K_XL` file at its native 1,048,576 positions, with the defaults (2 drafts, chains continued by 3, copied blocks of 15, `JITBEAM=2`), under the memory watchdog:
 - **Loading the weights** took 28.6 s, the MTP block's re-encoded experts included.
 - **The first build** was ready after 1,111 s (1,080 s building, with BEAM searches for this file's shapes). It saved 42 MB of programs and left none for the first request.
 - **Memory.** Available memory never went under 30.9 GiB, and GTT reached 81.1 GiB: about 93 GiB in use, near section 4's estimate of 95–100.
@@ -533,7 +533,7 @@ The block is BF16 throughout. Two things kept it from loading or running:
 
 **The profile.** One 2,048-token prefill call of code at positions 2,048–4,095, in logits mode with the server's BEAM searches and 1,048,576 positions: 2,017 kernels, 1,489 ms summed. 790 ms of it (53%) was `densemm`'s per-wave loop on the BF16 layers (DeltaNet and attention projections, the mixers, the shared experts), about 6.4 TFLOP at 8 TFLOPS. The Q4 file's Q8_0 versions of the same layers run on the tiled kernel (`gemm.py`) at about 29.
 
-**The kernel.** Qwen4's copy of the tiled kernel (`tinyllm.qwen4.tg.kernels.gemm`) reads BF16 and F16 words (`dense.find_dense`), 16 weights in 8 words a thread. As it stages them it converts BF16 to fp16 toward zero (`densemm.bf16_pair_to_f16`), which is exact for magnitudes 2^-14 to 65504. Activations are fp16, as for the other types. Qwen4's linear hook sends these layers' calls of whole 128-row blocks there (`hook._dense` in `tinyllm.qwen4.tg.kernels.hook`). The kernels that write activations by tile do so for them too (`tiled_type`: the DeltaNet output, the attention output, the mixers' down projection), and the gated residual's mix is formed in its stores (`hc.mix`), all in Qwen4's copies.
+**The kernel.** Qwen4's copy of the tiled kernel (`ugollm.qwen4.tg.kernels.gemm`) reads BF16 and F16 words (`dense.find_dense`), 16 weights in 8 words a thread. As it stages them it converts BF16 to fp16 toward zero (`densemm.bf16_pair_to_f16`), which is exact for magnitudes 2^-14 to 65504. Activations are fp16, as for the other types. Qwen4's linear hook sends these layers' calls of whole 128-row blocks there (`hook._dense` in `ugollm.qwen4.tg.kernels.hook`). The kernels that write activations by tile do so for them too (`tiled_type`: the DeltaNet output, the attention output, the mixers' down projection), and the gated residual's mix is formed in its stores (`hc.mix`), all in Qwen4's copies.
 - **On the branch every model's BF16 and F16 layers were sent to it:** this was main's `gemm.py` and hook, which route by tensor type. By that code and the files' tensor types, Flash-Next's BF16 indexer projections and the 27B `UD-Q8_K_XL`'s BF16 attention projections were sent there too (read, not measured). On main only Qwen4's layers are (docs/06 §1).
 
 **Rows 4 KB apart.** At first the BF16 kernel ran at Q8_0's speed only without weight loads (2.68 ms for 8,192 × 2,048 at 2,048 rows either way); with them it took 5.8 ms against Q8_0's 2.9. The width decides it: 8,192 × 2,080 and × 2,016 take 2.5–2.6 ms, and 2,048 × 4,128 takes 1.66 ms against 3.04 for × 4,096. Rows of 2,048 or 4,096 BF16 weights are 4 or 8 KB apart, so a step's 128 rows load from the same memory channels; Q8_0 rows of 2,048 weights are 2,176 bytes apart. Two changes recover most of it:
@@ -573,7 +573,7 @@ The one disagreement is a near tie: llama.cpp's top two (" 5" and " 9") are 0.00
 
 ### Recall at about 1M positions
 
-`tools/yarn_needle.py` through `tinyllm serve` on the `UD-Q4_K_XL` file at its native 1,048,576 positions, with the defaults (2 drafts, chains continued by 3, copied blocks of 15, `JITBEAM=2`), under the memory watchdog. It sends two turns of one greedy conversation of llama.cpp's sources, with passphrases planted in comments (`--native 1048576 --first 0.5 --total 1000000`). This model needs no YaRN: both turns run at the native rotation.
+`tools/yarn_needle.py` through `ugollm serve` on the `UD-Q4_K_XL` file at its native 1,048,576 positions, with the defaults (2 drafts, chains continued by 3, copied blocks of 15, `JITBEAM=2`), under the memory watchdog. It sends two turns of one greedy conversation of llama.cpp's sources, with passphrases planted in comments (`--native 1048576 --first 0.5 --total 1000000`). This model needs no YaRN: both turns run at the native rotation.
 
 | Turn | Prompt tokens (reused) | Passphrases at about | Answer | Prefill tok/s | Decode tok/s (cycle) | Time |
 |---|---|---|---|---|---|---|
@@ -613,7 +613,7 @@ The first spans' prefill rates include program builds, so they are left out.
 - **The selection** ran one workgroup a row: 10 passes over 262,144 scores, one 4-byte load at a time, on one of the 20 workgroup processors.
 - **The scores** of a 3-row verify read every block key (128 MB of float32 at 1M) once for each row.
 
-**The change** (Qwen4's copy, `tinyllm.qwen4.tg.kernels.qsa`; main's `qsa`, which Flash-Next runs, has none of it):
+**The change** (Qwen4's copy, `ugollm.qwen4.tg.kernels.qsa`; main's `qsa`, which Flash-Next runs, has none of it):
 - **Wide loads.** The selection's loads are 16 bytes, and a thread issues four of them before it uses them (prefill rows too).
 - **Scores for a few rows.** Calls of up to 8 rows (decode, drafts, the verify) score a block for every row in one thread, so a key is read once a call.
 - **Two levels for a few rows.** Past 8,192 blocks, a selection of up to 16 rows runs in two levels. One workgroup to each run of 8,192 blocks keeps the run's best 512, ascending, with their scores (`_select_chunks`). Then one workgroup a row takes the best 512 of those (`_select_merge`), skipping the search when the row has a single run. Runs are in block order, so the candidates ascend. A block that fewer than 512 others beat in the row (ties to the lower block) beats no more in its run, so the result is the row's best 512, exactly.
@@ -719,7 +719,7 @@ The fence makes no difference, and the pipelined loop stays slower with either. 
 
 ### Through the server
 
-The `UD-Q4_K_XL` file, `tinyllm serve` at 1,048,576 positions with the defaults (2 drafts, chains continued by 3, copied blocks of 15, `JITBEAM=2`):
+The `UD-Q4_K_XL` file, `ugollm serve` at 1,048,576 positions with the defaults (2 drafts, chains continued by 3, copied blocks of 15, `JITBEAM=2`):
 - **First start:** built every program in 831 s; `tools/openai_sdk_check.py` passes all its checks.
 - **Second start:** listening 50 s after launch: 37.6 s loading, 12.1 s running each saved program once.
 - **The check's speed request** decoded 65.5 and 63.6 tok/s on the two starts, after prefills of 2,465 and 2,474 tok/s over 6,423 tokens. Its story is sampled: 34–36% of drafts kept, against 57% on the agent bench's greedy steps.
@@ -733,7 +733,7 @@ The `UD-Q8_K_XL` file, the same way (no Gufo figures for it):
 
 ### Starting
 
-Gufo serves Flash-Next (78 GiB) 18 s after launch on this machine; tinyllm served this model's `UD-Q4_K_XL` file (34 GiB) after 50 s, and the `UD-Q8_K_XL` file (58 GiB) after 45.
+Gufo serves Flash-Next (78 GiB) 18 s after launch on this machine; ugollm served this model's `UD-Q4_K_XL` file (34 GiB) after 50 s, and the `UD-Q8_K_XL` file (58 GiB) after 45.
 
 **Where the load went.** Constructing the server's session on the Q4 file, timed by stage without a profiler: 32.9 s, of which 29.8 s were 2,584 calls of `Tensor.realize`. Every `realize` walks the graphs of all live tensors (`schedule_with_vars`, `_apply_map_to_tensors`), so each cost 8 to 15 ms with the model's tensors alive:
 
@@ -746,9 +746,9 @@ Gufo serves Flash-Next (78 GiB) 18 s after launch on this machine; tinyllm serve
 | Draft head | 5 | 2.6 | 2.6 |
 
 **The change.** Each stage now realizes its tensors in one call. On the branch these changes were in code every model loads with; on main they are Qwen4's own (docs/06 §3), and other models load as before:
-- **`tinyllm.qwen4.tg.shard`:** tinygrad's `gguf_shard` with one `realize` for all packed tensors. Qwen4's session loads the file, its MTP block included, inside `shard.loading()` (on the branch, every model's loading did, the MTP and DFlash2 loaders' too). It looks tinygrad's decoder up at each call, because tinyllm replaces it for Q2_0 (`kernels.moe_small`); a first version imported it by name, and the IQ4_XS golden caught it.
-- **`hook.keep_q8r` and `hook.keep_f16`** (Qwen4's copies, in `tinyllm.qwen4.tg.kernels.hook`) collect their tensors (`q8r.repack(..., realize=False)`) and realize them together.
-- **`SpecDeltaNetBlock` and `SpecPLELayer`:** Qwen4's `allocate` and `allocate_mid` (`tinyllm.qwen4.tg.speculative`) make their buffers unrealized, and the session realizes all blocks' at once (`realize_all`). Zero buffers made together are still separate buffers (`tests/test_qwen4_shard.py`).
+- **`ugollm.qwen4.tg.shard`:** tinygrad's `gguf_shard` with one `realize` for all packed tensors. Qwen4's session loads the file, its MTP block included, inside `shard.loading()` (on the branch, every model's loading did, the MTP and DFlash2 loaders' too). It looks tinygrad's decoder up at each call, because ugollm replaces it for Q2_0 (`kernels.moe_small`); a first version imported it by name, and the IQ4_XS golden caught it.
+- **`hook.keep_q8r` and `hook.keep_f16`** (Qwen4's copies, in `ugollm.qwen4.tg.kernels.hook`) collect their tensors (`q8r.repack(..., realize=False)`) and realize them together.
+- **`SpecDeltaNetBlock` and `SpecPLELayer`:** Qwen4's `allocate` and `allocate_mid` (`ugollm.qwen4.tg.speculative`) make their buffers unrealized, and the session realizes all blocks' at once (`realize_all`). Zero buffers made together are still separate buffers (`tests/test_qwen4_shard.py`).
 
 The buffers and their bytes are as before:
 - **All 13 AMD golden records pass.**
@@ -767,11 +767,11 @@ The buffers and their bytes are as before:
 | All | 12.1 | 5.7 |
 
 - **The checkpoint slots.** The first prefill stage takes the session's first checkpoint, which allocated 8 slots of 61 state tensors with one `realize` each: 488 realizes, 2.8 s. They are now realized together (`Qwen4Session._slot`), and the stage takes 1.6 s.
-- **The other lengths.** A program's first call links it (tinygrad's `hcq_link`: its kernels' addresses and buffers), about 0.28 s for a prefill program, then runs it. The 10 programs of other lengths are now linked without running (`link` in `tinyllm.qwen4.runner`, keyed as the first call keys its link) when they were loaded from disk; the programs that run first still run once, so a saved set that does not work fails at the start. Linking them takes 2.8 s, against 5.1 s linking and running them.
+- **The other lengths.** A program's first call links it (tinygrad's `hcq_link`: its kernels' addresses and buffers), about 0.28 s for a prefill program, then runs it. The 10 programs of other lengths are now linked without running (`link` in `ugollm.qwen4.runner`, keyed as the first call keys its link) when they were loaded from disk; the programs that run first still run once, so a saved set that does not work fails at the start. Linking them takes 2.8 s, against 5.1 s linking and running them.
 
 On the restored, linked programs, `tools/agent_bench.py`'s 8 requests again matched the first start's in every logged count (lengths, cycles, drafts verified and kept, copied blocks), at a per-request median of 83.0 tok/s. **The server serves the Q4 file 31 s after launch** (37 before; warm-up 6.9 s), and `tools/openai_sdk_check.py` passes.
 
-**Garbage collection.** Python's collector walked tinygrad's graphs and programs (millions of objects) again at each collection: 4.2 s of the start, timed through `gc.callbacks`. Qwen4's server (`tinyllm.qwen4.serve`) now turns it off while it loads and warms up, then collects once and keeps what is left out of later collections (`gc.freeze`). With it off, restoring the programs took 1.7 s (3.5 before) and linking 1.3 s (2.9). The warm-up also linked the program for up to a whole chunk, which it had been running: the session names it "prefill", not "prefill up to 2048". On a second start the agent's 8 requests matched the first start's in every logged count, at a per-request median of 83.1 tok/s; `tools/openai_sdk_check.py` passes. **The server serves the Q4 file 27 s after launch** (31 before): loading 19.9 s, warm-up 4.5 s.
+**Garbage collection.** Python's collector walked tinygrad's graphs and programs (millions of objects) again at each collection: 4.2 s of the start, timed through `gc.callbacks`. Qwen4's server (`ugollm.qwen4.serve`) now turns it off while it loads and warms up, then collects once and keeps what is left out of later collections (`gc.freeze`). With it off, restoring the programs took 1.7 s (3.5 before) and linking 1.3 s (2.9). The warm-up also linked the program for up to a whole chunk, which it had been running: the session names it "prefill", not "prefill up to 2048". On a second start the agent's 8 requests matched the first start's in every logged count, at a per-request median of 83.1 tok/s; `tools/openai_sdk_check.py` passes. **The server serves the Q4 file 27 s after launch** (31 before): loading 19.9 s, warm-up 4.5 s.
 
 **UD-Q8_K_XL on the same code.**
 - **Starts.** The first start loaded the file in 18.2 s (28.2 s before) and built its programs in 781 s. The second, on the saved programs, serves 29 s after launch: loading 20.4 s, warm-up 5.5 s. Before these changes its loading took 31.2 s and its warm-up 12.4 s.

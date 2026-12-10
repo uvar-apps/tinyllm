@@ -4,7 +4,7 @@
     DEV=KFD+AMD uv run python tools/verify_rows_check.py <...-00001-of-00004.gguf> [--mtp mtp.gguf] [--text code.txt]
 
 Flash-Next's verify runs its K + 1 rows together, on decoding's kernels, and is not bit-exact against one-token
-decoding as the 27B's is (tinyllm.tg.speculative): the mixers and the sparse attention round differently for
+decoding as the 27B's is (ugollm.tg.speculative): the mixers and the sparse attention round differently for
 several rows (1e-7), and decoding's 8-bit activations turn one flipped rounding into 1e-3 within a block. This
 tool checks what must hold all the same, after a prompt long enough for the sparse attention to select:
 
@@ -46,7 +46,7 @@ EXACT, ROUNDING, ATTENTION = 0.0, 1e-5, 1e-4
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("model")
-    ap.add_argument("--mtp", default=None, help="the MTP block's GGUF (default: found as `tinyllm serve` does)")
+    ap.add_argument("--mtp", default=None, help="the MTP block's GGUF (default: found as `ugollm serve` does)")
     ap.add_argument("--text", default=None, help="a text file for the prompt (default: this repository's sources)")
     ap.add_argument("-k", type=int, default=4, help="drafts per cycle: the verify has up to k + 1 rows")
     ap.add_argument("--prompt", type=int, default=2300, help="prompt tokens")
@@ -55,12 +55,12 @@ def main() -> int:
     args = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
 
-    from tinyllm.server.serve import find_mtp
-    from tinyllm.tg import Tensor, dtypes  # chooses the device, before anything imports tinygrad
-    from tinyllm.tg import speculative as spec
-    from tinyllm.tg.kernels.hook import amd
-    from tinyllm.tg.sampler import CANDIDATES
-    from tinyllm.tg.upstream import UpstreamSession
+    from ugollm.server.serve import find_mtp
+    from ugollm.tg import Tensor, dtypes  # chooses the device, before anything imports tinygrad
+    from ugollm.tg import speculative as spec
+    from ugollm.tg.kernels.hook import amd
+    from ugollm.tg.sampler import CANDIDATES
+    from ugollm.tg.upstream import UpstreamSession
 
     Linear, ExpertWeights = amd.Linear, amd.ExpertWeights
 
@@ -284,7 +284,7 @@ def main() -> int:
         check(name + ", within the verify's rounding against one-token steps", logits, max(rounding))
         check(f"verify of {k} drafts: {n_short} accepted against {min(n_full, k)}", abs(n_short - min(n_full, k)), 0)
         print(f"info the continued chain's verify accepted {n_full} of {r}")
-    print(f"tinyllm verify rows check: {failures} failure(s), {most + 1} rows, {len(tensors)} state tensors")
+    print(f"ugollm verify rows check: {failures} failure(s), {most + 1} rows, {len(tensors)} state tensors")
     return 1 if failures else 0
 
 

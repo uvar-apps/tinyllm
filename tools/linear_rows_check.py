@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`tinyllm.tg.kernels.linear_rows` against tinygrad's decode kernel, on random Q8_0 weights of Qwen3.8-Flash-Next's
+"""`ugollm.tg.kernels.linear_rows` against tinygrad's decode kernel, on random Q8_0 weights of Qwen3.8-Flash-Next's
 shapes, for calls of a few rows.
 
     DEV=KFD+AMD uv run python tools/linear_rows_check.py [--rows 2,5,8,15] [--no-timing]
@@ -45,15 +45,15 @@ def main() -> int:
         os.environ.setdefault("PROFILE", "1")
         os.environ.setdefault("VIZ", "0")
 
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     from tinygrad import Device, Tensor, TinyJit
     from tinygrad.device import Compiled, ProfileGraphEvent
     from tinygrad.llm.kernels import amd_gguf
 
-    from tinyllm.tg import synchronize
-    from tinyllm.tg.kernels import linear_rows
+    from ugollm.tg import synchronize
+    from ugollm.tg.kernels import linear_rows
 
     rng = np.random.default_rng(0)
     dev = Device[Device.DEFAULT]
@@ -102,7 +102,7 @@ def main() -> int:
                 line += (f"; a call {tc:5.1f} -> {rc:5.1f} us, the linear kernel {tk:5.1f} -> {rk:5.1f} us "
                          f"({size / rk / 1e3:.0f} GB/s)")  # fmt: skip
             print(line, flush=True)
-    print(f"tinyllm linear rows check: {failures} failure(s)")
+    print(f"ugollm linear rows check: {failures} failure(s)")
     return 1 if failures else 0
 
 

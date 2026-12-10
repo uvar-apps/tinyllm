@@ -10,7 +10,7 @@ them, and runs the same prompt without constructing the model at all.
 
 The pickle embeds every buffer the programs touch, weights included, so this is only
 practical as-is for a small model. It answered the question of principle. The server keeps
-its programs between starts with `tinyllm.tg.programs`, which binds them to the buffers of
+its programs between starts with `ugollm.tg.programs`, which binds them to the buffers of
 the loaded model instead (`tools/program_cache_check.py` checks that).
 """
 
@@ -26,8 +26,8 @@ PROMPT = [1000 + i % 1000 for i in range(CHUNK)]
 
 
 def save(model: str, out: str) -> None:
-    from tinyllm import tg
-    from tinyllm.tg.upstream import UpstreamSession
+    from ugollm import tg
+    from ugollm.tg.upstream import UpstreamSession
 
     session = UpstreamSession(model, CONTEXT, rows=1, chunk=CHUNK)
     ready = time.perf_counter()
@@ -53,7 +53,7 @@ def save(model: str, out: str) -> None:
 def load(path: str) -> None:
     import numpy as np
 
-    from tinyllm import tg
+    from ugollm import tg
 
     imported = time.perf_counter()
     with open(path, "rb") as f:

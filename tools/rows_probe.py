@@ -29,7 +29,7 @@ so row 0 is the same row at every count; its outputs are compared across every p
 rows and other experts, and row 0's data in the last slot. Two controls show the rewrites reach the programs: row 1
 changes with its inputs, and row 0's feed-forwards change with its experts; a failed control fails the run.
 
-The runner is built as `tinyllm serve` builds the model's, so a saved program set loads: pass --programs a directory
+The runner is built as `ugollm serve` builds the model's, so a saved program set loads: pass --programs a directory
 holding a copy of one, never the directory the server uses. Each time is the median of --repeat calls, each timed
 to its end with polling waits, after --warm-shared seconds of running the program, and after --warm seconds of
 decoding at each depth (the CPU clock drops under load).
@@ -59,8 +59,8 @@ SNIPPETS = 64  # snippets in the recording prompt (--snippet tokens each: 32, on
 
 
 def texts() -> list[str]:
-    """64 different texts: tinyllm's Python sources, agent_bench's Rust and Python modules, made-up history."""
-    root = Path(__file__).resolve().parent.parent / "src" / "tinyllm"
+    """64 different texts: ugollm's Python sources, agent_bench's Rust and Python modules, made-up history."""
+    root = Path(__file__).resolve().parent.parent / "src" / "ugollm"
     out = [p.read_text() for p in sorted(root.rglob("*.py")) if p.stat().st_size > 4000][:24]
     names = concurrent_bench.NAMES
     out += [agent_bench.rust_file(n, 3) for n in names[:12]] + [agent_bench.python_file(n, 3) for n in names[12:]]
@@ -89,20 +89,20 @@ def main() -> int:
     snippet = args.snippet
     assert max(rows) <= SNIPPETS
 
-    from tinyllm import qwen4
-    from tinyllm.server import serve as tl_serve
+    from ugollm import qwen4
+    from ugollm.server import serve as tl_serve
 
-    is_qwen4 = qwen4.handles(args.model)  # Qwen4-35B-A3B on its own code; Flash-Next as `tinyllm serve` runs it
+    is_qwen4 = qwen4.handles(args.model)  # Qwen4-35B-A3B on its own code; Flash-Next as `ugollm serve` runs it
     arch = tl_serve.architecture(args.model)
     if is_qwen4:
-        from tinyllm.qwen4 import serve as q4_serve
+        from ugollm.qwen4 import serve as q4_serve
 
         beam = q4_serve.BEAM
     else:
         beam = tl_serve.ARCH_BEAM.get(arch, 0)
     if beam:
         os.environ.setdefault("JITBEAM", str(beam))  # as the server sets it, for the programs' key
-    from tinyllm import device
+    from ugollm import device
 
     device.configure("amd")
     import numpy as np
@@ -113,18 +113,18 @@ def main() -> int:
     from tinygrad.llm import model as llm_model
     from tinygrad.llm.kernels import amd
 
-    from tinyllm.runner.checkpoints import CHECKPOINTS
-    from tinyllm.tg import set_wait, synchronize
-    from tinyllm.tg.kernels import hc as tg_hc
-    from tinyllm.tg.kernels import moe_select
-    from tinyllm.weights import gguf
+    from ugollm.runner.checkpoints import CHECKPOINTS
+    from ugollm.tg import set_wait, synchronize
+    from ugollm.tg.kernels import hc as tg_hc
+    from ugollm.tg.kernels import moe_select
+    from ugollm.weights import gguf
 
     kv = gguf.read(args.model, header_only=True).kv
     start = time.perf_counter()
     runner: Any
     if is_qwen4:
-        from tinyllm.qwen4.runner import Qwen4Runner
-        from tinyllm.qwen4.tg.tokenizer import Qwen4Tokenizer
+        from ugollm.qwen4.runner import Qwen4Runner
+        from ugollm.qwen4.tg.tokenizer import Qwen4Tokenizer
 
         runner = Qwen4Runner(
             args.model,
@@ -137,10 +137,10 @@ def main() -> int:
             extend=q4_serve.EXTEND,
         )
         make_tokenizer: Any = Qwen4Tokenizer
-    else:  # `tinyllm.server.serve.main`'s runner with its defaults: MTP drafting from the block's own file
-        from tinyllm.runner.upstream import UpstreamRunner
-        from tinyllm.tg import yarn as tl_yarn
-        from tinyllm.tg.tokenizer import GGUFTokenizer
+    else:  # `ugollm.server.serve.main`'s runner with its defaults: MTP drafting from the block's own file
+        from ugollm.runner.upstream import UpstreamRunner
+        from ugollm.tg import yarn as tl_yarn
+        from ugollm.tg.tokenizer import GGUFTokenizer
 
         mtp = None if tl_serve.has_mtp(args.model) else tl_serve.find_mtp(args.model)
         drafts = tl_serve.ARCH_DRAFTS.get(arch, (tl_serve.DEFAULT_DRAFTS, tl_serve.DFLASH_DRAFTS))[0]
@@ -183,7 +183,7 @@ def main() -> int:
         elif isinstance(obj, dict):
             for x in obj.values():
                 walk(x, seen, out)
-        elif hasattr(obj, "__dict__") and type(obj).__module__.startswith(("tinygrad", "tinyllm")):
+        elif hasattr(obj, "__dict__") and type(obj).__module__.startswith(("tinygrad", "ugollm")):
             out.append(obj)
             for x in vars(obj).values():
                 walk(x, seen, out)
@@ -316,7 +316,7 @@ def main() -> int:
     calls.clear()
     ffn_input.clear()
     chosen.clear()
-    params = [0.0, 1.0, 1.0, 0.0, 0.5]  # greedy (tinyllm.tg.sampler: temperature, top_k, top_p, min_p, u)
+    params = [0.0, 1.0, 1.0, 0.0, 0.5]  # greedy (ugollm.tg.sampler: temperature, top_k, top_p, min_p, u)
     with uncaptured():
         session.decode_sampled([ids[-1]], params)
     chosen.clear()

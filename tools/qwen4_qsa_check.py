@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Qwen4-35B-A3B's copy of tools/qsa_check.py: its scores and selection (`tinyllm.qwen4.tg.kernels.qsa`), with
-the kernels it shares with every other model (`tinyllm.tg.kernels.qsa`); `--set` sets Qwen4's module.
+"""Qwen4-35B-A3B's copy of tools/qsa_check.py: its scores and selection (`ugollm.qwen4.tg.kernels.qsa`), with
+the kernels it shares with every other model (`ugollm.tg.kernels.qsa`); `--set` sets Qwen4's module.
 tools/qsa_check.py checks every other model's.
 
-Qwen3.8-Flash-Next's sparse attention kernels (tinyllm.tg.kernels.qsa) against float64 references.
+Qwen3.8-Flash-Next's sparse attention kernels (ugollm.tg.kernels.qsa) against float64 references.
 
     DEV=KFD+AMD uv run python tools/qsa_check.py [--context 8192] [--time 16000] [--set WAYS=2 --set SEARCH_PASSES=31]
 
@@ -77,9 +77,9 @@ def main() -> int:
     ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE", help="a qsa setting, e.g. WAYS=2")
     args = ap.parse_args()
 
-    from tinyllm.qwen4.tg.kernels import qsa
-    from tinyllm.tg import Tensor, UOp, dtypes, synchronize  # chooses the device before tinygrad is imported
-    from tinyllm.tg.kernels import qsa as tl_qsa
+    from ugollm.qwen4.tg.kernels import qsa
+    from ugollm.tg import Tensor, UOp, dtypes, synchronize  # chooses the device before tinygrad is imported
+    from ugollm.tg.kernels import qsa as tl_qsa
 
     for setting in args.set:
         name, value = setting.split("=", 1)
@@ -257,7 +257,7 @@ def main() -> int:
     if args.time:
         P = args.time
         assert P < N, "--time needs a larger --context"
-        from tinyllm.tg import TinyJit
+        from ugollm.tg import TinyJit
 
         for rows in (1, args.time_rows):
             iq = Tensor(rng.standard_normal((1, rows, IH, ID)).astype(np.float32)).realize()
@@ -276,7 +276,7 @@ def main() -> int:
                 step(iq, q, v_pos.bind(P - rows))
             synchronize()
             print(f"{rows} row(s) at {P} positions: {(time.perf_counter() - t0) / n * 1e3:.3f} ms a layer")
-    print(f"tinyllm qsa check: {'FAIL' if failed else 'all ok'}")
+    print(f"ugollm qsa check: {'FAIL' if failed else 'all ok'}")
     return 1 if failed else 0
 
 

@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from conftest import GOLDEN_DIR, REPO
 
-from tinyllm.oracle.record import OracleRecord, compare
+from ugollm.oracle.record import OracleRecord, compare
 
 CPU_GOLDEN = GOLDEN_DIR / "qwen35-0.8b-q8_0.cpu.json"
 PROMPT = "The capital of France is"
@@ -18,7 +18,7 @@ PROMPT = "The capital of France is"
 
 @pytest.fixture(scope="module")
 def logits_session(dev_model: Path) -> Any:
-    from tinyllm.tg.upstream import UpstreamSession
+    from ugollm.tg.upstream import UpstreamSession
 
     return UpstreamSession(dev_model, max_context=1024, rows=1, chunk=32, logits=True)
 
@@ -35,7 +35,7 @@ def _greedy(session: Any, ids: list[int], n: int) -> list[int]:
 
 @pytest.mark.model
 def test_runs_on_cpu_with_the_pinned_tinygrad() -> None:
-    from tinyllm import pin, tg
+    from ugollm import pin, tg
 
     assert tg.default_device() == "CPU" and tg.DEV == "CPU"
     assert tg.TINYGRAD_REV == pin.TINYGRAD_REV
@@ -64,7 +64,7 @@ def test_restarting_at_position_zero_reproduces_the_output(logits_session: Any) 
 @pytest.mark.model
 def test_logits_mode_matches_upstream_sampler(dev_model: Path, logits_session: Any) -> None:
     """Our copy of `Transformer.forward` must stay equal to upstream's: same greedy tokens."""
-    from tinyllm.tg.upstream import UpstreamSession
+    from ugollm.tg.upstream import UpstreamSession
 
     ids = logits_session.tokenizer().encode(PROMPT)
     upstream = UpstreamSession(dev_model, max_context=1024, rows=1, chunk=32, logits=False)
@@ -74,7 +74,7 @@ def test_logits_mode_matches_upstream_sampler(dev_model: Path, logits_session: A
 @pytest.mark.model
 def test_cpu_golden(dev_model: Path, logits_session: Any) -> None:
     """Outputs of the pinned tinygrad on the CPU. A failure after a tinygrad bump means upstream changed behaviour."""
-    from tinyllm.oracle.capture import capture_session
+    from ugollm.oracle.capture import capture_session
 
     golden = OracleRecord.load(CPU_GOLDEN)
     prompts = [{"id": p.id, "text": p.text} for p in golden.prompts]
@@ -86,7 +86,7 @@ def test_cpu_golden(dev_model: Path, logits_session: Any) -> None:
 @pytest.mark.model
 @pytest.mark.reference
 def test_llamacpp_agrees_with_cpu_golden(dev_model: Path, reference_server: Path) -> None:
-    from tinyllm.oracle import llamacpp
+    from ugollm.oracle import llamacpp
 
     golden = OracleRecord.load(CPU_GOLDEN)
     with llamacpp.ReferenceServer(dev_model, reference_server, golden.config["max_context"], threads=8) as server:
@@ -99,7 +99,7 @@ def test_llamacpp_agrees_with_cpu_golden(dev_model: Path, reference_server: Path
 @pytest.mark.parametrize("golden", sorted(GOLDEN_DIR.glob("*.amd.json")), ids=lambda p: p.name)
 def test_amd_golden(golden: Path) -> None:
     """Runs in a subprocess: this test process is fixed to the CPU."""
-    cmd = [sys.executable, "-m", "tinyllm.cli", "oracle", "check", str(golden), "--device", "amd"]
+    cmd = [sys.executable, "-m", "ugollm.cli", "oracle", "check", str(golden), "--device", "amd"]
     proc = subprocess.run(cmd, capture_output=True, text=True, cwd=REPO, timeout=900, env=_gpu_env())
     assert proc.returncode == 0, proc.stdout + proc.stderr[-2000:]
 
@@ -116,5 +116,5 @@ def test_fixed_length_chunks_match_variable_length() -> None:
 def _gpu_env() -> dict[str, str]:
     import os
 
-    env = {k: v for k, v in os.environ.items() if k not in ("TINYLLM_DEVICE", "DEV")}
+    env = {k: v for k, v in os.environ.items() if k not in ("UGOLLM_DEVICE", "DEV")}
     return env
