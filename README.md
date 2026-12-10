@@ -8,9 +8,25 @@ multi-token-prediction (MTP) blocks, and runs several requests at once in batche
 Formerly tinyllm (renamed on 2026-12-10, since many other projects use that name). The git history and the tags up
 to `phase-2` keep the old name; GitHub redirects the old repository address here.
 
-Total decode rate with N requests decoding at once (`--batch-verify`), and in brackets each request's rate, measured
-on one Strix Halo machine with 128 GB (docs/07-concurrent-requests.md, sections 17, 18, 20 and 21). Without the flag
-the requests take turns, and the total stays near one request's rate (last column):
+One request at a time: a coding agent's Python and Rust session replayed by `tools/agent_bench.py` (8 greedy steps,
+prompts of 4k to 23k tokens, each step reusing the previous one's state), per-request medians on one Strix Halo machine
+with 128 GB, measured on 2026-12-10 with `--sessions` and `--batch-verify` as in the quickstart below (4 sessions on
+Qwen3.8-Flash-Next `UD-Q4_K_XL`, 8 on the others; a request alone runs as it would without them):
+
+| Model file | Decode | Prefill | Time to first token (steps 2–8) |
+|---|---|---|---|
+| Qwen4-35B-A3B `UD-Q4_K_XL` | 80.1 tok/s | 2,135 tok/s | 1.25 s |
+| Qwen4-35B-A3B `UD-Q8_K_XL` | 55.2 tok/s | 1,900 tok/s | 1.50 s |
+| Qwen3.8-Flash-Next `UD-IQ4_XS` | 57.6 tok/s | 1,063 tok/s | 1.48 s |
+| Qwen3.8-Flash-Next `UD-Q4_K_XL` | 57.1 tok/s | 1,122 tok/s | 1.50 s |
+
+Prefill here is each step's new part, 1.3k to 4.8k tokens; a long prompt prefills faster on Qwen3.8-Flash-Next
+(16,384 tokens of code at about 1,260 tok/s). Earlier runs of the same replay gave Qwen4-35B-A3B 83.0 and 55.6 tok/s
+decode (docs/05-qwen4-35b-a3b.md, section 11).
+
+Total decode rate with N requests decoding at once (`--batch-verify`), and in brackets each request's rate, on the same
+machine (docs/07-concurrent-requests.md, sections 17, 18, 20 and 21). Without the flag the requests take turns, and the
+total stays near one request's rate (last column):
 
 | Model file | 2 at once | 4 at once | 8 at once | Taking turns |
 |---|---|---|---|---|
@@ -19,9 +35,7 @@ the requests take turns, and the total stays near one request's rate (last colum
 | Qwen3.8-Flash-Next `UD-IQ4_XS` | 62.4 tok/s (31.1) | 78.7 tok/s (19.4) | 107.0 tok/s (13.4) | 45.8–47.3 tok/s |
 | Qwen3.8-Flash-Next `UD-Q4_K_XL` | 59.6 tok/s (29.8) | 78.9 tok/s (19.7) | 4 sessions at most | about 45 tok/s |
 
-On an agent's Python and Rust session, Qwen4-35B-A3B `UD-Q4_K_XL` decodes at 83.0 tok/s and prefills at 2,164 tok/s
-(per-request medians; Gufo 0.40.0 with MTP: 82.1). Qwen3.8-Flash-Next `UD-Q4_K_XL` decodes code at 52–55 tok/s and
-prefills 16,384 tokens of code at about 1,260 tok/s. Qwen3.8-27B still serves, but is no longer worked on.
+Qwen3.8-27B still serves, but is no longer worked on.
 
 ```bash
 git clone https://github.com/uvar-apps/ugollm
