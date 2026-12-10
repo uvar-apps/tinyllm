@@ -8,6 +8,8 @@ one exists because breaking it cost hours, ruined measurements or broke the main
 1. **One job at a time, GPU or CPU alike.** CPU and GPU share one memory pool and its bandwidth. A "CPU-only" test
    run slows a GPU job, competes with a 60–90 GB model for memory, and makes timings meaningless.
    - Run every test, check, build, benchmark, download and server through `tools/guard.sh LOG -- command`.
+   - The one exception is a client of a guarded server, such as a benchmark against it: the server holds the lock,
+     so its client runs outside the guard, and nothing else runs meanwhile.
    - While a job runs, only read, edit and think.
    - Never run jobs in parallel sessions, subagents or background shells.
 2. **The GPU:** always `DEV=KFD+AMD`, never tinygrad's userspace PCI driver. The integrated GPU drives the display,
@@ -29,7 +31,8 @@ one exists because breaking it cost hours, ruined measurements or broke the main
      is running, and say when the maintainer's next start will be slow.
    - Never use an environment variable starting `UGOLLM_`, `BEAM`, `JITBEAM`, `AMD`, `HCQ` or `KFD` as an experiment
      switch: every run would rebuild.
-   - Every server you start for a test gets its own scratch `UGOLLM_PROGRAM_CACHE`.
+   - Every server you start for a test gets a scratch program directory, through `--program-cache DIR` or
+     `UGOLLM_PROGRAM_CACHE` (with the variable, Qwen4 uses that directory plus `-qwen4`).
 5. **Hands off the maintainer's services.**
    - Never send requests to a server the maintainer is testing; read its log instead.
    - Never edit, restart or disable their service units (llama-swap, for instance), their saved program sets or

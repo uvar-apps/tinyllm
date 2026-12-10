@@ -8,8 +8,9 @@ For a coding agent, or a person, taking over ugollm, possibly on another machine
 3. [README.md](README.md): what ugollm does, its flags and its measured numbers;
 4. the design notes in `docs/`, as a task needs them (section 9 says which are current).
 
-Written on 2026-12-10, at version 2.1. Everything below was checked against the tree at that date. Numbers carry
-their date and source: re-measure before relying on one.
+Written on 2026-12-10, at version 2.1. The paths, flags, variables, commands and tests named here were checked
+against the tree at that date. The lessons in sections 5 to 7 come from the project's history and are not all
+written up in `docs/`. Numbers carry their date and source: re-measure before relying on one.
 
 ## 1. Where the project stands
 
@@ -71,7 +72,9 @@ tok/s decode, 2,135 tok/s prefill; Flash-Next about 57 tok/s on both files. With
 
 **Against Gufo** (github.com/gufo-org/gufo), a native engine for Strix Halo and the speed reference. Per-request
 medians, from the docs named:
-- **Qwen4 `UD-Q4_K_XL`, one request:** level with Gufo 0.40.0 with MTP (83.0 against 82.1 tok/s, docs/05 section 11).
+- **Qwen4 `UD-Q4_K_XL`, one request:** 83.0 tok/s decode on the agent replay at the first port (docs/05 section 11;
+  80.1 in the README's 2026-12-10 run), against 82.1 that Gufo 0.40.0 publishes with MTP, from its own benchmark,
+  not the same replay.
 - **Qwen4, several agent users:** behind on the total and on later turns' first token (66.1/82.8/88.2 tok/s at
   2/4/8 users against Gufo's 83.0/98.7/122.1, docs/07 section 17). Prompts are the gap.
 - **Flash-Next decode:** behind Gufo 0.38.1 on a replayed pi agent session, 58.8 against 61.2 tok/s per-request
@@ -170,8 +173,13 @@ UGOLLM_REF_DIR=.ref/v1.1.1 LLAMACPP_TAG=v1.1.1 tools/build_ref_llamacpp.sh
 
 Run every job through `tools/guard.sh` (AGENTS.md, rule 1). The guard:
 - runs one job at a time, by a machine-wide lock;
-- refuses while anything holds `/dev/kfd` or a container runs;
-- kills the job's process group when free memory falls under `FLOOR_GIB`.
+- refuses while anything holds `/dev/kfd` or a container runs (`GUARD_IGNORE_CONTAINERS=1` where containers never
+  use the GPU);
+- kills the job's process group when free memory falls under `FLOOR_GIB`;
+- prints the job's pid, for `kill -TERM` to stop a server.
+
+A server holds the guard's lock for its whole run, so a client of it, such as a benchmark, runs outside the guard
+while nothing else runs.
 
 ```bash
 tools/guard.sh out/cpu.log -- bash -c "uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest"
@@ -261,25 +269,32 @@ Required whenever shared code changes (AGENTS.md, rule 3). The proof:
    tokens).
 3. Require the request lines in the two server logs to be identical.
 
-Both servers use one scratch program directory, holding a copy of main's saved set for that model and those flags.
-Copy the set from `~/.cache/ugollm/programs` (or `programs-qwen4`), or let the first server, main's, build it there.
-
-Check the change out in a second worktree, and run it with main's venv and the worktree's sources first on the
-path. Here `$MAIN` is main's checkout, `$CHANGE` the worktree and `$SCRATCH` a scratch directory; run it from
-`$CHANGE`:
+Both servers use one scratch program directory, passed with `--program-cache`, holding a copy of main's saved sets.
+Copy the whole directory: `programs-qwen4` for Qwen4, `programs` for the other models. The batched sets in its
+`verify/` folder come along.
 
 ```bash
-PYTHONPATH=$CHANGE/src UGOLLM_PROGRAM_CACHE=$SCRATCH/programs DEV=KFD+AMD $MAIN/tools/guard.sh $SCRATCH/serve-change.log -- $MAIN/.venv/bin/python -m ugollm.cli serve Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --sessions 8 --batch-verify --port 8011
+cp -r ~/.cache/ugollm/programs-qwen4 $SCRATCH/programs
 ```
 
-Once `/health` answers, from another shell:
+Use `--program-cache`, not `UGOLLM_PROGRAM_CACHE`: with the variable, Qwen4 looks in the variable's directory plus
+`-qwen4` and would not find the copy. If main's saved set is missing, main's server builds it there first.
+
+Check the change out in a second worktree, and run it with main's venv and the worktree's sources first on the
+path. Here `$MAIN` is main's checkout, `$CHANGE` the worktree and `$SCRATCH` a scratch directory:
+
+```bash
+cd $CHANGE && PYTHONPATH=$CHANGE/src DEV=KFD+AMD $MAIN/tools/guard.sh $SCRATCH/serve-change.log -- $MAIN/.venv/bin/python -m ugollm.cli serve Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --sessions 8 --batch-verify --port 8011 --program-cache $SCRATCH/programs
+```
+
+The guard's second line gives the server's pid. Once `/health` answers, from another shell (outside the guard):
 
 ```bash
 $MAIN/.venv/bin/python $MAIN/tools/agent_bench.py --base-url http://127.0.0.1:8011/v1 --json $SCRATCH/bench-change.json
 ```
 
-Stop the server and keep its request lines. Then do the same for main (from `$MAIN`, without `PYTHONPATH`) and
-compare:
+Stop the server with `kill -TERM PID` (it exits in under a second) and keep its request lines. Then do the same for
+main (from `$MAIN`, without `PYTHONPATH`) and compare:
 
 ```bash
 grep " chatcmpl-" $SCRATCH/serve-change.log > $SCRATCH/change.lines
@@ -288,6 +303,10 @@ grep " chatcmpl-" $SCRATCH/serve-change.log > $SCRATCH/change.lines
 ```bash
 $MAIN/.venv/bin/python $MAIN/tools/compare_lines.py $SCRATCH/main.lines $SCRATCH/change.lines
 ```
+
+This procedure was run as written on 2026-12-10, main against a worktree of the same commit, on Qwen4
+`UD-Q4_K_XL`. Both servers loaded the copied sets and were ready about a minute after launch, and the 8 request lines
+were identical.
 
 - **Who runs what:** the guard's lock is held for the server's whole run. Run the bench from a shell that is not
   under the guard, and run nothing else meanwhile.
