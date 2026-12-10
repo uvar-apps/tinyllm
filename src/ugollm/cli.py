@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import traceback
 from collections.abc import Sequence
 
 from ugollm import __version__
@@ -134,11 +135,35 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "serve":
+        return _serve(args)
     try:
         return int(args.fn(args))
     except (FileNotFoundError, ValueError, RuntimeError) as e:
         print(f"ugollm: {e}", file=sys.stderr)
         return 1
+
+
+def _serve(args: argparse.Namespace) -> int:
+    """Run `ugollm serve`, then end the process past Python's exit handlers, however serving ended: a stop sent to
+    the whole process group kills tinygrad's compile workers and would leave the exit waiting forever on a lock one
+    of them held (`ugollm.server.shutdown`)."""
+    from ugollm.server.shutdown import leave
+
+    code = 1
+    try:
+        code = int(args.fn(args))
+    except (FileNotFoundError, ValueError, RuntimeError) as e:
+        print(f"ugollm: {e}", file=sys.stderr)
+    except KeyboardInterrupt:
+        code = 130
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 0 if e.code is None else 1
+        if isinstance(e.code, str):
+            print(e.code, file=sys.stderr)
+    except BaseException:
+        traceback.print_exc()
+    leave(code)
 
 
 if __name__ == "__main__":

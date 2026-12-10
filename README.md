@@ -304,6 +304,10 @@ print(reply.choices[0].message.content)
   sessions kept. See docs/04-qwen3.8-flash-next.md, section 16. A KFD call the kernel driver answers with EAGAIN or
   EINTR is made again for up to 2 s (`ugollm.kfd_retry`, logged as `ugollm.kfd`): on kernel 7.2, mapping host
   memory sometimes returns EAGAIN, and a load that failed on it used to rebuild the programs for 15 minutes.
+- Stopping: on SIGTERM, also when a service manager sends it to the whole process group as llama-swap does, the
+  server ends its running requests as cancelled, kills tinygrad's compile worker processes and ends at once
+  (`ugollm.server.shutdown`). A signal to the group used to kill those workers while one held their pool's lock, and
+  Python's exit then waited on that lock forever: the server stopped answering but kept its memory.
 - Qwen4-35B-A3B keeps its programs apart, so they never evict other models': in a directory beside that one, its
   name with `-qwen4` (`~/.cache/ugollm/programs-qwen4` by default; `--program-cache DIR` names it directly), about
   44 MB a file. Its first start compiles them in
