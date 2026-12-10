@@ -294,7 +294,7 @@ Work
 - **4d. Dense F16/BF16.** Moved to phase 0B; what remains here is tuning it further with the autotuner.
 - **4e. Startup.** Parallel direct-I/O weight loading; investigation of zero-copy mapping on unified memory; load-time repack cache.
 - **4f. Long context.** 8-bit KV cache option; attention kernel behaviour beyond 100k tokens.
-- **4g. Qwen3.8-Flash-Next.** The `qwen4exp` architecture (512-expert MoE, indexer, compressed attention, host-mapped n-gram embeddings) on the slot engine. Research and the step plan (F1 to F5): [04-qwen3.8-flash-next.md](04-qwen3.8-flash-next.md). F1 (both files correct and served) done 2026-11-24; F5 (prompt reuse) and F2's sparse attention done 2026-11-25; F3 (prefill) in progress: about 650–800 tok/s against the 1,500 target.
+- **4g. Qwen3.8-Flash-Next.** The `qwen4exp` architecture (512-expert MoE, indexer, compressed attention, host-mapped n-gram embeddings) on the slot engine. Research and the step plan (F1 to F5): [04-qwen3.8-flash-next.md](04-qwen3.8-flash-next.md). F1 (both files correct and served) done 2026-11-24; F5 (prompt reuse) and F2's sparse attention done 2026-11-25; F4 (MTP drafting) done 2026-11-26; F3 (prefill): about 1,260 tok/s on 16,384 tokens of code by 2026-12-02, against the 1,500 target and about 16% behind Gufo on code (docs/04, section 15).
 - **4h. Accuracy audit.** Perplexity and logit divergence of the integer-activation decode path against a float reference, per quantization type.
 - **4i. Qwen4-35B-A3B.** The same `qwen4exp` architecture as Flash-Next at half its size (width 2,048 against 2,560, 256 experts against 512, 1,048,576 positions), `UD-Q4_K_XL` and `UD-Q8_K_XL`, on code of its own (`ugollm.qwen4`) so that no code another model runs changes. Research, the step plan (Q0 to Q7) and its results: [05-qwen4-35b-a3b.md](05-qwen4-35b-a3b.md); the separate code and its proof: [06-qwen4-own-code.md](06-qwen4-own-code.md). Q0 to Q7 done 2026-12-05.
 
@@ -340,6 +340,9 @@ Exit criteria: the same oracle and API test suites pass on each platform, with a
 
 ## Immediate next steps
 
+**2026-12-10:** this list dates from the first phases and is kept as history. The current open items are in
+[HANDOFF.md](../HANDOFF.md), section 6.
+
 1. Prefill at 128 tokens per call and more is at about 18 to 21 TFLOPS per kernel, against a matrix-instruction
    floor of about 39. The loop that shares activations in local memory and loads weights a step ahead (`wmma.py`,
    off by default) and LLVM's explicit scheduling hints all lost, for Q8_0 as for Q5_K; only the compiler's built-in
@@ -366,6 +369,8 @@ Exit criteria: the same oracle and API test suites pass on each platform, with a
    - a second state slot for side requests.
 
 ## Decisions wanted from you
+
+**2026-12-10:** decided or overtaken since; HANDOFF.md, section 7, records the decisions in force.
 
 1. **Approach.** Confirm decision D1: reuse tinygrad's kernels and GGUF code, own the model graph and serving. The alternative of a pure wrapper is faster to M1 but cannot batch.
 2. **Order after phase 3.** Which comes first: Flash-Next support (4g), prefill speed (4b), structured output, or vision?

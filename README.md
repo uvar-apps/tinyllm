@@ -105,8 +105,10 @@ outputs against tinygrad's own engine and against llama.cpp.
 - [docs/04-qwen3.8-flash-next.md](docs/04-qwen3.8-flash-next.md): Qwen3.8-Flash-Next, research, plan and results
 - [docs/05-qwen4-35b-a3b.md](docs/05-qwen4-35b-a3b.md): Qwen4-35B-A3B, research, plan and results
 - [docs/06-qwen4-own-code.md](docs/06-qwen4-own-code.md): how Qwen4-35B-A3B runs on code of its own, and the proof
-- [docs/07-concurrent-requests.md](docs/07-concurrent-requests.md): serving several requests at once, research and plan; step C0's probes and baselines in its section 13, step C1 (Qwen4's `--sessions`) in section 14, step C2 (Flash-Next's) in section 15, step C3 (Qwen4's batched decoding, `--batch`) in section 16, step C4 (Qwen4's batched draft and verify, `--batch-verify`) in section 17, step C5 (Flash-Next's, `--batch-verify`) in section 18, step C6 (prompts beside decoders, tried and shelved) in section 19, the last pass on Qwen4 `UD-Q8_K_XL` in section 20 and on Flash-Next `UD-Q4_K_XL` in section 21 (`tools/flash_verify_probe.py` and `tools/flash_verify_rows_check.py`: Flash-Next's own; `tools/verify_probe.py`: a batched cycle's cost and rows alike; `tools/verify_batch_rows_check.py`: a built set's rows alike; `tools/batch_bench.py`: N requests decoding at once; `tools/concurrent_bench.py`: N users of a server with an agent's side requests; `tools/rows_probe.py`: a decode step's cost against rows and invariance across row counts)
   that no other model changed
+- [docs/07-concurrent-requests.md](docs/07-concurrent-requests.md): serving several requests at once, research and plan; step C0's probes and baselines in its section 13, step C1 (Qwen4's `--sessions`) in section 14, step C2 (Flash-Next's) in section 15, step C3 (Qwen4's batched decoding, `--batch`) in section 16, step C4 (Qwen4's batched draft and verify, `--batch-verify`) in section 17, step C5 (Flash-Next's, `--batch-verify`) in section 18, step C6 (prompts beside decoders, tried and shelved) in section 19, the last pass on Qwen4 `UD-Q8_K_XL` in section 20 and on Flash-Next `UD-Q4_K_XL` in section 21 (`tools/flash_verify_probe.py` and `tools/flash_verify_rows_check.py`: Flash-Next's own; `tools/verify_probe.py`: a batched cycle's cost and rows alike; `tools/verify_batch_rows_check.py`: a built set's rows alike; `tools/batch_bench.py`: N requests decoding at once; `tools/concurrent_bench.py`: N users of a server with an agent's side requests; `tools/rows_probe.py`: a decode step's cost against rows and invariance across row counts)
+- [HANDOFF.md](HANDOFF.md): for whoever takes the project over: where it stands, setting up a machine, validating a
+  change, the open items and the decisions already made; [AGENTS.md](AGENTS.md): the rules for coding agents
 
 ## Setup
 
@@ -372,6 +374,10 @@ compares speculative and plain decoding on a model.
 
 ## Commands
 
+The examples use Qwen3.8-27B's files, which have recorded baselines in `bench/baselines`. `inspect`, `bench` and
+`oracle check` take Qwen3.8-Flash-Next's files too; for Qwen4-35B-A3B they would run the other models' code, not
+its own, so measure Qwen4 through its server.
+
 Describe a model file and the memory a serving configuration needs. Reads only the header, opens no device:
 
 ```bash
@@ -502,11 +508,16 @@ Qwen4-35B-A3B in a run of its own: its kernels at full prefill size, its records
 `UD-Q4_K_XL`, through every program the server builds at 1M positions, reaches its copies and never the originals
 (`tools/qwen4_route_check.py`, which takes the other file as an argument); it needs both Qwen4 files.
 
-Layout: `src/ugollm` (the package: `server`, `frontend`, `engine`, `runner`, `models`, `weights`, `tg`, the only
-part of the other models' code that imports tinygrad, and `qwen4`, Qwen4-35B-A3B's own code, reached from
-`server/serve.py`), `tests` (with reference records in `tests/golden`, Qwen4's in `tests/golden/qwen4`),
-`bench/baselines` (recorded performance), `tools` (checks, build, fetch and one-off measurement scripts), `site`
-(the website).
+The GPU runs together take about 2 h 20 min, and the second fails on Qwen3.8-27B's records where its files are
+missing (`-k "not qwen3.8-27b"` leaves them out). On this machine CPU and GPU share one memory pool, so every
+test, check, build and server runs alone, through `tools/guard.sh LOG -- command`. See
+[AGENTS.md](AGENTS.md) and [HANDOFF.md](HANDOFF.md), section 3.
+
+Layout: `src/ugollm` (the package: `server`, `frontend`, `engine`, `runner`, `models`, `weights`, `tg`, where the
+single-stream code of the other models meets tinygrad, `sessions`, concurrent requests (`qwen4*` and `flash*`
+files for each model), and `qwen4`, Qwen4-35B-A3B's own code; `server/serve.py` dispatches to each), `tests` (with reference records in `tests/golden`, Qwen4's in `tests/golden/qwen4`),
+`bench/baselines` (recorded performance), `tools` (checks, build, fetch and one-off measurement scripts, the job
+guard `guard.sh`, `compare_lines.py` for replay proofs), `site` (the website).
 
 The website is plain HTML in `site/`, checked by `tests/test_site.py` with the rest of the CPU suite and published
 by `.github/workflows/pages.yml`, which runs only when started by hand after a push to `main` that changes `site/`
