@@ -1,0 +1,50 @@
+<!doctype html>
+<!-- The social preview card, 1200 x 630. Rendered to site/img/og.png by tools/site/shoot.sh (see tools/site/README.md). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ugollm social card</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&amp;family=Martian+Mono:wdth,wght@75..112.5,100..800&amp;family=Newsreader:opsz,wght@6..72,200..800&amp;display=swap">
+<style>
+  html, body { margin: 0; }
+  body {
+    width: 1200px; height: 630px; overflow: hidden; box-sizing: border-box;
+    background: #12110e;
+    background-image: linear-gradient(rgba(236,231,218,.045) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(236,231,218,.045) 1px, transparent 1px);
+    background-size: 24px 24px;
+    color: #ece7da; font-family: "Newsreader", serif;
+    padding: 56px 64px; display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .strip { display: flex; gap: 28px; font: 400 15px/1 "Martian Mono", monospace; font-stretch: 87.5%;
+    letter-spacing: .08em; text-transform: uppercase; color: #a19b8d; border-bottom: 1px solid #ece7da; padding-bottom: 16px; }
+  .strip b { color: #ece7da; font-weight: 500; }
+  h1 { margin: 0; font: 800 168px/0.9 "Archivo", sans-serif; font-stretch: 125%; letter-spacing: -0.035em; }
+  p { margin: 18px 0 0; font-size: 34px; line-height: 1.25; max-width: 980px; }
+  .chips { display: flex; gap: 10px; margin-top: 30px; font: 500 22px/1 "Martian Mono", monospace; font-stretch: 87.5%; }
+  .chips span { padding: 8px 12px; border-radius: 3px; }
+  .k { background: rgba(69,201,156,.2); }
+  .d { outline: 2px dashed #8f897b; outline-offset: -2px; color: #8f897b; }
+  .x { outline: 2px solid #ff6a55; outline-offset: -2px; color: #ff6a55; text-decoration: line-through; }
+  .o { background: rgba(255,123,61,.25); box-shadow: inset 0 -3px 0 #ff7b3d; }
+  .figs { display: flex; gap: 0; border-top: 1px solid #ece7da; }
+  .figs div { flex: 1; padding: 18px 0 0; }
+  .figs b { display: block; font: 800 46px/1 "Archivo", sans-serif; font-stretch: 112%; letter-spacing: -0.02em; }
+  .figs b small { font: 400 18px "Martian Mono", monospace; font-stretch: 87.5%; color: #a19b8d; margin-left: 6px; letter-spacing: 0; }
+  .figs span { display: block; margin-top: 8px; font-size: 21px; color: #a19b8d; }
+</style>
+</head>
+<body>
+  <div class="strip"><span>Datasheet <b>ugollm</b></span><span>Rev <b>2.1</b></span><span>Target <b>gfx1151</b></span><span>Runtime <b>tinygrad</b></span><span>License <b>MIT</b></span></div>
+  <div>
+    <h1>ugollm</h1>
+    <p>An OpenAI-compatible LLM server for AMD Strix Halo, built on tinygrad. Qwen4-35B-A3B and Qwen3.8-Flash-Next.</p>
+    <div class="chips"><span class="k">def</span><span class="k"> mean</span><span class="k">(xs</span><span class="x"> range</span><span class="o"> xs</span><span class="d">):</span></div>
+  </div>
+  <div class="figs">
+    <div><b>80.1<small>tok/s</small></b><span>one request, Qwen4 Q4</span></div>
+    <div><b>170<small>tok/s</small></b><span>8 at once, 21.3 each</span></div>
+    <div><b>1,048,576</b><span>tokens of native context</span></div>
+  </div>
+</body>
+</html>

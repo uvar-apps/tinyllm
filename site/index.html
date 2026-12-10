@@ -1,0 +1,304 @@
+<!doctype html>
+<!-- ugollm website — MIT License, Copyright (c) 2026 uvar-apps -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ugollm — an LLM server for AMD Strix Halo, built on tinygrad</title>
+<meta name="description" content="ugollm is an OpenAI-compatible server for quantized GGUF models, built on tinygrad and tuned for AMD Strix Halo (gfx1151). It serves Qwen4-35B-A3B and Qwen3.8-Flash-Next at their native contexts, with MTP speculative decoding and batched concurrent requests.">
+<meta property="og:title" content="ugollm — an LLM server for AMD Strix Halo">
+<meta property="og:description" content="OpenAI-compatible, built on tinygrad: Qwen4-35B-A3B and Qwen3.8-Flash-Next at their native contexts, MTP speculative decoding, batched concurrent requests.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://uvar-apps.github.io/ugollm/">
+<meta property="og:image" content="https://uvar-apps.github.io/ugollm/img/og.png">
+<meta property="og:site_name" content="ugollm">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://uvar-apps.github.io/ugollm/">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": ["SoftwareApplication", "SoftwareSourceCode"],
+  "name": "ugollm",
+  "description": "OpenAI-compatible LLM server for quantized GGUF models, built on tinygrad and tuned for AMD Strix Halo (gfx1151) under Linux. Serves Qwen4-35B-A3B and Qwen3.8-Flash-Next at their native contexts, with multi-token-prediction speculative decoding and batched concurrent requests.",
+  "url": "https://uvar-apps.github.io/ugollm/",
+  "codeRepository": "https://github.com/uvar-apps/ugollm",
+  "downloadUrl": "https://github.com/uvar-apps/ugollm/releases/latest",
+  "programmingLanguage": "Python",
+  "applicationCategory": "DeveloperApplication",
+  "operatingSystem": "Linux",
+  "softwareVersion": "2.1",
+  "license": "https://spdx.org/licenses/MIT.html",
+  "copyrightYear": 2026,
+  "image": "https://uvar-apps.github.io/ugollm/img/og.png",
+  "keywords": "LLM server, OpenAI-compatible, GGUF, tinygrad, AMD Strix Halo, Ryzen AI Max, gfx1151, Qwen4, Qwen3.8-Flash-Next, speculative decoding, MTP, local inference",
+  "isAccessibleForFree": true
+}
+</script>
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&amp;family=Martian+Mono:wdth,wght@75..112.5,100..800&amp;family=Newsreader:ital,opsz,wght@0,6..72,200..800;1,6..72,200..800&amp;display=swap">
+<link rel="stylesheet" href="assets/site.css">
+<script src="assets/site.js"></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="./">ugollm <small>Rev 2.1</small></a>
+  <ul class="nav">
+    <li><a href="./" aria-current="page">Home</a></li>
+    <li><a href="guide.html">Guide</a></li>
+    <li><a href="performance.html">Performance</a></li>
+    <li class="push"><a href="https://github.com/uvar-apps/ugollm">GitHub ↗</a></li>
+  </ul>
+  <button class="theme-toggle" type="button" aria-label="Switch colour theme">Dark</button>
+</header>
+<div class="strip" aria-hidden="true">
+  <span>Datasheet <b>ugollm</b></span>
+  <span>Rev <b>2.1</b> · tag <b>phase-2.1</b></span>
+  <span>Target <b>gfx1151</b> · Linux</span>
+  <span>Runtime <b>tinygrad</b>, pinned commit</span>
+  <span>License <b>MIT</b></span>
+</div>
+<main>
+<div class="wrap">
+  <section class="hero">
+    <div>
+      <span class="eyebrow rise">OpenAI-compatible LLM server · built on tinygrad</span>
+      <h1 class="rise d1">Qwen4 and Flash-Next<span class="thin">served from one Strix&nbsp;Halo.</span></h1>
+      <p class="lede rise d2">ugollm serves quantized GGUF models on AMD Strix Halo (Ryzen AI Max, <code>gfx1151</code>)
+        under Linux. It runs Qwen4-35B-A3B and Qwen3.8-Flash-Next at their native contexts, drafts with the
+        models' own multi-token-prediction (MTP) blocks, and runs several requests at once in batched
+        draft-and-verify cycles.</p>
+      <div class="btns rise d3">
+        <a class="btn primary" href="#quickstart">Quickstart →</a>
+        <a class="btn" href="guide.html">Guide</a>
+        <a class="btn" href="performance.html">Measurements</a>
+      </div>
+    </div>
+    <figure class="fig rise d2" data-figure="verify">
+      <div class="fig-head"><span>Fig. 1 — Draft and verify</span><span>Illustration</span></div>
+      <div class="legend" aria-hidden="true">
+        <span><i class="l-d"></i>Drafted</span>
+        <span><i class="l-k"></i>Kept</span>
+        <span><i class="l-x"></i>Rejected</span>
+        <span><i class="l-o"></i>Model's own</span>
+      </div>
+      <div class="stream" aria-hidden="true"></div>
+      <div class="readout" aria-hidden="true">
+        <div><span>Cycle</span><b data-r="cycle">0</b></div>
+        <div><span>Drafted</span><b data-r="drafted">0</b></div>
+        <div><span>Kept</span><b data-r="kept">0</b></div>
+        <div><span>Tokens / pass</span><b data-r="rate">–</b></div>
+      </div>
+      <figcaption>Each cycle the model's <b>MTP block drafts</b> a few tokens (four here, as on
+        Qwen3.8-Flash-Next; two on Qwen4-35B-A3B), and <b>one pass of the main model</b> checks them all: it keeps the drafts it agrees with, up to the first it does not, and adds a token of its
+        own. A request gets several tokens for one read of the weights. The tokens here are made up for the
+        picture; the measured rates are below.</figcaption>
+    </figure>
+  </section>
+</div>
+
+<div class="wrap">
+  <div class="figures">
+    <div><b>80.1<small>tok/s</small></b><span>One request decoding, Qwen4-35B-A3B <code>UD-Q4_K_XL</code> (median per request)</span></div>
+    <div><b>170<small>tok/s</small></b><span>8 requests decoding at once on the same file: 21.3 tok/s each</span></div>
+    <div><b>2,135<small>tok/s</small></b><span>Prefill of each agent step's new part (1.3k to 4.8k tokens), same file</span></div>
+    <div><b>1,048,576</b><span>Tokens of Qwen4-35B-A3B's native context, served whole (Qwen3.8-Flash-Next: 262,144)</span></div>
+  </div>
+  <p class="note">One Strix Halo machine with 128 GB: one request measured on 2026-12-10, several at once in
+    the concurrent-requests work (docs/07). How they were measured, and the other three model files:
+    <a href="performance.html">Performance</a>.</p>
+</div>
+
+<div class="wrap">
+  <section class="sec" id="quickstart">
+    <div class="rail"><b>01</b>Quickstart</div>
+    <div class="body">
+      <h2>Clone, sync, serve.</h2>
+      <ol class="steps">
+        <li>
+          <p>Get the code and its environment. <a href="https://docs.astral.sh/uv/">uv</a> installs tinygrad at the
+            exact commit ugollm is pinned to.</p>
+          <div class="code">
+            <div class="code-head"><span>Shell</span><button type="button">Copy</button></div>
+<pre><code><span class="p">$ </span>git clone https://github.com/uvar-apps/ugollm
+<span class="p">$ </span>cd ugollm &amp;&amp; uv sync</code></pre>
+          </div>
+        </li>
+        <li>
+          <p>Start the server with a model file. A bare file name is looked for under <code>~/.cache/models</code>.</p>
+          <div class="code">
+            <div class="code-head"><span>Shell</span><button type="button">Copy</button></div>
+<pre><code><span class="p">$ </span>uv run ugollm serve Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --sessions 8 --batch-verify --port 8000</code></pre>
+          </div>
+          <p class="note">The first start with a model compiles its programs and saves them: with these flags about
+            25 to 30 minutes for Qwen4-35B-A3B, 25 to 45 for Qwen3.8-Flash-Next. Later starts load them and are
+            ready in 1 to 4 minutes, most of it reading the model file.</p>
+        </li>
+        <li>
+          <p>Point any OpenAI client at <code>http://127.0.0.1:8000/v1</code>.</p>
+          <div class="code">
+            <div class="code-head"><span>Python</span><button type="button">Copy</button></div>
+<pre><code><span class="k">from</span> openai <span class="k">import</span> OpenAI
+
+client = OpenAI(base_url=<span class="s">"http://127.0.0.1:8000/v1"</span>, api_key=<span class="s">"none"</span>)
+reply = client.chat.completions.create(
+    model=<span class="s">"Qwen4-35B-A3B"</span>,
+    messages=[{<span class="s">"role"</span>: <span class="s">"user"</span>, <span class="s">"content"</span>: <span class="s">"Write a Rust function that reverses a string."</span>}],
+)
+print(reply.choices[0].message.content)</code></pre>
+          </div>
+        </li>
+      </ol>
+      <h3>Or install only the command</h3>
+      <p>Without a checkout, uv installs the <code>ugollm</code> command on its own, still with tinygrad at the
+        pinned commit; run <code>ugollm serve</code> with the same arguments.</p>
+      <div class="code">
+        <div class="code-head"><span>Shell</span><button type="button">Copy</button></div>
+<pre><code><span class="p">$ </span>uv tool install git+https://github.com/uvar-apps/ugollm@phase-2.1</code></pre>
+      </div>
+      <p class="note">This takes the newest allowed versions of the other packages rather than those in
+        <code>uv.lock</code>; the same line with a newer tag and <code>--force</code> upgrades it. The tests,
+        the <code>tools</code> scripts and the recorded baselines need the checkout.</p>
+    </div>
+  </section>
+
+  <section class="sec" id="measured">
+    <div class="rail"><b>02</b>Measured</div>
+    <div class="body">
+      <h2>One request, and many.</h2>
+      <p>A coding agent's Python and Rust session replayed by <code>tools/agent_bench.py</code>: 8 greedy steps,
+        prompts of 4k to 23k tokens, each step reusing the previous one's state. Per-request medians, with the
+        flags of the quickstart (4 sessions on Qwen3.8-Flash-Next <code>UD-Q4_K_XL</code>, 8 on the others).</p>
+      <div class="table">
+        <table>
+          <caption>Table 1 — One request at a time, 2026-12-10</caption>
+          <thead><tr><th scope="col">Model file</th><th scope="col">Decode</th><th scope="col">Prefill</th><th scope="col">First token, steps 2–8</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Qwen4-35B-A3B <small>UD-Q4_K_XL</small></th><td class="n">80.1 tok/s</td><td class="n">2,135 tok/s</td><td class="n">1.25 s</td></tr>
+            <tr><th scope="row">Qwen4-35B-A3B <small>UD-Q8_K_XL</small></th><td class="n">55.2 tok/s</td><td class="n">1,900 tok/s</td><td class="n">1.50 s</td></tr>
+            <tr><th scope="row">Qwen3.8-Flash-Next <small>UD-IQ4_XS</small></th><td class="n">57.6 tok/s</td><td class="n">1,063 tok/s</td><td class="n">1.48 s</td></tr>
+            <tr><th scope="row">Qwen3.8-Flash-Next <small>UD-Q4_K_XL</small></th><td class="n">57.1 tok/s</td><td class="n">1,122 tok/s</td><td class="n">1.50 s</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">Prefill here is each step's new part, 1.3k to 4.8k tokens; a long prompt prefills faster on
+        Qwen3.8-Flash-Next (16,384 tokens of code at about 1,260 tok/s).</p>
+      <div class="table">
+        <table>
+          <caption>Table 2 — Total decode rate with N requests decoding at once (<code>--batch-verify</code>), each request's rate in brackets</caption>
+          <thead><tr><th scope="col">Model file</th><th scope="col">2 at once</th><th scope="col">4 at once</th><th scope="col">8 at once</th><th scope="col">Taking turns</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Qwen4-35B-A3B <small>UD-Q4_K_XL</small></th><td class="n">94.8 <em>(47.3)</em></td><td class="n">132 <em>(33.0)</em></td><td class="n">170 <em>(21.3)</em></td><td class="n">about 79</td></tr>
+            <tr><th scope="row">Qwen4-35B-A3B <small>UD-Q8_K_XL</small></th><td class="n">73.0 <em>(36.5)</em></td><td class="n">99.5 <em>(24.9)</em></td><td class="n">123.0 <em>(15.3)</em></td><td class="n">about 55</td></tr>
+            <tr><th scope="row">Qwen3.8-Flash-Next <small>UD-IQ4_XS</small></th><td class="n">62.4 <em>(31.1)</em></td><td class="n">78.7 <em>(19.4)</em></td><td class="n">107.0 <em>(13.4)</em></td><td class="n">45.8–47.3</td></tr>
+            <tr><th scope="row">Qwen3.8-Flash-Next <small>UD-Q4_K_XL</small></th><td class="n">59.6 <em>(29.8)</em></td><td class="n">78.9 <em>(19.7)</em></td><td class="n"><em>4 sessions at most</em></td><td class="n">about 45</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">Rates in tok/s, from docs/07 (sections 17, 18, 20 and 21). Without <code>--batch-verify</code> the requests take turns, and the total
+        stays near one request's rate (last column). <a href="performance.html">More measurements →</a></p>
+    </div>
+  </section>
+
+  <section class="sec" id="features">
+    <div class="rail"><b>03</b>What it does</div>
+    <div class="body">
+      <h2>A server, not a demo.</h2>
+      <div class="cells">
+        <div class="cell"><span class="code-id">F-01 · API</span><h3>OpenAI's chat and completions</h3>
+          <p>Streaming, reasoning (<code>reasoning_content</code>), tool calls, stop strings, seeds and logprobs.
+            Also <code>/v1/models</code>, <code>/health</code> and Prometheus <code>/metrics</code>.</p></div>
+        <div class="cell"><span class="code-id">F-02 · MTP</span><h3>Speculative decoding, built in</h3>
+          <p>Drafts with the model's own multi-token-prediction block and verifies them in one pass. Chains continue
+            when the drafts are sure, and text repeated from earlier in the conversation is drafted in blocks of
+            15.</p></div>
+        <div class="cell"><span class="code-id">F-03 · Sessions</span><h3>Several requests at once</h3>
+          <p><code>--sessions N</code> keeps each conversation's state, so an agent's side requests don't push its
+            conversation out. <code>--batch-verify</code> drafts for all decoding requests in one call and verifies
+            in another.</p></div>
+        <div class="cell"><span class="code-id">F-04 · Context</span><h3>Native contexts</h3>
+          <p>262,144 tokens on Qwen3.8-Flash-Next, 1,048,576 on Qwen4-35B-A3B. Flash-Next's sparse attention reads
+            at most 2,051 positions a token, so its decode does not slow as the context fills.</p></div>
+        <div class="cell"><span class="code-id">F-05 · Reuse</span><h3>Prompt reuse for agents</h3>
+          <p>Copies of the recurrent state let a request that departs from the previous one resume near that point,
+            as a coding agent's next step does. Usage reports the reused tokens.</p></div>
+        <div class="cell"><span class="code-id">F-06 · Kernels</span><h3>Own GPU kernels where it counts</h3>
+          <p>Expert layers, prefill grouped by expert, the DeltaNet block, sparse attention: written for
+            <code>gfx1151</code> where tinygrad has no fast path. Compiled programs are kept between starts.</p></div>
+      </div>
+      <p class="note" style="margin-top:16px">Outputs are checked by an oracle harness against tinygrad's own
+        engine and against llama.cpp running the same file, with stored reference records.</p>
+    </div>
+  </section>
+
+  <section class="sec" id="models">
+    <div class="rail"><b>04</b>Models</div>
+    <div class="body">
+      <h2>Four files, two models.</h2>
+      <p>Pass the first shard of a split file. Qwen4-35B-A3B comes from
+        <a href="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF">unsloth/Qwen4-35B-A3B-GGUF</a>,
+        Qwen3.8-Flash-Next from <a href="https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF">unsloth/Qwen3.8-Flash-Next-GGUF</a>.</p>
+      <div class="table">
+        <table>
+          <caption>Table 3 — Supported model files</caption>
+          <thead><tr><th scope="col">Model file</th><th scope="col">File to pass</th><th scope="col">Context</th><th scope="col">Flags measured</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Qwen4-35B-A3B <small>UD-Q4_K_XL</small></th><td><code>Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf</code></td><td class="n">1,048,576</td><td><code>--sessions 8 --batch-verify</code></td></tr>
+            <tr><th scope="row">Qwen4-35B-A3B <small>UD-Q8_K_XL</small></th><td><code>Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf</code></td><td class="n">1,048,576</td><td><code>--sessions 8 --batch-verify</code></td></tr>
+            <tr><th scope="row">Qwen3.8-Flash-Next <small>UD-IQ4_XS</small></th><td><code>Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf</code></td><td class="n">262,144</td><td><code>--sessions 8 --batch-verify</code></td></tr>
+            <tr><th scope="row">Qwen3.8-Flash-Next <small>UD-Q4_K_XL</small></th><td><code>Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf</code></td><td class="n">262,144</td><td><code>--sessions 4 --batch-verify</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">Qwen3.8-Flash-Next's MTP block ships in a GGUF of its own
+        (<code>mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf</code>): put it next to the model, in the directory above,
+        or in an <code>MTP</code> directory of either, or name it with <code>--mtp</code>. Qwen4-35B-A3B's is
+        inside its file. Qwen3.8-27B still serves, but is no longer worked on.</p>
+    </div>
+  </section>
+
+  <section class="sec" id="requirements">
+    <div class="rail"><b>05</b>Requirements</div>
+    <div class="body">
+      <h2>What the machine needs.</h2>
+      <ul class="plain">
+        <li>Linux with the <code>amdgpu</code> kernel driver and <code>/dev/kfd</code>, and ROCm's compiler library
+          <code>libamd_comgr</code>. ugollm always reaches the GPU through the kernel driver, so the display keeps
+          working on a machine whose GPU also drives the screen.</li>
+        <li>Python 3.11 or newer, <a href="https://docs.astral.sh/uv/">uv</a>, and <code>clang</code> on the path.</li>
+        <li>Memory for the model and its caches: the measurements here are from a Strix Halo machine with 128 GB.
+          At the full 1,048,576-token context, Qwen4-35B-A3B uses about 76 GiB with <code>UD-Q4_K_XL</code> and
+          about 93 GiB with <code>UD-Q8_K_XL</code>.</li>
+      </ul>
+      <p class="note">Without a supported AMD GPU, <code>--device auto</code> falls back to the CPU, which is
+        there for tests, not for serving these models.</p>
+    </div>
+  </section>
+
+  <section class="sec" id="docs">
+    <div class="rail"><b>06</b>Documents</div>
+    <div class="body">
+      <h2>How it was built.</h2>
+      <p>Every phase is written up in the repository, with what was measured, what was tried and what was kept.</p>
+      <ul class="docs">
+        <li><span class="num">01</span><div><a href="https://github.com/uvar-apps/ugollm/blob/main/docs/01-research-findings.md">Research findings</a><span>What was measured before the design, and why it looks the way it does</span></div></li>
+        <li><span class="num">02</span><div><a href="https://github.com/uvar-apps/ugollm/blob/main/docs/02-design.md">Design</a><span>Architecture and decisions</span></div></li>
+        <li><span class="num">03</span><div><a href="https://github.com/uvar-apps/ugollm/blob/main/docs/03-implementation-plan.md">Implementation plan</a><span>Phases, exit criteria and status</span></div></li>
+        <li><span class="num">04</span><div><a href="https://github.com/uvar-apps/ugollm/blob/main/docs/04-qwen3.8-flash-next.md">Qwen3.8-Flash-Next</a><span>Research, plan and results</span></div></li>
+        <li><span class="num">05</span><div><a href="https://github.com/uvar-apps/ugollm/blob/main/docs/05-qwen4-35b-a3b.md">Qwen4-35B-A3B</a><span>Research, plan and results</span></div></li>
+        <li><span class="num">06</span><div><a href="https://github.com/uvar-apps/ugollm/blob/main/docs/06-qwen4-own-code.md">Qwen4 on its own code</a><span>How Qwen4-35B-A3B runs on code of its own, and the proof that no other model changed</span></div></li>
+        <li><span class="num">07</span><div><a href="https://github.com/uvar-apps/ugollm/blob/main/docs/07-concurrent-requests.md">Concurrent requests</a><span>Serving several requests at once: research, plan and every step's results</span></div></li>
+      </ul>
+    </div>
+  </section>
+</div>
+</main>
+<footer class="foot">
+  <div class="wrap">
+    <span>ugollm 2.1 · <a href="https://github.com/uvar-apps/ugollm/releases/tag/phase-2.1">phase-2.1</a> · formerly tinyllm</span>
+    <span>MIT License · © 2026 uvar-apps · <a href="https://github.com/uvar-apps/ugollm">GitHub</a></span>
+  </div>
+</footer>
+</body>
+</html>

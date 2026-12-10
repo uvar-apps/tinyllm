@@ -1,0 +1,283 @@
+<!doctype html>
+<!-- ugollm website — MIT License, Copyright (c) 2026 uvar-apps -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Guide — ugollm</title>
+<meta name="description" content="Install ugollm, start it with Qwen4-35B-A3B or Qwen3.8-Flash-Next, choose its flags, connect OpenAI clients, read its metrics and run it under llama-swap.">
+<meta property="og:title" content="ugollm guide: install, serve, connect">
+<meta property="og:description" content="Install ugollm, choose its flags, connect OpenAI clients, read its metrics and run it under llama-swap.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://uvar-apps.github.io/ugollm/guide.html">
+<meta property="og:image" content="https://uvar-apps.github.io/ugollm/img/og.png">
+<meta property="og:site_name" content="ugollm">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://uvar-apps.github.io/ugollm/guide.html">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&amp;family=Martian+Mono:wdth,wght@75..112.5,100..800&amp;family=Newsreader:ital,opsz,wght@0,6..72,200..800;1,6..72,200..800&amp;display=swap">
+<link rel="stylesheet" href="assets/site.css">
+<script src="assets/site.js"></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="./">ugollm <small>Rev 2.1</small></a>
+  <ul class="nav">
+    <li><a href="./">Home</a></li>
+    <li><a href="guide.html" aria-current="page">Guide</a></li>
+    <li><a href="performance.html">Performance</a></li>
+    <li class="push"><a href="https://github.com/uvar-apps/ugollm">GitHub ↗</a></li>
+  </ul>
+  <button class="theme-toggle" type="button" aria-label="Switch colour theme">Dark</button>
+</header>
+<main>
+<div class="wrap">
+  <section class="pagehead">
+    <span class="eyebrow rise">Guide · ugollm 2.1</span>
+    <h1 class="rise d1">Install, serve, connect.</h1>
+    <p class="lede rise d2">From an empty machine to an OpenAI endpoint: what to install, what the first start does,
+      which flags matter, and how to run ugollm behind a model switcher.</p>
+    <ul class="toc rise d3">
+      <li><a href="#install">Install</a></li>
+      <li><a href="#first-start">First start</a></li>
+      <li><a href="#flags">Flags</a></li>
+      <li><a href="#clients">Clients</a></li>
+      <li><a href="#metrics">Metrics</a></li>
+      <li><a href="#llama-swap">llama-swap</a></li>
+      <li><a href="#commands">Other commands</a></li>
+    </ul>
+  </section>
+
+  <section class="sec" id="install">
+    <div class="rail"><b>01</b>Install</div>
+    <div class="body">
+      <h2>Install</h2>
+      <p>ugollm needs Linux with the <code>amdgpu</code> kernel driver (<code>/dev/kfd</code>), ROCm's compiler
+        library <code>libamd_comgr</code>, Python 3.11 or newer, <a href="https://docs.astral.sh/uv/">uv</a>, and
+        <code>clang</code> on the path. From a checkout:</p>
+      <div class="code">
+        <div class="code-head"><span>Shell</span><button type="button">Copy</button></div>
+<pre><code><span class="p">$ </span>git clone https://github.com/uvar-apps/ugollm
+<span class="p">$ </span>cd ugollm &amp;&amp; uv sync</code></pre>
+      </div>
+      <p><code>uv sync</code> installs ugollm with tinygrad pinned to an exact commit: ugollm refuses to start on
+        another tinygrad. Run it with <code>uv run ugollm …</code>. To install only the command, without a
+        checkout:</p>
+      <div class="code">
+        <div class="code-head"><span>Shell</span><button type="button">Copy</button></div>
+<pre><code><span class="p">$ </span>uv tool install git+https://github.com/uvar-apps/ugollm@phase-2.1</code></pre>
+      </div>
+      <p class="note">uv keeps tinygrad at the pinned commit there too, and takes the newest allowed versions of the
+        other packages rather than those in <code>uv.lock</code>. The same line with a newer tag and
+        <code>--force</code> upgrades it.</p>
+      <p>Model files are found by path, or by bare file name under <code>~/.cache/models</code> (set
+        <code>UGOLLM_MODEL_DIR</code> for another directory). <code>ugollm device</code> shows which device
+        <code>--device auto</code> picks.</p>
+    </div>
+  </section>
+
+  <section class="sec" id="first-start">
+    <div class="rail"><b>02</b>First start</div>
+    <div class="body">
+      <h2>The first start compiles; later starts load.</h2>
+      <div class="code">
+        <div class="code-head"><span>Shell</span><button type="button">Copy</button></div>
+<pre><code><span class="p">$ </span>uv run ugollm serve Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --sessions 8 --batch-verify --port 8000</code></pre>
+      </div>
+      <ul class="plain">
+        <li>The first start with a model, with other settings, or after a change to tinygrad or to ugollm's kernel
+          sources compiles the model's programs and saves them: with the quickstart's flags about 25 to 30 minutes
+          for Qwen4-35B-A3B, 25 to 45 for Qwen3.8-Flash-Next.</li>
+        <li>Later starts load them and are ready in 1 to 4 minutes, most of it reading the model file.</li>
+        <li>They live under <code>~/.cache/ugollm/programs</code>, Qwen4-35B-A3B's in
+          <code>~/.cache/ugollm/programs-qwen4</code>, so the two never evict each other. The four most recently used
+          sets are kept. <code>--program-cache DIR</code> or <code>UGOLLM_PROGRAM_CACHE</code> moves them;
+          <code>0</code> compiles at every start.</li>
+      </ul>
+      <p>The server listens on <code>http://127.0.0.1:8000/v1</code>. Routes: <code>/v1/chat/completions</code>,
+        <code>/v1/completions</code>, <code>/v1/models</code>, <code>/health</code> and <code>/metrics</code>.</p>
+    </div>
+  </section>
+
+  <section class="sec" id="flags">
+    <div class="rail"><b>03</b>Flags</div>
+    <div class="body">
+      <h2>Flags that matter</h2>
+      <p><code>ugollm serve --help</code> lists them all. These change what the server does with Qwen4-35B-A3B and
+        Qwen3.8-Flash-Next:</p>
+      <h3>Several requests at once</h3>
+      <dl class="flags">
+        <div><dt>--sessions N</dt><dd>Requests running at once, each with state of its own (default 1). A
+          conversation's next turn goes to the session that holds it. Give a session per stream: an agent's user
+          makes two, its conversation and its side requests.</dd></div>
+        <div><dt>--batch-verify</dt><dd>With <code>--sessions 2</code> or more: when 2 or more requests decode at
+          once, one call drafts for them all and one verifies their drafts. A request alone takes its own cycle,
+          within 2% of one session's rate. Its programs are built at the first start, which takes 7 to 21 minutes more
+          depending on the file. Refuses <code>--yarn</code> and <code>--speculative 0</code>.</dd></div>
+        <div><dt>--batch</dt><dd>Qwen4-35B-A3B with <code>--sessions 3</code> or more: when 3 or more decode at
+          once, one call decodes them all, a token each, without drafts. Slower than <code>--batch-verify</code>; not with
+          it.</dd></div>
+        <div><dt>--max-waiting N</dt><dd>Requests that may wait for a session (default 16); beyond that the server
+          answers 429. A client that disconnects cancels its request.</dd></div>
+      </dl>
+      <p class="note">Qwen3.8-Flash-Next <code>UD-Q4_K_XL</code> has room for 4 sessions with
+        <code>--batch-verify</code>, not 8; <code>UD-IQ4_XS</code> takes 8.</p>
+      <h3>Drafting</h3>
+      <dl class="flags">
+        <div><dt>--speculative K</dt><dd>Drafts per cycle from the model's MTP block: 4 on Qwen3.8-Flash-Next, 2 on
+          Qwen4-35B-A3B. <code>0</code> turns drafting off.</dd></div>
+        <div><dt>--extend N</dt><dd>Continue a cycle's chain by N more drafts when all of them are sure (default 3;
+          <code>0</code> off).</dd></div>
+        <div><dt>--copy N</dt><dd>Also draft blocks of N tokens copied from earlier text of the conversation, when
+          the last 16 tokens occurred before (default 15; <code>0</code> off). A reply that repeats a file with a
+          small change decodes far faster.</dd></div>
+        <div><dt>--mtp GGUF</dt><dd>Qwen3.8-Flash-Next's MTP block, which ships in a file of its own. By default it
+          is found next to the model, in the directory above, or in an <code>MTP</code> directory of
+          either.</dd></div>
+        <div><dt>--draft-temperature F</dt><dd>Qwen3.8-Flash-Next: sampled requests draw their drafts at F times
+          their own temperature and accept them by speculative sampling, so the output has plain decoding's
+          distribution (default 1). <code>off</code> brings back seed-identical outputs.</dd></div>
+      </dl>
+      <h3>Context and state</h3>
+      <dl class="flags">
+        <div><dt>--ctx N</dt><dd>Context tokens. By default each model's own: 262,144 for Qwen3.8-Flash-Next,
+          1,048,576 for Qwen4-35B-A3B.</dd></div>
+        <div><dt>--yarn dynamic|fixed</dt><dd>Qwen3.8-Flash-Next past 262,144 tokens: <code>dynamic</code> keeps the
+          native rotation while a conversation fits and then stretches by the smallest whole factor that covers it;
+          <code>fixed</code> stretches everything. <code>UD-IQ4_XS</code> serves 524,288.</dd></div>
+        <div><dt>--state-checkpoints N</dt><dd>Copies of the recurrent state kept per conversation (default 8), so a
+          prompt that departs from the previous one, as an agent's next step does, resumes near that point.
+          <code>0</code> reuses only exact extensions.</dd></div>
+      </dl>
+      <h3>Network</h3>
+      <dl class="flags">
+        <div><dt>--host, --port</dt><dd>Address and port (default <code>127.0.0.1:8000</code>);
+          <code>--host 0.0.0.0</code> accepts other machines.</dd></div>
+        <div><dt>--api-key KEY</dt><dd>Require this bearer token on the <code>/v1</code> routes.</dd></div>
+        <div><dt>--name NAME</dt><dd>Model name reported by <code>/v1/models</code> (default: from the
+          file).</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="sec" id="clients">
+    <div class="rail"><b>04</b>Clients</div>
+    <div class="body">
+      <h2>Any OpenAI client</h2>
+      <div class="code">
+        <div class="code-head"><span>Python</span><button type="button">Copy</button></div>
+<pre><code><span class="k">from</span> openai <span class="k">import</span> OpenAI
+
+client = OpenAI(base_url=<span class="s">"http://127.0.0.1:8000/v1"</span>, api_key=<span class="s">"none"</span>)
+stream = client.chat.completions.create(
+    model=<span class="s">"Qwen4-35B-A3B"</span>,
+    messages=[{<span class="s">"role"</span>: <span class="s">"user"</span>, <span class="s">"content"</span>: <span class="s">"Explain Python's GIL in two sentences."</span>}],
+    reasoning_effort=<span class="s">"low"</span>,
+    stream=<span class="k">True</span>,
+)
+<span class="k">for</span> chunk <span class="k">in</span> stream:
+    print(chunk.choices[0].delta.content <span class="k">or</span> <span class="s">""</span>, end=<span class="s">""</span>, flush=<span class="k">True</span>)</code></pre>
+      </div>
+      <div class="code">
+        <div class="code-head"><span>Shell</span><button type="button">Copy</button></div>
+<pre><code><span class="p">$ </span>curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
+    -d '{"model": "Qwen4-35B-A3B", "messages": [{"role": "user", "content": "Hello"}]}'</code></pre>
+      </div>
+      <ul class="plain">
+        <li><b>Reasoning</b> comes back as <code>reasoning_content</code>. On Qwen4-35B-A3B,
+          <code>reasoning_effort</code> takes <code>xhigh</code>, <code>high</code> (the default), <code>low</code>
+          and <code>off</code>, with OpenAI's <code>none</code>, <code>minimal</code>, <code>medium</code> and
+          <code>max</code> mapped to them. On both models <code>chat_template_kwargs</code>
+          <code>{"enable_thinking": false}</code> turns it off.</li>
+        <li><b>Tool calls</b> come back as OpenAI <code>tool_calls</code>, with argument types taken from the
+          request's tool schemas.</li>
+        <li><b>Sampling:</b> <code>temperature</code>, <code>top_p</code>, <code>top_k</code>, <code>min_p</code>,
+          <code>presence_penalty</code>, <code>frequency_penalty</code>, <code>repetition_penalty</code>,
+          <code>logit_bias</code>, <code>seed</code>, <code>logprobs</code> and <code>top_logprobs</code>. Unset
+          values default to the model file's recommendation.</li>
+        <li><b>Prompt reuse:</b> usage reports the reused tokens as
+          <code>prompt_tokens_details.cached_tokens</code>.</li>
+        <li>Qwen3.8-Flash-Next's prompts go through the model's own Jinja template, rendered in a sandbox;
+          Qwen4-35B-A3B's through a port of the model's official encoder.</li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="sec" id="metrics">
+    <div class="rail"><b>05</b>Metrics</div>
+    <div class="body">
+      <h2>Prometheus metrics</h2>
+      <p><code>/metrics</code> needs no API key and reports:</p>
+      <ul class="plain">
+        <li><b>requests:</b> running, waiting, finished by reason;</li>
+        <li><b>tokens:</b> prompt, generated, reused from saved state;</li>
+        <li><b>speculative decoding:</b> steps, drafted and accepted tokens;</li>
+        <li><b>latency histograms:</b> queue time, time to first token, whole request, prompt prefill, decode, time
+          per output token, and the time between streamed tokens.</li>
+      </ul>
+      <p class="note">Decode speed is <code>generation_tokens_total</code> over
+        <code>request_decode_time_seconds_sum</code>. A speculative cycle streams its tokens together, so the time
+        between tokens is mostly under a millisecond, with one longer gap per cycle.</p>
+    </div>
+  </section>
+
+  <section class="sec" id="llama-swap">
+    <div class="rail"><b>06</b>llama-swap</div>
+    <div class="body">
+      <h2>Behind a model switcher</h2>
+      <p>ugollm runs well under <a href="https://github.com/mostlygeek/llama-swap">llama-swap</a>, which starts a
+        model when a request names it and stops the one before. An entry for each file:</p>
+      <div class="code">
+        <div class="code-head"><span>config.yaml</span><button type="button">Copy</button></div>
+<pre><code>healthCheckTimeout: 600
+models:
+  <span class="s">"ugollm-qwen4-35b-a3b"</span>:
+    cmd: &gt;
+      /path/to/ugollm/.venv/bin/ugollm serve
+      Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+      --sessions 8 --batch-verify --port ${PORT}
+    proxy: http://127.0.0.1:${PORT}
+    checkEndpoint: /health</code></pre>
+      </div>
+      <ul class="plain">
+        <li>Start each model once by hand first: the first start compiles for 25 to 45 minutes. Later starts
+          take 1 to 4 minutes, longer than llama-swap's default health-check timeout of 120 s, hence
+          <code>healthCheckTimeout</code>.</li>
+        <li>On SIGTERM, also when it is sent to the whole process group as llama-swap does, the server ends its
+          running requests as cancelled, stops tinygrad's compile workers and exits at once, freeing its memory
+          for the next model.</li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="sec" id="commands">
+    <div class="rail"><b>07</b>Commands</div>
+    <div class="body">
+      <h2>Other commands</h2>
+      <dl class="flags">
+        <div><dt>ugollm inspect FILE</dt><dd>Describe a model file and the memory a serving configuration needs.
+          Reads only the header and opens no device.</dd></div>
+        <div><dt>ugollm device</dt><dd>Show the device <code>--device auto</code> picks.</dd></div>
+        <div><dt>ugollm bench FILE</dt><dd>Measure prefill and decode speed, one fresh process per configuration,
+          and compare with a recorded baseline.</dd></div>
+        <div><dt>ugollm oracle check RECORD</dt><dd>Re-run a stored reference record and check that tokens and
+          logits still match; <code>oracle reference</code> compares it with llama.cpp running the same
+          file.</dd></div>
+      </dl>
+      <p class="note"><code>bench</code> and <code>oracle</code> run the other models' code: on a Qwen4-35B-A3B
+        file they do not run Qwen4's. Measure Qwen4-35B-A3B through its server, and check its records with
+        <code>python -m ugollm.qwen4.oracle check</code>. The repository's README has the details.</p>
+    </div>
+  </section>
+</div>
+</main>
+<footer class="foot">
+  <div class="wrap">
+    <span>ugollm 2.1 · <a href="https://github.com/uvar-apps/ugollm/releases/tag/phase-2.1">phase-2.1</a> · formerly tinyllm</span>
+    <span>MIT License · © 2026 uvar-apps · <a href="https://github.com/uvar-apps/ugollm">GitHub</a></span>
+  </div>
+</footer>
+</body>
+</html>

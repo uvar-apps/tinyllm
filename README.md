@@ -4,6 +4,7 @@ An OpenAI-compatible LLM server for quantized GGUF models, built on [tinygrad](h
 and tuned for AMD Strix Halo (Ryzen AI Max, `gfx1151`) under Linux. It serves Qwen3.8-Flash-Next and
 Qwen4-35B-A3B at their native contexts (262,144 and 1,048,576 tokens), drafts with the models' own
 multi-token-prediction (MTP) blocks, and runs several requests at once in batched draft-and-verify cycles.
+Website: <https://uvar-apps.github.io/ugollm/>.
 
 Formerly tinyllm (renamed on 2026-12-10, since many other projects use that name). The git history and the tags up
 to `phase-2` keep the old name; GitHub redirects the old repository address here.
@@ -476,7 +477,14 @@ Qwen4-35B-A3B in a run of its own: its kernels at full prefill size, its records
 Layout: `src/ugollm` (the package: `server`, `frontend`, `engine`, `runner`, `models`, `weights`, `tg`, the only
 part of the other models' code that imports tinygrad, and `qwen4`, Qwen4-35B-A3B's own code, reached from
 `server/serve.py`), `tests` (with reference records in `tests/golden`, Qwen4's in `tests/golden/qwen4`),
-`bench/baselines` (recorded performance), `tools` (checks, build, fetch and one-off measurement scripts).
+`bench/baselines` (recorded performance), `tools` (checks, build, fetch and one-off measurement scripts), `site`
+(the website).
+
+The website is plain HTML in `site/`, checked by `tests/test_site.py` with the rest of the CPU suite and published
+by `.github/workflows/pages.yml`, which runs only when started by hand after a push to `main` that changes `site/`
+(`gh workflow run pages.yml --repo uvar-apps/ugollm --ref main`); nothing else runs on GitHub. Its numbers come
+from this README, so a measurement changed here changes there too; `tests/test_version.py` keeps its version that
+of the release. See [tools/site/README.md](tools/site/README.md).
 
 ## License
 

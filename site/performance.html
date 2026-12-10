@@ -1,0 +1,244 @@
+<!doctype html>
+<!-- ugollm website — MIT License, Copyright (c) 2026 uvar-apps -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Performance — ugollm</title>
+<meta name="description" content="Measured decode and prefill rates of ugollm on AMD Strix Halo: one request and up to 8 at once, for Qwen4-35B-A3B and Qwen3.8-Flash-Next, with how they were measured and the kernels behind them.">
+<meta property="og:title" content="ugollm performance on AMD Strix Halo">
+<meta property="og:description" content="Decode and prefill rates for Qwen4-35B-A3B and Qwen3.8-Flash-Next, one request and up to 8 at once, with per-request medians.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://uvar-apps.github.io/ugollm/performance.html">
+<meta property="og:image" content="https://uvar-apps.github.io/ugollm/img/og.png">
+<meta property="og:site_name" content="ugollm">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://uvar-apps.github.io/ugollm/performance.html">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&amp;family=Martian+Mono:wdth,wght@75..112.5,100..800&amp;family=Newsreader:ital,opsz,wght@0,6..72,200..800;1,6..72,200..800&amp;display=swap">
+<link rel="stylesheet" href="assets/site.css">
+<script src="assets/site.js"></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="./">ugollm <small>Rev 2.1</small></a>
+  <ul class="nav">
+    <li><a href="./">Home</a></li>
+    <li><a href="guide.html">Guide</a></li>
+    <li><a href="performance.html" aria-current="page">Performance</a></li>
+    <li class="push"><a href="https://github.com/uvar-apps/ugollm">GitHub ↗</a></li>
+  </ul>
+  <button class="theme-toggle" type="button" aria-label="Switch colour theme">Dark</button>
+</header>
+<main>
+<div class="wrap">
+  <section class="pagehead">
+    <span class="eyebrow rise">Performance · one Strix Halo, 128 GB</span>
+    <h1 class="rise d1">Measured, per request.</h1>
+    <p class="lede rise d2">Every figure here comes from one Strix Halo machine with 128 GB. One request's rates
+      are per-request medians from the running server; where requests share the machine, each request's own rate
+      stands beside the total. Each table names the document it was measured in.</p>
+    <ul class="toc rise d3">
+      <li><a href="#single">One request</a></li>
+      <li><a href="#concurrent">Many at once</a></li>
+      <li><a href="#drafting">Drafting</a></li>
+      <li><a href="#long-context">Long context</a></li>
+      <li><a href="#kernels">Kernels</a></li>
+    </ul>
+  </section>
+
+  <section class="sec" id="single">
+    <div class="rail"><b>01</b>One request</div>
+    <div class="body">
+      <h2>One request at a time</h2>
+      <p>A coding agent's Python and Rust session, replayed by <code>tools/agent_bench.py</code>: 8 greedy steps,
+        prompts of 4k to 23k tokens, each step reusing the previous one's state. The server ran with
+        <code>--batch-verify</code> and 8 sessions (4 on Qwen3.8-Flash-Next <code>UD-Q4_K_XL</code>); a request
+        alone runs as it would without them.</p>
+      <div class="table">
+        <table>
+          <caption>Table 1 — Per-request medians, 2026-12-10</caption>
+          <thead><tr><th scope="col">Model file</th><th scope="col">Decode</th><th scope="col">Prefill</th><th scope="col">First token, steps 2–8</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Qwen4-35B-A3B <small>UD-Q4_K_XL</small></th><td class="n">80.1 tok/s</td><td class="n">2,135 tok/s</td><td class="n">1.25 s</td></tr>
+            <tr><th scope="row">Qwen4-35B-A3B <small>UD-Q8_K_XL</small></th><td class="n">55.2 tok/s</td><td class="n">1,900 tok/s</td><td class="n">1.50 s</td></tr>
+            <tr><th scope="row">Qwen3.8-Flash-Next <small>UD-IQ4_XS</small></th><td class="n">57.6 tok/s</td><td class="n">1,063 tok/s</td><td class="n">1.48 s</td></tr>
+            <tr><th scope="row">Qwen3.8-Flash-Next <small>UD-Q4_K_XL</small></th><td class="n">57.1 tok/s</td><td class="n">1,122 tok/s</td><td class="n">1.50 s</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">Prefill is each step's new part, 1.3k to 4.8k tokens. A long prompt prefills faster on
+        Qwen3.8-Flash-Next: 16,384 tokens of code at about 1,260 tok/s. Earlier runs of the same replay gave
+        Qwen4-35B-A3B 83.0 and 55.6 tok/s decode.</p>
+    </div>
+  </section>
+
+  <section class="sec" id="concurrent">
+    <div class="rail"><b>02</b>Many at once</div>
+    <div class="body">
+      <h2>Requests decoding at once</h2>
+      <p>N requests decoding together with <code>--batch-verify</code> (<code>tools/batch_bench.py</code>). Each
+        cycle drafts for all of them in one call and verifies in another, so the weights are read once for every
+        request. Without the flag the requests take turns, and the total stays near one request's rate.</p>
+      <figure class="fig" style="max-width:1000px">
+        <div class="fig-head"><span>Fig. 2 — Total and per-request decode rate, 2, 4 and 8 requests</span><span>tok/s</span></div>
+        <div class="bars">
+          <div class="model">
+            <h4>Qwen4-35B-A3B<br>UD-Q4_K_XL</h4>
+            <div class="plot">
+              <div class="turns" style="bottom:43.89%"></div>
+              <div class="bar" style="--h:52.67%;--o:49.9%"><b>94.8</b><i class="one"></i></div>
+              <div class="bar" style="--h:73.33%;--o:25%"><b>132</b><i class="one"></i></div>
+              <div class="bar" style="--h:94.44%;--o:12.53%"><b>170</b><i class="one"></i></div>
+            </div>
+            <div class="axis"><span>2</span><span>4</span><span>8</span></div>
+            <div class="turns-note">taking turns: about 79</div>
+          </div>
+          <div class="model">
+            <h4>Qwen4-35B-A3B<br>UD-Q8_K_XL</h4>
+            <div class="plot">
+              <div class="turns" style="bottom:30.56%"></div>
+              <div class="bar" style="--h:40.56%;--o:50%"><b>73.0</b><i class="one"></i></div>
+              <div class="bar" style="--h:55.28%;--o:25.03%"><b>99.5</b><i class="one"></i></div>
+              <div class="bar" style="--h:68.33%;--o:12.44%"><b>123.0</b><i class="one"></i></div>
+            </div>
+            <div class="axis"><span>2</span><span>4</span><span>8</span></div>
+            <div class="turns-note">taking turns: about 55</div>
+          </div>
+          <div class="model">
+            <h4>Qwen3.8-Flash-Next<br>UD-IQ4_XS</h4>
+            <div class="plot">
+              <div class="turns" style="bottom:25.83%"></div>
+              <div class="bar" style="--h:34.67%;--o:49.84%"><b>62.4</b><i class="one"></i></div>
+              <div class="bar" style="--h:43.72%;--o:24.65%"><b>78.7</b><i class="one"></i></div>
+              <div class="bar" style="--h:59.44%;--o:12.52%"><b>107.0</b><i class="one"></i></div>
+            </div>
+            <div class="axis"><span>2</span><span>4</span><span>8</span></div>
+            <div class="turns-note">taking turns: 45.8–47.3</div>
+          </div>
+          <div class="model">
+            <h4>Qwen3.8-Flash-Next<br>UD-Q4_K_XL</h4>
+            <div class="plot">
+              <div class="turns" style="bottom:25%"></div>
+              <div class="bar" style="--h:33.11%;--o:50%"><b>59.6</b><i class="one"></i></div>
+              <div class="bar" style="--h:43.83%;--o:24.97%"><b>78.9</b><i class="one"></i></div>
+              <div class="bar none"><b>max 4</b></div>
+            </div>
+            <div class="axis"><span>2</span><span>4</span><span>8</span></div>
+            <div class="turns-note">taking turns: about 45</div>
+          </div>
+        </div>
+        <div class="bars-legend" style="padding:0 14px">
+          <span><i class="t"></i>Total of all requests</span>
+          <span><i class="o"></i>One request's share</span>
+          <span><i class="u"></i>Total when they take turns</span>
+        </div>
+        <figcaption>The full bar is the total rate; the solid part at its foot is what each request gets. The scale
+          is the same in all four plots (0 to 180 tok/s). Qwen3.8-Flash-Next <code>UD-Q4_K_XL</code> has room for 4
+          sessions with <code>--batch-verify</code>.</figcaption>
+      </figure>
+      <div class="table" style="margin-top:28px">
+        <table>
+          <caption>Table 2 — Total decode rate, each request's rate in brackets (tok/s); docs/07, sections 17, 18, 20, 21</caption>
+          <thead><tr><th scope="col">Model file</th><th scope="col">2 at once</th><th scope="col">4 at once</th><th scope="col">8 at once</th><th scope="col">Taking turns</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Qwen4-35B-A3B <small>UD-Q4_K_XL</small></th><td class="n">94.8 <em>(47.3)</em></td><td class="n">132 <em>(33.0)</em></td><td class="n">170 <em>(21.3)</em></td><td class="n">about 79</td></tr>
+            <tr><th scope="row">Qwen4-35B-A3B <small>UD-Q8_K_XL</small></th><td class="n">73.0 <em>(36.5)</em></td><td class="n">99.5 <em>(24.9)</em></td><td class="n">123.0 <em>(15.3)</em></td><td class="n">about 55</td></tr>
+            <tr><th scope="row">Qwen3.8-Flash-Next <small>UD-IQ4_XS</small></th><td class="n">62.4 <em>(31.1)</em></td><td class="n">78.7 <em>(19.4)</em></td><td class="n">107.0 <em>(13.4)</em></td><td class="n">45.8–47.3</td></tr>
+            <tr><th scope="row">Qwen3.8-Flash-Next <small>UD-Q4_K_XL</small></th><td class="n">59.6 <em>(29.8)</em></td><td class="n">78.9 <em>(19.7)</em></td><td class="n"><em>4 sessions at most</em></td><td class="n">about 45</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">A request's text may depend on how many requests decode beside it, since a batched row rounds
+        apart from one-row decoding; it does not depend on its place or its neighbours, and a check script tests
+        each newly built set. Drafts are exact: a sampled request keeps a draft only when its own sample is that
+        token. Agent workloads with many users are in
+        <a href="https://github.com/uvar-apps/ugollm/blob/main/docs/07-concurrent-requests.md">docs/07</a>.</p>
+    </div>
+  </section>
+
+  <section class="sec" id="drafting">
+    <div class="rail"><b>03</b>Drafting</div>
+    <div class="body">
+      <h2>What the drafts buy</h2>
+      <p>Qwen3.8-Flash-Next <code>UD-Q4_K_XL</code>, one request, with its MTP block drafting 4 tokens a cycle,
+        and with blocks copied from earlier text of the conversation as well:</p>
+      <div class="table">
+        <table>
+          <caption>Table 3 — Decode rate by what is drafted, Qwen3.8-Flash-Next UD-Q4_K_XL; docs/04</caption>
+          <thead><tr><th scope="col">Text</th><th scope="col">Plain decoding</th><th scope="col">MTP drafts</th><th scope="col">MTP and copied blocks</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Code</th><td class="n">26–28 tok/s</td><td class="n">52–55 tok/s</td><td class="n">–</td></tr>
+            <tr><th scope="row">Prose</th><td class="n">26–28 tok/s</td><td class="n">34–35 tok/s</td><td class="n">–</td></tr>
+            <tr><th scope="row">A reply that repeats a file with a small change</th><td class="n">28 tok/s</td><td class="n">62 tok/s</td><td class="n">about 110 tok/s</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">Continuing a chain by 3 more drafts when the first 4 are all sure added 14% on sampled
+        long-context code and 4 to 5% greedy. Qwen4-35B-A3B drafts 2 tokens a cycle: its MTP block is right far
+        less often past its first draft, in llama.cpp too, so more drafts are slower.</p>
+    </div>
+  </section>
+
+  <section class="sec" id="long-context">
+    <div class="rail"><b>04</b>Long context</div>
+    <div class="body">
+      <h2>At a million positions</h2>
+      <p>Qwen4-35B-A3B <code>UD-Q4_K_XL</code> at 1M positions, measured on the first port of the model and not
+        re-run since:</p>
+      <div class="table">
+        <table>
+          <caption>Table 4 — Qwen4-35B-A3B at its full context; docs/05, sections 11 to 16</caption>
+          <thead><tr><th scope="col">Measure</th><th scope="col">Value</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Decode, plain</th><td class="n">36.5 tok/s</td></tr>
+            <tr><th scope="row">Decode, with drafts</th><td class="n">71.6 tok/s</td></tr>
+            <tr><th scope="row">Prefill</th><td class="n">about 825 tok/s</td></tr>
+            <tr><th scope="row">Recall</th><td>all three passphrases planted in a 1,036,178-token prompt</td></tr>
+            <tr><th scope="row">Memory in use, <code>UD-Q4_K_XL</code> / <code>UD-Q8_K_XL</code></th><td class="n">about 76 / 93 GiB</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">Qwen3.8-Flash-Next's sparse attention reads at most 2,051 positions a token, so its decode
+        does not slow as its 262,144-token context fills; with <code>--yarn</code>, <code>UD-IQ4_XS</code> serves
+        524,288.</p>
+    </div>
+  </section>
+
+  <section class="sec" id="kernels">
+    <div class="rail"><b>05</b>Kernels</div>
+    <div class="body">
+      <h2>Where the time went</h2>
+      <p>ugollm adds its own GPU kernels where tinygrad has no fast path. Those the two models run, with what each
+        changed when it went in:</p>
+      <div class="table">
+        <table>
+          <caption>Table 5 — ugollm's kernels for Qwen3.8-Flash-Next, tinygrad's path → ugollm's; docs/04</caption>
+          <thead><tr><th scope="col">Kernel</th><th scope="col">Does</th><th scope="col">Effect</th></tr></thead>
+          <tbody>
+            <tr><th scope="row"><code>moe</code></th><td>Expert layers in decode and in the speculative verify, rows sharing an expert reading it together</td><td>One token's expert down projection 0.85 → 0.11 ms; <code>UD-Q4_K_XL</code> decode 6.9 → 26.6 tok/s together with the other decode changes made with it</td></tr>
+            <tr><th scope="row"><code>moe_mm</code></th><td>Expert layers in prefill, grouped by expert, gate and up fused</td><td>One 2,048-token Q4_K gate call 83.5 → 5.0 ms</td></tr>
+            <tr><th scope="row"><code>delta</code></th><td>The DeltaNet block in prefill</td><td>The block in a 2,048-token pass 295 → 155 ms; 16,384 tokens of code 1,010 → 1,089 tok/s</td></tr>
+            <tr><th scope="row"><code>hc</code></th><td>The gated residual in prefill</td><td>2,048-token pass 2,674 → 2,520 ms; 16,384 tokens of code 1,222–1,231 → 1,263 tok/s</td></tr>
+            <tr><th scope="row"><code>qsa</code></th><td>Sparse attention above a 2,048 context</td><td>Decode step at position 16,000: 196 → 40.5 ms</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">Qwen4-35B-A3B runs copies of its own where it needs something else: <code>moe_mm</code> with
+        Q6_K experts (<code>UD-Q4_K_XL</code> prefill 1,070 → 2,420 tok/s), the tiled kernel with BF16 and F16
+        weights (<code>UD-Q8_K_XL</code> prefill 2,231 tok/s instead of 1,344), and <code>qsa</code> with wider
+        loads (a decode step at 1M positions 50.1 → 27.4 ms). Those figures are from the first port.</p>
+    </div>
+  </section>
+</div>
+</main>
+<footer class="foot">
+  <div class="wrap">
+    <span>ugollm 2.1 · <a href="https://github.com/uvar-apps/ugollm/releases/tag/phase-2.1">phase-2.1</a> · formerly tinyllm</span>
+    <span>MIT License · © 2026 uvar-apps · <a href="https://github.com/uvar-apps/ugollm">GitHub</a></span>
+  </div>
+</footer>
+</body>
+</html>
