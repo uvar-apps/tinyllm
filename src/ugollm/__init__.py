@@ -4,4 +4,4 @@ Importing this package does not import tinygrad or open any device. Everything t
 touches tinygrad lives in `ugollm.tg`.
 """
 
-__version__ = "0.0.1"
+__version__ = "2.1"

@@ -1,6 +1,6 @@
 [project]
 name = "ugollm"
-version = "0.0.1"
+version = "2.1"
 description = "OpenAI-compatible LLM serving on tinygrad for quantized GGUF models"
 readme = "README.md"
 requires-python = ">=3.11"
