@@ -49,6 +49,16 @@ cd ugollm && uv sync
 uv run ugollm serve Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --sessions 8 --batch-verify --port 8000
 ```
 
+Or, without a checkout, install only the command with uv and run `ugollm serve` with the same arguments:
+
+```bash
+uv tool install git+https://github.com/uvar-apps/ugollm@phase-2.1
+```
+
+uv keeps tinygrad at the commit ugollm is pinned to, and takes the newest allowed versions of the other packages
+rather than those in `uv.lock`; the same line with a newer tag and `--force` upgrades it. The tests, the `tools`
+scripts and the recorded baselines in `bench` need the checkout.
+
 Then point any OpenAI client at `http://127.0.0.1:8000/v1`. The first start with a model compiles its programs and
 saves them (with these flags about 25 to 30 minutes for Qwen4-35B-A3B, 25 to 45 for Qwen3.8-Flash-Next); later
 starts load them and are ready in 1 to 4 minutes, most of it reading the model file. Requirements and details are in
@@ -86,9 +96,9 @@ tools/fetch_dev_models.sh
 tools/build_ref_llamacpp.sh
 ```
 
-The first installs ugollm with tinygrad pinned to an exact commit. The second downloads Qwen3.5-0.8B
-(same architecture as Qwen3.8-27B) in two quantizations, 1.4 GB together. The third builds a CPU-only
-llama.cpp used as an independent reference; it is optional.
+The first installs ugollm with tinygrad pinned to an exact commit (`uv tool install`, above, installs only the command).
+The second downloads Qwen3.5-0.8B (same architecture as Qwen3.8-27B) in two quantizations, 1.4 GB together. The third
+builds a CPU-only llama.cpp used as an independent reference; it is optional.
 
 ## Serving
 
